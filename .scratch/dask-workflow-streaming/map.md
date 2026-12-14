@@ -27,15 +27,22 @@ An implementation-ready architecture and rollout for Dask-backed Panseg workflow
 - [Decide how workflows enforce bounded memory](issues/08-execution-contract.md#answer): Replay an explicit streaming mode, check each task at dispatch, and write bounded output groups from the lazy graph without automatic disk caching.
 - [Decide how napari displays and edits streaming images](issues/10-napari-streaming-display.md#answer): Guard actual slice requests, keep streaming labels read-only, and support streaming import and export through Panseg.
 - [Design bounded-memory native U-Net inference](issues/11-native-unet-streaming.md#answer): Keep the existing tile plan and global normalization; combine patch contributions in bounded output blocks.
+- [Choose the first streaming watershed method](issues/12-streaming-watershed.md#answer): Stream one XY plane at a time along Z with exact eager stacked labels; blockwise is deferred and GASP gets its own design.
+- [Define a chunked Gaussian filter with eager parity](issues/13-gaussian-streaming-parity.md#answer): Use the per-axis VIGRA kernel radius as the block halo with a global sigma clamp and `boundary="none"`; VIGRA on padded blocks is element-exact and needs no rechunking.
+- [Design bounded-memory GASP agglomeration for streaming](issues/16-gasp-streaming.md#answer): Build the superpixel RAG in one lexicographic plane sweep, solve in memory, project planes, and fill `post_minsize` removals by exact component-local seeded watershed with a checkerboard fallback.
 
 ## Not yet specified
 
-- Exact chunk geometry and any exceptional task-specific scratch needs depend on the algorithm decisions and small memory-budget checks.
+- Exact chunk geometry, the shared per-unit memory constants, and any exceptional task-specific scratch needs depend on the algorithm decisions and small memory-budget checks.
+- Whether a later path needs 3D-connectivity watershed. Blockwise streaming would need checkpointed checkerboard state and a bounded global relabel; revisit if the stacked plane cuts prove unacceptable.
+- Streaming paths for the remaining agglomeration modes: multicut, mutex watershed, and lifted multicut. Deferred until after the first workflow.
 - Worthwhile streaming support beyond the required formats and TIFF. Start with the existing format inventory; bring forward PNG and JPEG only if the follow-up meets the cost criterion above.
 
 ## Out of scope
 
 - UNet training and training data ingestion. Workflow inference stays in scope.
+- Changing `0` from a normal superpixel node to a background label in GASP; only `-1` is background in this effort.
+- Reproducing eager's unseeded minima fallback when `post_minsize` removes every cluster; streaming rejects that case.
 - Multiscale pyramid display, selection, or generation. Reading and writing a single resolution of an OME-Zarr image remains in scope.
 - Generic BioImage.IO prediction and mesh export beyond the capability audit; streaming designs for these can follow later.
 

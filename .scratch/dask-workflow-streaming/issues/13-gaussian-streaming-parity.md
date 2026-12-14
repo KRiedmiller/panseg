@@ -1,7 +1,8 @@
 # Define a chunked Gaussian filter with eager parity
 
 Type: grilling
-Status: open
+Status: resolved
+Assignee: KRiedmiller
 Blocked by: 05
 
 ## Question
@@ -9,4 +10,14 @@ Blocked by: 05
 What halo, padding, and sigma rules let chunked Gaussian smoothing match Panseg's VIGRA path across block seams and at image borders? Decide which dimensions and parameter ranges to support and what small evidence establishes parity on narrow axes and uneven chunks. Consider whether reusing VIGRA on bounded blocks is enough.
 
 Start with [Classify every workflow task for streaming](05-workflow-task-capabilities.md) and its linked audit.
+
+## Answer
+
+- **Scope and axes.** Support the existing `YX` and `ZYX` frames; `T*` series keep going through `@timepoint_map`, which reports one frame at a time, and the multichannel rejection stays. Spatial streaming may split any of `Y`, `X`, and `Z`, so a whole plane or axis need not fit; only the padded block must. `T` is never smoothed across, and each frame is planned from its own spatial shape.
+- **Sigma rule.** Cast the block input to `float32` as today and compute one per-axis vector from the **full frame shape**: `sigma_eff[i] = min(sigma, (shape[i] - 1) / 3)`. Pass that same vector to every block; never recompute it from a block shape. `sigma` remains a scalar in pixels, `0` is identity on an axis, a singleton axis clamps to `0`, and `+inf` keeps the existing clamp-to-maximum behaviour. The UIs' `0.1..10` range is unchanged. Reject negative and `NaN` in the planner before any read; valid eager results stay bit-for-bit identical.
+- **Halo and padding.** `vigra.filters.gaussianSmoothing` is a finite separable convolution with per-axis radius `R_i = 0` when `sigma_eff[i] = 0`, otherwise `max(1, floor(3 * sigma_eff[i] + 0.5))`, and support `[-R_i, +R_i]`. The required block halo is exactly `R_i` elements per side on each spatial axis. Use real neighbouring data inside the image and VIGRA's own whole-sample reflection at the true image border. Do **not** add synthetic padding and do **not** use Dask's `boundary="reflect"`: VIGRA reflects like `np.pad(..., mode="reflect")`, while Dask duplicates the edge sample and mismatched by `1e-1..1e-3` in probes.
+- **Exactness.** With the global sigma vector and halo `R`, smoothing a padded block and cropping the centre is element-exact (`max abs diff 0.0`) to the full-array call, including anisotropic sigma and blocks at image borders. `dask.array.map_overlap(..., depth=R, boundary="none")` reproduced eager exactly for 2-D and 3-D inputs, uneven chunks, and chunks smaller than the depth. Promise element-exact `float32` parity; allow a documented one-ulp fallback only if another platform disproves the probes.
+- **Working unit and chunking.** No task-chosen rechunk plan. Use the source's spatial chunks; one padded block (output chunk plus `R_i` per side) may aggregate several source chunks and is the working unit. The shared dispatch check in [Decide how workflows enforce bounded memory](08-execution-contract.md) admits that size or rejects the task; the budget is expected to admit a block spanning multiple chunks. Dask's `allow_rechunk` may combine source chunks when a chunk is smaller than the halo, which is part of forming the block, not a budget-driven rechunk. Include the halo and block output in the budget.
+- **Seam and reuse.** Keep `image_gaussian_smoothing` as the eager path, refactored into `plan_gaussian_sigma(shape, sigma)` and `apply_gaussian(float32 block, sigma vector)` so the existing result is composed exactly as before. Add one lazy sibling that plans once, derives `R`, and runs `map_overlap` over `apply_gaussian`; `gaussian_smoothing_task` selects it when the non-computing accessor from [Choose the shared image and storage interface](06-shared-image-interface.md) shows lazy data, and keeps `get_data()` for eager data. Reusing VIGRA on bounded blocks is sufficient; `vigra.blockwise.gaussianSmooth` is not needed (it was near-identical at `5.96e-8` and is not Dask-aware). Leave `simple_itk_watershed`'s duplicate clamp out of scope.
+- **Evidence.** Compare streaming with one eager VIGRA call for exact element equality on: `YX` and `ZYX`; sigma `0`, `0.1`, `0.3`, `0.5`, `1`, `3`, `10`; uneven chunks and chunks smaller than the halo; narrow and singleton axes where the clamp binds; integer input through the `float32` cast; and a `TZYX` series through the timepoint wrapper. Use a slice-logged lazy source that rejects whole-array conversion, assert only padded blocks are read, hold chunk width fixed while `Z` grows, and check the graph stays lazy. Add two regressions: switching to `boundary="reflect"` must fail, and a narrow `Z` slab with sigma `10` must still equal eager (catching a per-block re-clamp). A fresh-process peak-RSS check on the largest working unit is a guard, not the primary proof.
 

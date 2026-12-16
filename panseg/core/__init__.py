@@ -1,3 +1,4 @@
 from panseg.core.image import ImageProperties, PanSegImage
+from panseg.core.lifetime import ResourceLease, ResourceOwner
 
-__all__ = ["PanSegImage", "ImageProperties"]
+__all__ = ["ImageProperties", "PanSegImage", "ResourceLease", "ResourceOwner"]

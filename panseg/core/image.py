@@ -3,9 +3,10 @@ import re
 import time
 from enum import Enum
 from pathlib import Path
-from typing import Literal, Optional, Sequence
+from typing import Literal, Optional, Sequence, TypeGuard
 from uuid import UUID, uuid4
 
+import dask.array as da
 import h5py
 import numpy as np
 from napari.layers import Image, Labels
@@ -32,6 +33,37 @@ last_warning = 0.0
 # the "not provided" sentinel, and the result is named after the first
 # sorted stem instead.
 _DEFAULT_IMAGE_NAME = "image"
+
+ArrayLike = np.ndarray | da.Array
+
+
+def _is_lazy_array(data) -> TypeGuard[da.Array]:
+    return isinstance(data, da.Array)
+
+
+def _moveaxis(data: ArrayLike, source: int, destination: int) -> ArrayLike:
+    """Move an axis without computing lazy arrays."""
+    if _is_lazy_array(data):
+        return da.moveaxis(data, source, destination)
+    return np.moveaxis(data, source, destination)
+
+
+def _take_axis(data: ArrayLike, index: int, axis: int) -> ArrayLike:
+    """Select one index along an axis without computing lazy arrays."""
+    if _is_lazy_array(data):
+        key: list[slice | int] = [slice(None)] * data.ndim
+        key[axis] = index
+        return data[tuple(key)]
+    return np.take(data, index, axis=axis)
+
+
+def _stack_arrays(arrays: Sequence[ArrayLike], axis: int) -> ArrayLike:
+    """Stack arrays, keeping Dask-backed data lazy."""
+    arrays = list(arrays)
+    if any(_is_lazy_array(array) for array in arrays):
+        return da.stack(arrays, axis=axis)
+    return np.stack(arrays, axis=axis)
+
 
 # Conversion factors from source time units to the canonical unit, seconds.
 _TIME_UNITS_TO_SECONDS = {
@@ -271,12 +303,19 @@ class ImageProperties(BaseModel):
 
 
 class PanSegImage:
-    """Image class represents an image with its metadata and data."""
+    """Image class represents an image with its metadata and data.
 
-    _data: np.ndarray
+    Data may be a NumPy ndarray (eager) or a Dask array (lazy). Construction and
+    metadata inspection never compute pixel data; lazy data can be accessed
+    without evaluation through ``lazy_data``. Explicit pixel access goes through
+    ``materialize_data``; legacy eager callers keep using ``get_data`` which
+    rejects lazy data instead of materializing a whole image.
+    """
+
+    _data: ArrayLike
     _properties: ImageProperties
 
-    def __init__(self, data: np.ndarray, properties: ImageProperties):
+    def __init__(self, data: ArrayLike, properties: ImageProperties):
         self._properties = properties
         data, properties = self._check_shape(data, properties)
         data = self._check_ndim(data)
@@ -287,14 +326,14 @@ class PanSegImage:
         self._check_labels_have_no_channels()
         self._id = uuid4()
 
-    def derive_new(self, data: np.ndarray, name: str, **kwargs) -> "PanSegImage":
+    def derive_new(self, data: ArrayLike, name: str, **kwargs) -> "PanSegImage":
         """
         Derive a new image from the current image.
 
         The new image will have the same properties as the original image, except for the name and the properties passed as kwargs.
 
         args:
-            data (np.ndarray): New data
+            data (ArrayLike): New data
             name (str): New name
             **kwargs: other properties to change
 
@@ -424,9 +463,13 @@ class PanSegImage:
 
         images = []
         for ch in range(self.shape[self.channel_axis]):
+            if self.is_lazy:
+                channel_data = _take_axis(self._data, ch, self.channel_axis)
+            else:
+                channel_data = self.get_data(channel=ch)
             images.append(
                 self.derive_new(
-                    data=self.get_data(channel=ch),
+                    data=channel_data,
                     name=self.name + f"_{ch}",
                     image_layout=new_image_layout,
                 )
@@ -457,7 +500,7 @@ class PanSegImage:
         for t_index in range(self.shape[self.time_axis]):
             images.append(
                 self.derive_new(
-                    data=np.take(self._data, t_index, axis=self.time_axis),
+                    data=_take_axis(self._data, t_index, self.time_axis),
                     name=self.name + f"_t{t_index}",
                     image_layout=new_image_layout,
                     t_spacing=None,
@@ -495,17 +538,19 @@ class PanSegImage:
         )
 
         stack_axis = 1 if self.is_timeseries else 0
-        data = np.stack([im.get_data() for im in images], axis=stack_axis)
+        data = _stack_arrays([im.lazy_data for im in images], axis=stack_axis)
         return PanSegImage(data, new_props)
 
     def to_napari_layer_tuple(self) -> LayerDataTuple:
         """
-        Prepare and normalise the image to be loaded as a napari layer.
+        Prepare the image to be loaded as a napari layer.
 
-        All the metadata will be stored in the metadata of the layer.
+        The data stays in its underlying representation (NumPy or Dask) without
+        normalization, copying or computation; all metadata is stored in the
+        layer metadata.
 
         Returns:
-            LayerDataTuple: Tuple containing the 0-1-normalised data, metadata, and type of the image.
+            LayerDataTuple: Tuple containing the underlying data, metadata, and type of the image.
         """
         # Dump the model properties to a dictionary
         metadata = self._properties.model_dump()
@@ -515,7 +560,7 @@ class PanSegImage:
 
         # Create the LayerDataTuple
         layer_data_tuple = (
-            self.get_data(),
+            self.lazy_data,
             {
                 "name": self.name,
                 "scale": self.scale,
@@ -549,7 +594,7 @@ class PanSegImage:
 
         key = key if key is not None else self.name
 
-        data = self._data
+        data = self.get_data()
         voxel_size = self.voxel_size
         metadata = self.properties.model_dump_json()
 
@@ -586,7 +631,7 @@ class PanSegImage:
         properties = ImageProperties.model_validate_json(metadata)
         return cls(data, properties)
 
-    def _check_ndim(self, data: np.ndarray) -> np.ndarray:
+    def _check_ndim(self, data: ArrayLike) -> ArrayLike:
         expected_ndim = len(self.image_layout.value)
         if data.ndim != expected_ndim:
             raise ValueError(
@@ -596,14 +641,14 @@ class PanSegImage:
         return data
 
     def _check_shape(
-        self, data: np.ndarray, properties: ImageProperties
-    ) -> tuple[np.ndarray, ImageProperties]:
+        self, data: ArrayLike, properties: ImageProperties
+    ) -> tuple[ArrayLike, ImageProperties]:
         if self.image_layout == ImageLayout.ZCYX:
             logger.warning(
                 "Image layout is ZCYX but should have been converted to CZYX. PanSeg is doing this now."
             )
             properties.image_layout = ImageLayout.CZYX
-            data = np.moveaxis(data, 0, 1)
+            data = _moveaxis(data, 0, 1)
             return self._check_shape(data, properties)
 
         # Singleton squeeze rule: drop every length-1 axis except Y and X,
@@ -630,7 +675,7 @@ class PanSegImage:
             f"Image layout is {layout.value} but data has only one {dropped}, casting to {remaining_axes}"
         )
         for i in reversed(drop_idx):
-            data = np.take(data, 0, axis=i)
+            data = _take_axis(data, 0, axis=i)
         properties.image_layout = ImageLayout(remaining_axes)
         if "T" in dropped_axes:
             properties.t_spacing = None
@@ -678,7 +723,12 @@ class PanSegImage:
     def get_data(
         self, channel: int | None = None, normalize_01: bool = False
     ) -> np.ndarray:
-        """Returns the data of the image.
+        """Returns the eager NumPy data of the image.
+
+        Lazy (Dask-backed) images reject this accessor instead of silently
+        materializing a whole image: use ``lazy_data`` to compose lazy work,
+        ``normalize_01_data`` for explicit normalization, or
+        ``materialize_data`` to explicitly compute a bounded selection.
 
         Args:
             channel (int): Channel to load from the image (if the image is
@@ -686,6 +736,14 @@ class PanSegImage:
             normalize_01 (bool): Normalize the data between 0 and 1, if the
                 image is a Label image, the data is not normalized.
         """
+        if self.is_lazy:
+            raise ValueError(
+                "get_data() cannot materialize a lazy (Dask-backed) PanSegImage. "
+                "Use lazy_data for lazy composition, normalize_01_data for "
+                "explicit normalization, or materialize_data for an explicit "
+                "bounded selection."
+            )
+
         data = self._data
         if self.image_type == ImageType.LABEL:
             return data
@@ -694,6 +752,90 @@ class PanSegImage:
             data = self._get_data_channel_layout(channel, normalize_01)
         elif normalize_01:
             data = dp.normalize_01(data)
+        return data
+
+    def _channel_data(self, channel: int) -> ArrayLike:
+        """Select one channel lazily or eagerly with bounds validation."""
+        assert self.channel_axis is not None, "No channel axis known!"
+        if channel < 0:
+            raise ValueError(f"Channel should be a positive integer, but got {channel}")
+        n_channels = self._data.shape[self.channel_axis]
+        if channel >= n_channels:
+            raise ValueError(
+                f"Channel {channel} is out of bounds, the image has {n_channels} channels"
+            )
+        if self.is_lazy:
+            return _take_axis(self._data, channel, self.channel_axis)
+        return dp.select_channel(self._data, channel, self.channel_axis)
+
+    def normalize_01_data(
+        self, channel: int | None = None, eps: float = 1e-12
+    ) -> ArrayLike:
+        """Explicit normalization operation with PanSeg's existing scope.
+
+        The reduction scope mirrors ``get_data(normalize_01=True)``: a
+        multichannel image is normalized channel-wise, an explicitly selected
+        channel is normalized globally, and a single-channel image is
+        normalized globally. Label images are returned unchanged.
+
+        NumPy-backed data returns a NumPy array. Dask-backed data returns a
+        lazy Dask array whose graph retains the small min/max reductions and
+        never materializes a transformed full-image copy.
+
+        Args:
+            channel (int | None): Optional channel to select before normalization.
+            eps (float): Numerical stability term in the denominator.
+        """
+        if self.image_type == ImageType.LABEL:
+            if channel is not None:
+                raise ValueError("Label images have no channel axis to select")
+            return self._data
+
+        if channel is not None:
+            if self.channel_axis is None:
+                raise ValueError(f"Image {self.name} has no channel axis")
+            data = self._channel_data(channel)
+            return dp.normalize_01(data, eps=eps)
+
+        if self.channel_axis is not None:
+            return dp.normalize_01_channel_wise(self._data, self.channel_axis, eps=eps)
+        return dp.normalize_01(self._data, eps=eps)
+
+    def materialize_data(
+        self,
+        selection: tuple[slice | int, ...] | None = None,
+        *,
+        channel: int | None = None,
+        normalize_01: bool = False,
+    ) -> np.ndarray:
+        """Explicitly materialize pixel data as a NumPy array.
+
+        This is the explicit pixel-access seam for code that needs a NumPy
+        array (e.g. a legacy kernel). Callers with lazy data should select a
+        bounded view and check its working set first. When only ``selection``
+        is given on a lazy image, Dask computes just that selection; if
+        ``normalize_01`` is requested, the existing reduction scope is used
+        without creating a full normalized copy of the unselected region.
+
+        Args:
+            selection: Index expression into the data (after optional channel
+                selection), or None for the whole current scope.
+            channel (int | None): Optional channel to select first.
+            normalize_01 (bool): Apply explicit normalization before selection.
+        """
+        if normalize_01:
+            data = self.normalize_01_data(channel=channel)
+        elif channel is not None:
+            if self.channel_axis is None:
+                raise ValueError(f"Image {self.name} has no channel axis")
+            data = self._channel_data(channel)
+        else:
+            data = self._data
+
+        if selection is not None:
+            data = data[selection]
+        if _is_lazy_array(data):
+            return data.compute()
         return data
 
     @property
@@ -741,8 +883,28 @@ class PanSegImage:
 
     @property
     def shape(self) -> tuple[int, ...]:
-        """Returns the shape of the image."""
+        """Returns the shape of the image without reading pixels."""
         return self._data.shape
+
+    @property
+    def dtype(self) -> np.dtype:
+        """Returns the data dtype without reading pixels."""
+        return self._data.dtype
+
+    @property
+    def lazy_data(self) -> ArrayLike:
+        """Return the underlying array without normalization, copying or compute.
+
+        NumPy-backed images return their underlying ndarray and Dask-backed
+        images return their underlying Dask array. Streaming-aware tasks and
+        the napari layer bridge use this accessor to compose work lazily.
+        """
+        return self._data
+
+    @property
+    def is_lazy(self) -> bool:
+        """Returns True if the image is backed by lazy Dask data."""
+        return _is_lazy_array(self._data)
 
     @property
     def properties(self) -> ImageProperties:
@@ -884,7 +1046,7 @@ def restack_timepoints(
         t_spacing=t_spacing,
         t_unit=t_unit,
     )
-    data = np.stack([timepoint.get_data() for timepoint in timepoints], axis=0)
+    data = _stack_arrays([timepoint.lazy_data for timepoint in timepoints], axis=0)
     return PanSegImage(data, new_props)
 
 

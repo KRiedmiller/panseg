@@ -140,7 +140,7 @@ def set_voxel_size_task(
     """
     new_voxel_size = VoxelSize(voxels_size=voxel_size)
     new_image = image.derive_new(
-        image._data,
+        image.lazy_data,
         name=f"{image.name}_set_voxel_size",
         voxel_size=new_voxel_size,
         original_voxel_size=new_voxel_size,
@@ -172,7 +172,7 @@ def set_t_spacing_task(
         PanSegImage: new image with the new time spacing
     """
     new_image = image.derive_new(
-        image._data,
+        image.lazy_data,
         name=f"{image.name}_set_t_spacing",
         t_spacing=t_spacing,
         t_unit=t_unit,

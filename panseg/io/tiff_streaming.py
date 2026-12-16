@@ -148,11 +148,8 @@ def _expand_selection(
 
 def _copy_native_byte_order(values: Any) -> np.ndarray:
     """Copy values into an owned array with native byte order."""
-    result = np.array(values, copy=True)
-    native_dtype = result.dtype.newbyteorder("=")
-    if result.dtype != native_dtype:
-        result = result.astype(native_dtype, copy=False)
-    return result
+    native_dtype = np.asarray(values).dtype.newbyteorder("=")
+    return np.array(values, dtype=native_dtype, copy=True)
 
 
 def read_tiff_memmap_region(

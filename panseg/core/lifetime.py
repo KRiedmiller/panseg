@@ -18,6 +18,12 @@ from typing import Self
 class ResourceOwner:
     """Own a backing resource and release it after all dependents release.
 
+    Owners are held by the runner or session that created the resource and
+    must be released explicitly (via ``release()`` or as a context manager).
+    There is intentionally no finalizer: closing backing stores from ``__del__``
+    is unsafe at interpreter shutdown and would make lifetime depend on garbage
+    collection timing.
+
     Args:
         release: Callable closing or freeing the resource. Called at most once.
     """
@@ -92,18 +98,21 @@ class ResourceLease:
     def __init__(self, owner: ResourceOwner):
         self._owner: ResourceOwner | None = owner
         self._released = False
+        self._lock = threading.Lock()
 
     @property
     def is_released(self) -> bool:
-        return self._released
+        with self._lock:
+            return self._released
 
     def release(self) -> None:
-        """Release the lease; idempotent."""
-        if self._released:
-            return
-        self._released = True
-        owner = self._owner
-        self._owner = None
+        """Release the lease; idempotent and safe under concurrent calls."""
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+            owner = self._owner
+            self._owner = None
         if owner is not None:
             owner._release_lease()
 

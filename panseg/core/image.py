@@ -3,7 +3,7 @@ import re
 import time
 from enum import Enum
 from pathlib import Path
-from typing import Literal, Optional, Sequence
+from typing import Literal, Optional, Sequence, TypeGuard
 from uuid import UUID, uuid4
 
 import dask.array as da
@@ -37,7 +37,7 @@ _DEFAULT_IMAGE_NAME = "image"
 ArrayLike = np.ndarray | da.Array
 
 
-def _is_lazy_array(data) -> bool:
+def _is_lazy_array(data) -> TypeGuard[da.Array]:
     return isinstance(data, da.Array)
 
 
@@ -51,7 +51,7 @@ def _moveaxis(data: ArrayLike, source: int, destination: int) -> ArrayLike:
 def _take_axis(data: ArrayLike, index: int, axis: int) -> ArrayLike:
     """Select one index along an axis without computing lazy arrays."""
     if _is_lazy_array(data):
-        key = [slice(None)] * data.ndim
+        key: list[slice | int] = [slice(None)] * data.ndim
         key[axis] = index
         return data[tuple(key)]
     return np.take(data, index, axis=axis)
@@ -834,7 +834,7 @@ class PanSegImage:
 
         if selection is not None:
             data = data[selection]
-        if self.is_lazy:
+        if _is_lazy_array(data):
             return data.compute()
         return data
 

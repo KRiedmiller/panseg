@@ -1,4 +1,5 @@
 import pickle
+import threading
 
 import pytest
 
@@ -42,6 +43,42 @@ def test_resource_owner_releases_when_no_leases_remain():
     assert releases == ["closed"]
     with pytest.raises(RuntimeError, match="released"):
         owner.retain()
+
+
+def test_resource_lease_concurrent_release_decrements_once():
+    releases = []
+    owner = ResourceOwner(lambda: releases.append("closed"))
+    lease = owner.retain()
+    owner.release()
+    n_threads = 8
+    barrier = threading.Barrier(n_threads)
+    errors = []
+
+    def release_lease():
+        try:
+            barrier.wait()
+            lease.release()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=release_lease) for _ in range(n_threads)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert owner.lease_count == 0
+    assert releases == ["closed"]
+    assert lease.is_released
+
+
+def test_resource_owner_has_no_implicit_finalizer():
+    releases = []
+    owner = ResourceOwner(lambda: releases.append("closed"))
+    owner.retain().release()
+    del owner
+    assert releases == []
 
 
 def test_resource_lease_context_managers():

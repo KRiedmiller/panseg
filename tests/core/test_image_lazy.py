@@ -150,13 +150,17 @@ def test_layer_reconstruction_does_not_compute_lazy_pixels():
     # from_napari_layer reads metadata and the underlying array reference only.
     from napari.layers import Image
 
+    # napari refreshes the displayed slice on creation unless the layer starts
+    # hidden; explicit contrast limits avoid computing the data range.
+    source.reset()
     layer = Image(
         array,
         metadata=metadata["metadata"],
         name=metadata["name"],
         contrast_limits=(0, 1),
+        visible=False,
     )
-    source.reset()
+    assert source.request_count == 0
     restored = PanSegImage.from_napari_layer(layer)
     assert source.request_count == 0
     assert restored.id == image.id

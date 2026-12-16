@@ -1264,6 +1264,196 @@ def test_padded_plane_aligned_zarr_chunks_accepted_and_decoded_footprint_account
         resource.release()
 
 
+@pytest.mark.parametrize("view_kind", ["squeeze_z", "timepoint"])
+def test_singleton_dropped_axis_coarse_zarr_refused_zero_reads(
+    tmp_path, monkeypatch, view_kind
+):
+    reads = []
+    original_read = zarr_module.read_zarr_region
+
+    def spy_read(path, array_path, selection):
+        reads.append((str(path), selection))
+        return original_read(path, array_path, selection)
+
+    spy_read.__module__ = "panseg.io.zarr_streaming"
+    spy_read.__qualname__ = "read_zarr_region"
+    monkeypatch.setattr(zarr_module, "read_zarr_region", spy_read)
+
+    if view_kind == "squeeze_z":
+        shape = (1, 4, 4)
+        zarr_layout = "zyx"
+        image_layout = "ZYX"
+        boundary = np.arange(int(np.prod(shape)), dtype=np.float32).reshape(shape)
+        superpixels = _block_labels_2d((4, 4))[None, :, :]
+    else:
+        shape = (2, 4, 4)
+        zarr_layout = "tyx"
+        image_layout = "TYX"
+        boundary = np.arange(int(np.prod(shape)), dtype=np.float32).reshape(shape)
+        superpixels = np.stack(
+            [_block_labels_2d((4, 4)), _block_labels_2d((4, 4)) + 4], axis=0
+        ).astype(np.uint32)
+
+    boundary_path = tmp_path / f"coarse_{view_kind}_boundary.ome.zarr"
+    superpixel_path = tmp_path / f"coarse_{view_kind}_superpixels.ome.zarr"
+    units = ("second", "um", "um") if view_kind == "timepoint" else ("um", "um", "um")
+    for path, data in ((boundary_path, boundary), (superpixel_path, superpixels)):
+        write_ome_zarr_image(
+            path,
+            data,
+            layout=zarr_layout,
+            version="0.5",
+            pixel_size=(1.0, 1.0, 1.0),
+            unit=units,
+            chunks=(2, 4, 4),
+        )
+    boundary_reader = zarr_module.OMEZarrStreamingReader(
+        boundary_path, task_name="test_coarse_singleton_boundary"
+    )
+    superpixel_reader = zarr_module.OMEZarrStreamingReader(
+        superpixel_path, task_name="test_coarse_singleton_superpixels"
+    )
+    boundary_image = PanSegImage(
+        boundary_reader.lazy_array(chunks=(1, 4, 4)),
+        _properties(image_layout, name="coarse_singleton_boundary"),
+    )
+    superpixel_image = PanSegImage(
+        superpixel_reader.lazy_array(chunks=(1, 4, 4)),
+        _properties(
+            image_layout,
+            name="coarse_singleton_superpixels",
+            semantic_type=SemanticType.SEGMENTATION,
+        ),
+    )
+    if view_kind == "timepoint":
+        boundary_view = boundary_image.timepoint_view(0)
+        superpixel_view = superpixel_image.timepoint_view(0)
+    else:
+        boundary_view = boundary_image
+        superpixel_view = superpixel_image
+
+    assert boundary_view.shape == (4, 4)
+    assert superpixel_view.shape == (4, 4)
+    assert getattr(boundary_view.lazy_data, "_panseg_source_block_shape", None) is None
+    assert (
+        getattr(superpixel_view.lazy_data, "_panseg_source_block_shape", None) is None
+    )
+    assert getattr(
+        boundary_view.lazy_data, "_panseg_source_dropped_chunk_spans", None
+    ) == (2,)
+    assert getattr(
+        superpixel_view.lazy_data, "_panseg_source_dropped_chunk_spans", None
+    ) == (2,)
+
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        streaming_gasp(
+            boundary_view.lazy_data,
+            superpixel_view.lazy_data,
+            beta=0.5,
+            post_minsize=0,
+            streaming_enabled=True,
+        )
+    assert "plane-aligned" in exc_info.value.reason
+    assert "storage block metadata is unavailable" in exc_info.value.reason
+    assert reads == []
+
+
+@pytest.mark.parametrize("path", ["direct", "post_dispatch"])
+def test_padded_source_decode_bytes_counted_in_runtime_node_budget(
+    tmp_path, monkeypatch, path
+):
+    rng = np.random.default_rng(227)
+    shape = (3, 4, 4)
+    boundary = rng.random(shape).astype(np.float32)
+    superpixels = _block_labels_3d(shape)
+    boundary_path = tmp_path / "budget_boundary.ome.zarr"
+    superpixel_path = tmp_path / "budget_superpixels.ome.zarr"
+    for zarr_path, data in (
+        (boundary_path, boundary),
+        (superpixel_path, superpixels),
+    ):
+        write_ome_zarr_image(
+            zarr_path,
+            data,
+            layout="zyx",
+            version="0.5",
+            pixel_size=(1.0, 1.0, 1.0),
+            unit=("um", "um", "um"),
+            chunks=(1, 8, 8),
+        )
+
+    reads = []
+    original_read = zarr_module.read_zarr_region
+
+    def spy_read(zarr_path, array_path, selection):
+        reads.append((str(zarr_path), selection))
+        return original_read(zarr_path, array_path, selection)
+
+    spy_read.__module__ = "panseg.io.zarr_streaming"
+    spy_read.__qualname__ = "read_zarr_region"
+    monkeypatch.setattr(zarr_module, "read_zarr_region", spy_read)
+
+    boundary_array = zarr_module.OMEZarrStreamingReader(
+        boundary_path, task_name="test_budget_boundary"
+    ).lazy_array(chunks=(1, 4, 4))
+    superpixel_array = zarr_module.OMEZarrStreamingReader(
+        superpixel_path, task_name="test_budget_superpixels"
+    ).lazy_array(chunks=(1, 4, 4))
+    boundary_image = PanSegImage(
+        boundary_array, _properties("ZYX", name="budget_boundary")
+    )
+    superpixel_image = PanSegImage(
+        superpixel_array,
+        _properties(
+            "ZYX",
+            name="budget_superpixels",
+            semantic_type=SemanticType.SEGMENTATION,
+        ),
+    )
+
+    decoded_source_bytes = 2 * 1 * 8 * 8 * np.dtype(np.float32).itemsize
+    node_count = int(superpixels.max()) + 1
+    node_cost = gasp_graph_working_set(
+        node_count, 0, plane_shape=shape[-2:]
+    ).total_bytes
+    # One byte below the padded source decode footprint plus the graph working
+    # set: dispatch's one-node lower bound still fits, runtime node admission
+    # must refuse including the decoded source storage blocks.
+    monkeypatch.setenv(BUDGET_ENV_VAR, str(node_cost + decoded_source_bytes - 1))
+
+    if path == "direct":
+        output = streaming_gasp(
+            boundary_array,
+            superpixel_array,
+            beta=0.5,
+            post_minsize=0,
+            streaming_enabled=True,
+        )
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            output.compute(scheduler="single-threaded")
+    else:
+        with streaming_mode(True):
+            result = clustering_segmentation_task(
+                image=boundary_image,
+                over_segmentation=superpixel_image,
+                mode="gasp",
+                beta=0.5,
+                post_min_size=0,
+            )
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            result.lazy_data.compute(scheduler="single-threaded")
+        result.release_runtime_resources()
+
+    reason = exc_info.value.reason
+    assert "node range" in reason
+    assert f"node range {node_count}" in reason
+    assert f"decoded_input={decoded_source_bytes}" in reason
+    assert "budget" in reason
+    assert all("budget_boundary.ome.zarr" not in zarr_path for zarr_path, _ in reads)
+    # Pass 0 may scan superpixels to learn the node range before refusing.
+    assert any("budget_superpixels.ome.zarr" in zarr_path for zarr_path, _ in reads)
+
+
 def test_known_reader_allowlist_coarse_leaf_selection_refused_before_reads(tmp_path):
     boundary = np.zeros((3, 4, 4), dtype=np.float32)
     path = tmp_path / "known_reader.h5"

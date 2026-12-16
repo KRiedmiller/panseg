@@ -805,6 +805,7 @@ class _PlaneSource:
         self.task_name = task_name
         self.ndim = int(array.ndim)
         self.shape = tuple(int(size) for size in array.shape)
+        self.decoded_source_bytes = _source_block_decode_bytes(array)
 
     def __dask_tokenize__(self):
         return ("panseg-gasp-plane-source", self.role, self.task_name, id(self))
@@ -848,6 +849,7 @@ def _accumulate_edge_segment(
     edge_cap: int | None,
     task_name: str,
     node_range: int,
+    decoded_source_bytes: int = 0,
 ) -> None:
     """Deduplicate one plane/interface's edges and merge into the graph."""
     ua = np.asarray(ua)
@@ -879,13 +881,19 @@ def _accumulate_edge_segment(
         if edge_cap is not None and len(edge_sums) >= edge_cap:
             budget = host_memory_budget()
             used_nodes = gasp_graph_working_set(node_range, 0).total_bytes
+            used_bytes = used_nodes + int(decoded_source_bytes)
+            decode_detail = (
+                f" including {int(decoded_source_bytes)} decoded source bytes"
+                if decoded_source_bytes
+                else ""
+            )
             raise StreamingUnsupportedError(
                 task_name,
                 "streaming GASP edge count exceeds the incremental edge cap "
                 f"of {edge_cap} edges for the remaining host memory budget "
                 f"(attempted edge {len(edge_sums) + 1}, node range "
-                f"{node_range} needs {used_nodes} bytes of {budget} bytes, "
-                f"per-edge cost {_GASP_BYTES_PER_EDGE} bytes)",
+                f"{node_range} needs {used_bytes} bytes{decode_detail} of "
+                f"{budget} bytes, per-edge cost {_GASP_BYTES_PER_EDGE} bytes)",
             )
         edge_sums[key] = float(seg_sum)
         edge_counts[key] = int(seg_count)
@@ -936,13 +944,19 @@ def _check_node_range_budget(
     plane_shape: tuple[int, int],
     task_name: str,
     streaming_enabled: bool,
+    decoded_source_bytes: int = 0,
 ) -> int | None:
     """Check node range and plane scratch, returning the incremental edge cap."""
-    node_working_set = gasp_graph_working_set(
+    graph_working_set = gasp_graph_working_set(
         node_range,
         0,
         collect_bboxes=collect_bboxes,
         plane_shape=plane_shape,
+    )
+    node_working_set = WorkingSet(
+        unit_name=(f"{graph_working_set.unit_name} plus decoded source storage blocks"),
+        decoded_input=int(decoded_source_bytes),
+        task_scratch=graph_working_set.task_scratch,
     )
     if not streaming_enabled:
         return None
@@ -1036,12 +1050,16 @@ def _accumulate_from_sources(
             "superpixel layer contains no foreground labels to agglomerate",
         )
 
+    decoded_source_bytes = (
+        superpixels_source.decoded_source_bytes + boundary_source.decoded_source_bytes
+    )
     edge_cap = _check_node_range_budget(
         node_range,
         collect_bboxes=collect_bboxes,
         plane_shape=tuple(int(size) for size in plane_shape),
         task_name=task_name,
         streaming_enabled=streaming_enabled,
+        decoded_source_bytes=decoded_source_bytes,
     )
     if node_range > 2**32:
         raise StreamingUnsupportedError(
@@ -1130,6 +1148,7 @@ def _accumulate_from_sources(
                 edge_cap=edge_cap,
                 task_name=task_name,
                 node_range=node_range,
+                decoded_source_bytes=decoded_source_bytes,
             )
         if plane_shape[0] > 1:
             _accumulate_edge_segment(
@@ -1142,6 +1161,7 @@ def _accumulate_from_sources(
                 edge_cap=edge_cap,
                 task_name=task_name,
                 node_range=node_range,
+                decoded_source_bytes=decoded_source_bytes,
             )
         # Cross-plane +Z edge between z-1 (lower) and z uses labels from both
         # planes and the lower plane's boundary value.
@@ -1156,6 +1176,7 @@ def _accumulate_from_sources(
                 edge_cap=edge_cap,
                 task_name=task_name,
                 node_range=node_range,
+                decoded_source_bytes=decoded_source_bytes,
             )
         previous_superpixels = superpixels_plane
         previous_affinity = affinity

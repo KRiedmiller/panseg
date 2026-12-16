@@ -1,3 +1,4 @@
+import dask.array as da
 import numpy as np
 import pytest
 from dask.array import Array as DaskArray
@@ -90,6 +91,75 @@ def test_lazy_construction_and_metadata_are_metadata_only():
     metadata = image.properties.model_dump_json()
     assert "lazy" in metadata
     assert "SliceLogged" not in metadata
+
+
+def _marked_lazy_array(shape, chunks, marker):
+    array = da.zeros(shape, chunks=chunks)
+    array._panseg_source_block_shape = marker
+    return array
+
+
+def test_source_block_marker_transforms_through_axis_selection_shapes():
+    # Dropping a unit-extent physical storage axis preserves the remaining
+    # storage block shape and records the dropped span for ticket-25 metadata.
+    squeezed = PanSegImage(
+        _marked_lazy_array((1, 2, 4, 4), (1, 1, 4, 4), (1, 2, 8, 8)),
+        make_properties(ImageLayout.TZYX),
+    )
+    assert squeezed.image_layout == ImageLayout.ZYX
+    assert squeezed.lazy_data._panseg_source_block_shape == (2, 8, 8)
+    assert squeezed.lazy_data._panseg_source_dropped_chunk_spans == (1,)
+
+    unit_channel = PanSegImage(
+        _marked_lazy_array((2, 3, 4, 4), (1, 1, 4, 4), (1, 2, 8, 8)),
+        make_properties(ImageLayout.CZYX),
+    )
+    channels = unit_channel.split_channels()
+    assert all(
+        channel.lazy_data._panseg_source_block_shape == (2, 8, 8)
+        for channel in channels
+    )
+    assert all(
+        channel.lazy_data._panseg_source_dropped_chunk_spans == (1,)
+        for channel in channels
+    )
+
+    # Dropping an axis whose physical storage extent is >1 still decodes that
+    # whole block, so the reduced-rank marker is refused conservatively and the
+    # dropped span records the padded storage extent rather than the Dask chunk.
+    padded_channel = PanSegImage(
+        _marked_lazy_array((2, 3, 4, 4), (1, 1, 4, 4), (2, 2, 8, 8)),
+        make_properties(ImageLayout.CZYX),
+    )
+    padded_channels = padded_channel.split_channels()
+    assert all(
+        hasattr(channel.lazy_data, "_panseg_source_block_shape")
+        for channel in padded_channels
+    )
+    assert all(
+        channel.lazy_data._panseg_source_block_shape is None
+        for channel in padded_channels
+    )
+    assert all(
+        channel.lazy_data._panseg_source_dropped_chunk_spans == (2,)
+        for channel in padded_channels
+    )
+
+    time_series = PanSegImage(
+        _marked_lazy_array((2, 3, 4, 4), (1, 1, 4, 4), (1, 2, 8, 8)),
+        make_properties(ImageLayout.TZYX, t_spacing=2.0),
+    )
+    timepoint = time_series.timepoint_view(0)
+    assert timepoint.lazy_data._panseg_source_block_shape == (2, 8, 8)
+    assert timepoint.lazy_data._panseg_source_dropped_chunk_spans == (1,)
+
+    padded_series = PanSegImage(
+        _marked_lazy_array((2, 3, 4, 4), (1, 1, 4, 4), (2, 2, 8, 8)),
+        make_properties(ImageLayout.TZYX, t_spacing=2.0),
+    )
+    padded_timepoint = padded_series.timepoint_view(0)
+    assert padded_timepoint.lazy_data._panseg_source_block_shape is None
+    assert padded_timepoint.lazy_data._panseg_source_dropped_chunk_spans == (2,)
 
 
 def test_lazy_constructor_squeezes_and_converts_layout_without_reading():

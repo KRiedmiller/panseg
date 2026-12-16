@@ -157,15 +157,33 @@ def _take_axis(data: ArrayLike, index: int, axis: int) -> ArrayLike:
         def _transform(marker: tuple[int, ...]) -> tuple[int, ...] | None:
             if len(marker) != ndim:
                 return None
+            if marker[normalized_axis] != 1:
+                # Selecting one index still decodes the whole physical storage
+                # block on that axis (for example a padded singleton-Z Zarr
+                # chunk with extent 2), so the reduced rank cannot represent
+                # the storage geometry; conservatively drop the marker.
+                return None
             return marker[:normalized_axis] + marker[normalized_axis + 1 :]
 
         _inherit_array_runtime_attrs(data, selected, block_shape_transform=_transform)
         # Ticket 25 compatibility: record the maximal chunk spans of axes
         # removed by integer indexing so lazy admission can multiply them back.
+        # Include the physical storage block extent because padded storage can
+        # exceed the visible Dask chunk extent (e.g. a singleton-Z Zarr chunk).
         dropped_spans = list(getattr(data, "_panseg_source_dropped_chunk_spans", ()))
         axis_chunks = data.chunks[normalized_axis]
-        if axis_chunks:
-            dropped_spans.append(int(max(axis_chunks)))
+        marker_extent = 0
+        raw_marker = getattr(data, "_panseg_source_block_shape", None)
+        if raw_marker is not None:
+            try:
+                marker = tuple(int(size) for size in raw_marker)
+            except (TypeError, ValueError):
+                marker = ()
+            if len(marker) == ndim and marker[normalized_axis] > 0:
+                marker_extent = int(marker[normalized_axis])
+        if axis_chunks or marker_extent:
+            axis_span = int(max(axis_chunks)) if axis_chunks else 0
+            dropped_spans.append(max(axis_span, marker_extent))
         if dropped_spans:
             selected._panseg_source_dropped_chunk_spans = tuple(dropped_spans)
         return selected

@@ -5,6 +5,7 @@ from panseg.functionals.dataprocessing.advanced_dataprocessing import (
 from panseg.functionals.dataprocessing.dataprocessing import (
     ImagePairOperation,
     add_images,
+    apply_gaussian,
     compute_normalization_bounds,
     compute_scaling_factor,
     compute_scaling_voxelsize,
@@ -14,7 +15,9 @@ from panseg.functionals.dataprocessing.dataprocessing import (
     fix_layout_to_CZYX,
     fix_layout_to_YX,
     fix_layout_to_ZYX,
+    gaussian_halo,
     image_gaussian_smoothing,
+    image_gaussian_smoothing_lazy,
     image_median,
     image_rescale,
     max_images,
@@ -24,6 +27,7 @@ from panseg.functionals.dataprocessing.dataprocessing import (
     normalize_01,
     normalize_01_channel_wise,
     normalize_01_with_bounds,
+    plan_gaussian_sigma,
     process_images,
     process_images_lazy,
     scale_image_to_voxelsize,
@@ -42,6 +46,10 @@ from panseg.functionals.dataprocessing.labelprocessing import (
 __all__ = [
     # dataprocessing
     "image_gaussian_smoothing",
+    "image_gaussian_smoothing_lazy",
+    "plan_gaussian_sigma",
+    "apply_gaussian",
+    "gaussian_halo",
     "image_rescale",
     "image_median",
     "compute_scaling_factor",

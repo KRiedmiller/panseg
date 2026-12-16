@@ -2877,12 +2877,16 @@ def _resampled_normalization_bounds(
     minimum: Any = None
     maximum: Any = None
     for _selection, block in _iter_resampled_export_blocks(raw, writer, resampling):
-        block_min = block.min()
-        block_max = block.max()
-        if minimum is None or block_min < minimum:
+        block_min = np.min(block)
+        block_max = np.max(block)
+        if minimum is None:
             minimum = block_min
-        if maximum is None or block_max > maximum:
             maximum = block_max
+        else:
+            # np.minimum/np.maximum propagate NaN from any later block, matching
+            # NumPy's global min/max used by the eager normalization path.
+            minimum = np.minimum(minimum, block_min)
+            maximum = np.maximum(maximum, block_max)
     if minimum is None or maximum is None:
         raise ValueError("scale-to-origin export produced no resampled blocks")
     return minimum, maximum

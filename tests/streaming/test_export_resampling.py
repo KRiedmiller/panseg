@@ -9,6 +9,7 @@ refusals before reads/writes, and cleanup after a scaled export failure.
 
 import math
 import warnings
+import zlib
 from pathlib import Path
 from typing import ClassVar
 
@@ -209,7 +210,7 @@ def restore_writer_registry():
 
 
 @pytest.mark.parametrize("layout", ["YX", "ZYX", "TZYX", "CZYX"])
-@pytest.mark.parametrize("input_dtype", ["uint8", "float32"])
+@pytest.mark.parametrize("input_dtype", ["uint8", "uint16", "float32"])
 @pytest.mark.parametrize("semantic_type", [SemanticType.RAW, SemanticType.PREDICTION])
 def test_streaming_scale_to_origin_parity_with_normalization_and_dtypes(
     tmp_path, layout, input_dtype, semantic_type
@@ -217,7 +218,10 @@ def test_streaming_scale_to_origin_parity_with_normalization_and_dtypes(
     shape = LAYOUT_SHAPES[layout]
     factors_zyx = (0.5, 1.5, 4.0 / 3.0)
     data = _deterministic_data(
-        shape, input_dtype, semantic_type, seed=hash((layout, input_dtype)) % 1000
+        shape,
+        input_dtype,
+        semantic_type,
+        seed=zlib.crc32(f"{layout}:{input_dtype}".encode("ascii")) % 1000,
     )
     t_spacing = 2.5 if "T" in layout else None
     eager, lazy, source = _make_pair(
@@ -230,7 +234,7 @@ def test_streaming_scale_to_origin_parity_with_normalization_and_dtypes(
         t_spacing=t_spacing,
     )
     expected_shape = _expected_output_shape(shape, layout, factors_zyx)
-    for export_dtype in ("uint16", "float32"):
+    for export_dtype in ("uint16", "float32", "float64"):
         eager_dir = tmp_path / f"eager_{export_dtype}"
         streamed_dir = tmp_path / f"streamed_{export_dtype}"
         with streaming_mode(False):
@@ -275,10 +279,110 @@ def test_streaming_scale_to_origin_parity_with_normalization_and_dtypes(
         assert list(streamed_dir.iterdir()) == [streamed_dir / "out.h5"]
 
 
+@pytest.mark.parametrize("nan_block", ["first", "later"])
+def test_streaming_scale_to_origin_nan_in_any_block_matches_eager(tmp_path, nan_block):
+    shape = (8, 8)
+    data = _deterministic_data(shape, "float32", SemanticType.RAW, seed=121)
+    # The four writer blocks are 2x2 output quadrants; these source positions
+    # put the NaN in the first or last output block after resampling.
+    data[(0, 0) if nan_block == "first" else (7, 7)] = np.nan
+    voxel_size = VoxelSize(voxels_size=(0.5, 0.5, 0.5))
+    original_voxel_size = VoxelSize(voxels_size=(1.0, 1.0, 1.0))
+    eager, lazy, source = _make_pair(
+        data,
+        "YX",
+        voxel_size=voxel_size,
+        original_voxel_size=original_voxel_size,
+        chunks=((4, 4), (4, 4)),
+    )
+    eager_dir = tmp_path / "eager"
+    streamed_dir = tmp_path / "streamed"
+    with streaming_mode(False):
+        save_image(
+            eager,
+            eager_dir,
+            "out",
+            key="raw",
+            scale_to_origin=True,
+            export_format="h5",
+            data_type="float32",
+        )
+    with streaming_mode(True):
+        save_image(
+            lazy,
+            streamed_dir,
+            "out",
+            key="raw",
+            scale_to_origin=True,
+            export_format="h5",
+            data_type="float32",
+        )
+    assert source.request_count > 0
+    with (
+        h5py.File(eager_dir / "out.h5", "r") as eager_file,
+        h5py.File(streamed_dir / "out.h5", "r") as streamed_file,
+    ):
+        expected = eager_file["raw"][...]
+        actual = streamed_file["raw"][...]
+        assert actual.shape == expected.shape == (4, 4)
+        # A NaN in the first resampled block made every output NaN even before
+        # the fix; a NaN in a later block was previously dropped by the scalar
+        # accumulation and must also poison every output block like eager.
+        assert np.all(np.isnan(expected))
+        assert np.all(np.isnan(actual))
+        np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("export_dtype", ["uint16", "float32"])
+def test_streaming_scale_to_origin_constant_image_parity(tmp_path, export_dtype):
+    shape = (6, 8)
+    data = np.full(shape, 7.25, dtype=np.float32)
+    voxel_size = VoxelSize(voxels_size=(0.5, 0.5, 0.5))
+    original_voxel_size = VoxelSize(voxels_size=(1.0, 1.0, 1.0))
+    eager, lazy, _source = _make_pair(
+        data,
+        "YX",
+        voxel_size=voxel_size,
+        original_voxel_size=original_voxel_size,
+        chunks=_axis_chunks(shape),
+    )
+    eager_dir = tmp_path / "eager"
+    streamed_dir = tmp_path / "streamed"
+    with streaming_mode(False):
+        save_image(
+            eager,
+            eager_dir,
+            "out",
+            key="raw",
+            scale_to_origin=True,
+            export_format="h5",
+            data_type=export_dtype,
+        )
+    with streaming_mode(True):
+        save_image(
+            lazy,
+            streamed_dir,
+            "out",
+            key="raw",
+            scale_to_origin=True,
+            export_format="h5",
+            data_type=export_dtype,
+        )
+    with (
+        h5py.File(eager_dir / "out.h5", "r") as eager_file,
+        h5py.File(streamed_dir / "out.h5", "r") as streamed_file,
+    ):
+        expected = eager_file["raw"][...]
+        actual = streamed_file["raw"][...]
+        assert actual.shape == expected.shape == (3, 4)
+        assert np.all(expected == 0)
+        np.testing.assert_array_equal(actual, expected)
+
+
 @pytest.mark.parametrize("layout", ["YX", "ZYX", "TZYX"])
 @pytest.mark.parametrize("export_dtype", ["uint16", "uint8"])
 def test_streaming_label_scale_to_origin_skips_normalization_and_uses_order_zero(
-    tmp_path, layout, export_dtype
+    tmp_path, monkeypatch, layout, export_dtype
 ):
     shape = LAYOUT_SHAPES[layout]
     data = _deterministic_data(shape, "uint16", SemanticType.SEGMENTATION, seed=41)
@@ -292,6 +396,26 @@ def test_streaming_label_scale_to_origin_skips_normalization_and_uses_order_zero
         original_voxel_size=original_voxel_size,
         chunks=_axis_chunks(shape),
     )
+
+    def fail_bounds_reduction(*args, **kwargs):
+        raise AssertionError("label export must skip the normalization reduction pass")
+
+    convert_bounds = []
+    original_convert = image_module._convert_export_block
+
+    def spy_convert(block, image_type, export_dtype, *, normalization_bounds=None):
+        convert_bounds.append(normalization_bounds)
+        return original_convert(
+            block,
+            image_type,
+            export_dtype,
+            normalization_bounds=normalization_bounds,
+        )
+
+    monkeypatch.setattr(
+        image_module, "_resampled_normalization_bounds", fail_bounds_reduction
+    )
+    monkeypatch.setattr(image_module, "_convert_export_block", spy_convert)
     eager_dir = tmp_path / "eager"
     streamed_dir = tmp_path / "streamed"
     with streaming_mode(False):
@@ -332,6 +456,8 @@ def test_streaming_label_scale_to_origin_skips_normalization_and_uses_order_zero
     # rescaled to 0..255 by image normalization.
     assert np.any(streamed_values > 1)
     assert source.request_count > 0
+    assert convert_bounds
+    assert all(bounds is None for bounds in convert_bounds)
 
 
 # --- 4D regression and metadata ---
@@ -647,6 +773,7 @@ def test_streaming_scaled_image_two_pass_structure_and_plan_bounded_reads(
     resample_shapes = []
     convert_calls = []
     writer_refs = []
+    reads_at_open = []
     writes = []
 
     original_apply = image_module.dp.apply_resample_block
@@ -674,6 +801,7 @@ def test_streaming_scaled_image_two_pass_structure_and_plan_bounded_reads(
 
     def spy_open(self):
         writer_refs.append(self)
+        reads_at_open.append(source.request_count)
         events.append(("open",))
         return original_open(self)
 
@@ -778,8 +906,9 @@ def test_streaming_scaled_image_two_pass_structure_and_plan_bounded_reads(
         )
         for block in plan.blocks
     )
-    assert source.request_count <= 2 * expected_reads_per_pass
-    assert source.request_count >= expected_reads_per_pass
+    assert len(reads_at_open) == 1
+    assert reads_at_open[0] == expected_reads_per_pass
+    assert source.request_count - reads_at_open[0] == expected_reads_per_pass
     assert all(not _is_full_region(region, shape) for region in source.requests)
     assert list((tmp_path / "out").iterdir()) == [tmp_path / "out" / "out.h5"]
 
@@ -864,7 +993,59 @@ def test_streaming_scale_to_origin_normalizes_from_resampled_extrema(
         )
 
 
-# --- Budget refusals before reads/writes ---
+# --- Budget and invalid-factor refusals before reads/writes ---
+
+
+@pytest.mark.parametrize(
+    "voxel_size, reason_fragment",
+    [
+        (VoxelSize(voxels_size=(1.0, np.nan, 1.0)), "finite"),
+        (VoxelSize(voxels_size=(1.0, np.inf, 1.0)), "finite"),
+        (VoxelSize(voxels_size=(1.0, 0.01, 1.0)), "zero-length"),
+    ],
+    ids=["nan-factor", "infinite-factor", "zero-length-output"],
+)
+def test_streaming_export_refuses_invalid_scale_factors_before_reads_or_writes(
+    tmp_path, voxel_size, reason_fragment
+):
+    shape = (6, 8)
+    data = _deterministic_data(shape, "float32", SemanticType.RAW, seed=131)
+    original_voxel_size = VoxelSize(voxels_size=(1.0, 1.0, 1.0))
+    _eager, lazy, source = _make_pair(
+        data,
+        "YX",
+        voxel_size=voxel_size,
+        original_voxel_size=original_voxel_size,
+        chunks=_axis_chunks(shape),
+    )
+    export_dir = tmp_path / "export"
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            plan_streaming_export(
+                lazy,
+                export_dir,
+                "out",
+                key="raw",
+                scale_to_origin=True,
+                export_format="h5",
+                data_type="uint16",
+            )
+        assert exc_info.value.task_name == "export_image_task"
+        assert "invalid scale-to-origin spatial resampling" in exc_info.value.reason
+        assert reason_fragment in exc_info.value.reason.lower()
+
+        with pytest.raises(StreamingUnsupportedError):
+            save_image(
+                lazy,
+                export_dir,
+                "out",
+                key="raw",
+                scale_to_origin=True,
+                export_format="h5",
+                data_type="uint16",
+            )
+    assert source.request_count == 0
+    assert not export_dir.exists()
 
 
 class _ProbeResampleBudgetWriter(FormatWriter):

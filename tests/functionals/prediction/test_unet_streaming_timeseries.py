@@ -1013,7 +1013,41 @@ def test_single_channel_timeseries_collapses_to_single_image_like_eager(tmp_path
     np.testing.assert_allclose(
         direct.lazy_data.compute(), eager_result.get_data(), rtol=1e-5, atol=1e-5
     )
+
+    with streaming_mode(True):
+        direct_raw = unet_prediction_streaming(
+            raw=raw,
+            input_layout="TYX",
+            **common,
+        )
+    assert isinstance(direct_raw, da.Array)
+    assert direct_raw.shape == (2, 1, 1, 8, 8)
+    direct_raw_computed = np.asarray(direct_raw.compute())
+    np.testing.assert_allclose(
+        direct_raw_computed[:, 0, 0], eager_result.get_data(), rtol=1e-5, atol=1e-5
+    )
     _bounded_requests(source, raw.shape)
+
+
+def test_direct_input_image_preserves_singleton_axes():
+    raw = np.zeros((1, 1, 1, 4, 4), dtype=np.float32)
+    lazy = da.from_array(raw, chunks=(1, 1, 1, 2, 2))
+    properties = ImageProperties(
+        name="singleton",
+        semantic_type=SemanticType.RAW,
+        voxel_size=VoxelSize(),
+        image_layout=ImageLayout.TCZYX,
+        original_voxel_size=VoxelSize(),
+    )
+    view = streaming_module._DirectInputImage(lazy, properties)
+    assert view.shape == (1, 1, 1, 4, 4)
+    assert view.image_layout is ImageLayout.TCZYX
+    assert view.is_timeseries
+    frame = view.timepoint_view(0)
+    assert isinstance(frame, streaming_module._DirectInputImage)
+    assert frame.shape == (1, 1, 4, 4)
+    assert frame.image_layout is ImageLayout.CZYX
+    assert not frame.is_timeseries
 
 
 def test_device_working_set_coefficient_cuda_safety_fraction_and_batch_cap(
@@ -1707,6 +1741,44 @@ def test_timeseries_admission_failure_does_not_leak_stale_frame_indices(
         return original_check(task_name, working_set, context=context)
 
     monkeypatch.setattr(streaming_module, "check_working_set", failing_check)
+    observations = []
+    base_executor = streaming_module.BoundedTimepointExecutor
+
+    class ObservingExecutor(base_executor):
+        def run(self, frame_fn, kwargs, **run_kwargs):
+            original_admission = self.admission_check
+            attempts = []
+
+            def recording_admission(index, frame_kwargs):
+                attempts.append(index)
+                try:
+                    if original_admission is not None:
+                        original_admission(index, frame_kwargs)
+                finally:
+                    # The admitted index must travel with the frame kwargs,
+                    # including when the admission callback rejects the frame.
+                    assert frame_kwargs.get("_frame_index") == index
+
+            frame_indices = []
+
+            def recording_frame_fn(**frame_kwargs):
+                frame_indices.append(frame_kwargs["_frame_index"])
+                return frame_fn(**frame_kwargs)
+
+            self.admission_check = recording_admission
+            try:
+                outcome = super().run(recording_frame_fn, kwargs, **run_kwargs)
+            finally:
+                self.admission_check = original_admission
+                observations.append(
+                    {
+                        "attempts": list(attempts),
+                        "frame_indices": list(frame_indices),
+                    }
+                )
+            return outcome
+
+    monkeypatch.setattr(streaming_module, "BoundedTimepointExecutor", ObservingExecutor)
     kwargs = {
         "image": image,
         "model_name": None,
@@ -1723,13 +1795,54 @@ def test_timeseries_admission_failure_does_not_leak_stale_frame_indices(
             unet_prediction_task(**kwargs)
     assert build_indices == [0]
     assert source.request_count == 0
+    assert observations[-1] == {"attempts": [0, 1], "frame_indices": [0]}
 
     build_indices.clear()
+    observations.clear()
     tracker = _Tracker()
     with streaming_mode(True):
         results = unet_prediction_task(**kwargs, _tracker=tracker)
     assert build_indices == [0, 1, 2]
     assert source.request_count == 0
+    assert observations[-1] == {
+        "attempts": [0, 1, 2],
+        "frame_indices": [0, 1, 2],
+    }
+
+    direct_kwargs = {
+        "raw": image.lazy_data,
+        "input_layout": "TYX",
+        "model_name": None,
+        "model_id": None,
+        "patch": (1, 2, 2),
+        "patch_halo": (0, 1, 1),
+        "device": "cpu",
+        "config_path": config,
+        "model_weights_path": weights,
+        "disable_tqdm": True,
+    }
+    fail_state["armed"] = True
+    build_indices.clear()
+    observations.clear()
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError, match="admission failed"):
+            unet_prediction_streaming(**direct_kwargs)
+    assert build_indices == [0]
+    assert source.request_count == 0
+    assert observations[-1] == {"attempts": [0, 1], "frame_indices": [0]}
+
+    build_indices.clear()
+    observations.clear()
+    with streaming_mode(True):
+        direct = unet_prediction_streaming(**direct_kwargs)
+    assert direct.shape == (3, 2, 1, 4, 4)
+    assert build_indices == [0, 1, 2]
+    assert source.request_count == 0
+    assert observations[-1] == {
+        "attempts": [0, 1, 2],
+        "frame_indices": [0, 1, 2],
+    }
     dask.compute(*(result.lazy_data for result in results))
     assert tracker.progress == tracker.total == 3
+    assert np.asarray(direct.compute()).shape == (3, 2, 1, 4, 4)
     _bounded_requests(source, raw.shape)

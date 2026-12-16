@@ -58,13 +58,20 @@ lazy read chunks were overridden to plane-aligned slices.
 
 Timepoints are sequenced explicitly: for each timepoint the planes are read
 through a serialized plane-read/barrier chain, and the next timepoint's solve
-task depends on the previous timepoint's last plane barrier.  Thus a
-timepoint's staged file is fully consumed (and automatically released) before
-the next timepoint creates staging, bounding live staging files to one per run
-while computing all timepoints or reading them lazily in order.  A failed
-timepoint aborts only staging states registered in the same timepoint-run
-group; concurrent independent runs keep their handles and never read zeros
-from an aborted stage.
+task depends on the previous timepoint's last plane barrier.  Before a
+timepoint solve creates staging, any still-active retained staging from
+another timepoint state in the same run group is unlinked and marked
+exhausted.  Thus at solve start all previous-timepoint planes have been read,
+the previous staging file is removed before the next file is created, and at
+most one staging file is live per run even when repeated reads retained an
+earlier timepoint's file; computing all timepoints or reading them lazily in
+order stays bounded.  An exhausted prior timepoint still refuses direct reads
+as already consumed/exhausted and, for sequential results, can be re-solved by
+a later separate compute (which in turn supersedes other live staging in the
+same run); a composite result refuses re-solve after its task-private
+superpixel store was released.  A failed timepoint aborts only staging states
+registered in the same timepoint-run group; concurrent independent runs keep
+their handles and never read zeros from an aborted stage.
 
 Post-minsize filtering and component fill:
 
@@ -2509,6 +2516,22 @@ class _StagingGroup:
                     exc_info=True,
                 )
 
+    def exhaust_other_staging(self, keep: "_StreamingGaspState") -> None:
+        with self._lock:
+            if self._aborted:
+                return
+            states = list(self._states)
+        for state in states:
+            if state is keep:
+                continue
+            try:
+                state.exhaust()
+            except Exception:  # pragma: no cover - cleanup must not mask solve
+                logger.debug(
+                    "failed to release superseded streaming GASP staging",
+                    exc_info=True,
+                )
+
 
 class _StreamingGaspState:
     """Runtime-only staged output state for one timepoint lazy result.
@@ -2524,8 +2547,13 @@ class _StreamingGaspState:
     blocks) keep the seekable file alive until explicit release/GC for both
     sequential and composite results.  Single-plane YX results retain the file
     until release/GC because a repeated sub-plane request cannot be observed
-    before the only plane is consumed.  Reads after release, abort, or full
-    consumption raise a structured error and never return zero labels.
+    before the only plane is consumed.  When another timepoint in the same run
+    starts solving, any such retained file is unlinked and the state is marked
+    exhausted without becoming permanently released, so at most one staging
+    file is live per run and sequential results can still be re-solved while
+    composite results refuse re-solve structurally.  Reads after release,
+    abort, or full/exhausted consumption raise a structured error and never
+    return zero labels.
     """
 
     def __init__(
@@ -2598,6 +2626,11 @@ class _StreamingGaspState:
     def is_released(self) -> bool:
         with self._lock:
             return self._released
+
+    @property
+    def is_exhausted(self) -> bool:
+        with self._lock:
+            return self._consumed and not self._released and not self._aborted
 
     @property
     def is_permanently_unavailable(self) -> bool:
@@ -2758,6 +2791,48 @@ class _StreamingGaspState:
     def abort_group(self, reason: str) -> None:
         self._group.abort(reason)
 
+    def exhaust(self) -> None:
+        """Unlink retained staging and mark this state exhausted, not released.
+
+        Used when another timepoint in the same run starts solving: all planes
+        of this timepoint have already been read via the timepoint barrier, so
+        its retained staging file must not overlap the next timepoint's live
+        staging file.  ``_consumed`` preserves read-after-exhaustion refusal
+        and lets sequential results re-solve (or composite results raise their
+        structured exhausted refusal when the private superpixel store is
+        gone), unlike permanent explicit release/abort.
+        """
+        path: Path | None = None
+        lease: ResourceLease | None = None
+        with self._lock:
+            if (
+                self._released
+                or self._aborted
+                or self._consumed
+                or self._path_holder[0] is None
+            ):
+                return
+            self._consumed = True
+            self._remaining_planes = set()
+            self._read_planes.clear()
+            self._repeated_read = False
+            lease = self._stage_lease
+            self._stage_lease = None
+            path = self._path_holder[0]
+            self._path_holder[0] = None
+        if lease is not None:
+            lease.release()
+        _unlink_staging_path(path)
+
+    def exhaust_other_timepoint_staging(self) -> None:
+        """Exhaust any other live staging state in this timepoint-run group."""
+        self._group.exhaust_other_staging(self)
+
+    def prepare_timepoint_solve(self) -> None:
+        """Check this state and drop superseded live staging before solving."""
+        self.check_available_for_solve()
+        self.exhaust_other_timepoint_staging()
+
     def cancel(self) -> None:
         self.release("cancelled")
 
@@ -2800,7 +2875,7 @@ def _solve_timepoint_task(
 ) -> None:
     """Stage a marked lazy boundary once, then solve one timepoint."""
     with _GASP_SOLVE_LOCK:
-        state.check_available_for_solve()
+        state.prepare_timepoint_solve()
         if state.has_active_staging():
             # A separate lazy compute request reuses the already staged output;
             # do not restage a lazy boundary source for repeated block reads.
@@ -2843,10 +2918,10 @@ def _solve_timepoint_core(
     cleanup_state: Any = None,
 ) -> None:
     """Run passes 0-2 for one timepoint and attach staging only on success."""
-    state.check_available_for_solve()
+    state.prepare_timepoint_solve()
     try:
         with _GASP_SOLVE_LOCK:
-            state.check_available_for_solve()
+            state.prepare_timepoint_solve()
             if state.has_active_staging():
                 # A separate lazy compute request reuses the already staged output.
                 return None

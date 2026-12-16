@@ -159,12 +159,23 @@ released superpixel store and raises a structured refusal. Reading a released,
 cancelled, aborted or exhausted staging state raises a structured refusal; it
 never returns zero labels.
 Timepoints are solved and projected in increasing order: the next timepoint's
-solve task depends on the previous timepoint's serialized plane-read barriers,
-so its staging is released before the next timepoint creates staging (at most
-one live staging file per run) while lazy per-timepoint outputs preserve their
-independent label spaces and can be computed separately without deadlock. A
-failed timepoint aborts only staging states in its own timepoint-run group;
-concurrent independent runs keep their staged outputs intact.
+solve task depends on the previous timepoint's serialized plane-read barriers.
+Before a timepoint solve creates staging, all earlier timepoint planes have
+therefore been read, and any still-active retained GASP staging from another
+timepoint state in the same run group is unlinked and marked exhausted. Thus
+the previous staging file is removed before the next staging file is created
+and at most one live GASP staging file exists per run, even when repeated
+plane reads retained an earlier timepoint's file (or a later separate compute
+re-solves a sequential timepoint and supersedes other live staging in the same
+run). Lazy per-timepoint outputs preserve their independent label spaces and
+can be computed separately without deadlock. An exhausted prior timepoint
+refuses direct reads as already consumed/exhausted; a sequential result can
+still be re-solved by a later separate compute, which creates new staging and
+consumes it normally, while a composite result raises its structured exhausted
+refusal because its task-private superpixel store has been released. Explicit
+release, cancel and abort remain permanent. A failed timepoint aborts only
+staging states in its own timepoint-run group; concurrent independent runs
+keep their staged outputs intact.
 
 The GASP admission model charges the superpixel node range, edge count and the
 per-plane accumulation scratch (edge-deduplication arrays and, for ticket 33,

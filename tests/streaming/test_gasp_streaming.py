@@ -137,6 +137,37 @@ def _staging_files():
     return set(glob.glob(pattern))
 
 
+def _record_staging_lifecycle(monkeypatch):
+    """Record GASP staging create/unlink order and peak live file count."""
+    real_mkstemp = tempfile.mkstemp
+    real_unlink = gasp_streaming_module._unlink_staging_path
+    events = []
+    live = set()
+    max_live = [0]
+
+    def recording_mkstemp(*args, **kwargs):
+        fd, path = real_mkstemp(*args, **kwargs)
+        for stale in tuple(live):
+            if not os.path.exists(stale):
+                live.discard(stale)
+        live.add(str(path))
+        max_live[0] = max(max_live[0], len(live))
+        events.append(("create", str(path)))
+        return fd, path
+
+    def recording_unlink(path):
+        existed = path is not None and os.path.exists(path)
+        result = real_unlink(path)
+        if existed:
+            live.discard(str(path))
+            events.append(("unlink", str(path)))
+        return result
+
+    monkeypatch.setattr(gasp_streaming_module.tempfile, "mkstemp", recording_mkstemp)
+    monkeypatch.setattr(gasp_streaming_module, "_unlink_staging_path", recording_unlink)
+    return events, live, max_live
+
+
 def _request_volume(region):
     return int(np.prod([entry.stop - entry.start for entry in region]))
 
@@ -2475,6 +2506,148 @@ def test_multi_timepoint_staging_file_count_and_disk_bound(tmp_path, monkeypatch
     assert _staging_files() == before
 
 
+def test_multi_timepoint_repeated_read_exhausts_prior_staging_before_next_solve(
+    monkeypatch,
+):
+    rng = np.random.default_rng(211)
+    shape = (2, 2, 4, 4)
+    superpixels = rng.integers(0, 6, size=shape).astype(np.uint32)
+    boundary = rng.random(shape).astype(np.float32)
+    chunks = (1, 1, 4, 4)
+    boundary_image, boundary_source = _make_lazy_image(
+        boundary, "TZYX", name="boundary_t", chunks=chunks
+    )
+    superpixel_image, superpixel_source = _make_lazy_image(
+        superpixels,
+        "TZYX",
+        name="superpixels_t",
+        semantic_type=SemanticType.SEGMENTATION,
+        chunks=chunks,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        expected = np.stack(
+            [
+                gasp(
+                    boundary[t],
+                    superpixels=superpixels[t],
+                    beta=0.5,
+                    post_minsize=0,
+                )
+                for t in range(shape[0])
+            ]
+        )
+
+    before = _staging_files()
+    events, _live, max_live = _record_staging_lifecycle(monkeypatch)
+    with streaming_mode(True):
+        result = clustering_segmentation_task(
+            image=boundary_image,
+            over_segmentation=superpixel_image,
+            mode="gasp",
+            beta=0.5,
+            post_min_size=0,
+        )
+    states = [
+        resource
+        for resource in result.runtime_resources
+        if hasattr(resource, "has_active_staging")
+    ]
+    assert len(states) == 2
+    state_t0, state_t1 = states
+
+    # Partial read followed by a full pass repeats plane 0 of T0, so T0 keeps
+    # its seekable staging file alive for repeated reads.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result.lazy_data[0, 0].compute(scheduler="single-threaded")
+        assert state_t0.has_active_staging()
+        assert len(_staging_files() - before) == 1
+        t0_path = next(iter(_staging_files() - before))
+        computed_t0 = result.lazy_data[0].compute(scheduler="single-threaded")
+    np.testing.assert_array_equal(computed_t0, expected[0])
+    assert state_t0.has_active_staging()
+    assert not state_t1.has_active_staging()
+    assert events == [("create", t0_path)]
+
+    # Requesting T1 solves it after the T0 plane barrier. T0's retained file
+    # must be unlinked and T0 marked exhausted before T1's file is created.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        computed_t1 = result.lazy_data[1].compute(scheduler="single-threaded")
+    np.testing.assert_array_equal(computed_t1, expected[1])
+    assert max_live[0] == 1
+    assert state_t0.is_exhausted
+    assert not state_t0.is_released
+    assert not state_t0.is_aborted
+    assert not state_t0.has_active_staging()
+    assert not os.path.exists(t0_path)
+    assert not state_t1.has_active_staging()
+    assert _staging_files() == before
+    creates = [
+        (index, path) for index, (kind, path) in enumerate(events) if kind == "create"
+    ]
+    assert len(creates) == 2
+    assert creates[0] == (0, t0_path)
+    t1_path = creates[1][1]
+    assert ("unlink", t0_path) in events
+    assert events.index(("unlink", t0_path)) < creates[1][0]
+    assert ("unlink", t1_path) in events
+
+    # An exhausted state refuses direct reads, while a sequential timepoint
+    # can still be re-solved by a later separate compute.
+    with pytest.raises(StreamingUnsupportedError, match="already consumed"):
+        state_t0.read_plane(0)
+    boundary_requests = boundary_source.request_count
+    superpixel_requests = superpixel_source.request_count
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        resolved_t0 = result.lazy_data[0].compute(scheduler="single-threaded")
+    np.testing.assert_array_equal(resolved_t0, expected[0])
+    assert boundary_source.request_count > boundary_requests
+    assert superpixel_source.request_count > superpixel_requests
+    assert not state_t0.has_active_staging()
+    assert _staging_files() == before
+    assert max_live[0] == 1
+    result.release_runtime_resources()
+    assert _staging_files() == before
+
+    # Dropping a partially requested T1 after T0's repeated-read staging was
+    # superseded leaves only T1's live staging file, cleaned by GC.
+    def produce_and_drop():
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with streaming_mode(True):
+                dropped = clustering_segmentation_task(
+                    image=boundary_image,
+                    over_segmentation=superpixel_image,
+                    mode="gasp",
+                    beta=0.5,
+                    post_min_size=0,
+                )
+        dropped_states = [
+            resource
+            for resource in dropped.runtime_resources
+            if hasattr(resource, "has_active_staging")
+        ]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            dropped.lazy_data[0, 0].compute(scheduler="single-threaded")
+            dropped.lazy_data[0].compute(scheduler="single-threaded")
+            assert dropped_states[0].has_active_staging()
+            dropped.lazy_data[1, 0].compute(scheduler="single-threaded")
+        assert dropped_states[0].is_exhausted
+        assert not dropped_states[0].has_active_staging()
+        assert dropped_states[1].has_active_staging()
+        assert len(_staging_files() - before) == 1
+
+    produce_and_drop()
+    gc.collect()
+    gc.collect()
+    assert max_live[0] == 1
+    assert _staging_files() == before
+
+
 def test_plane_and_bbox_scratch_working_set_and_seam_refusal(monkeypatch):
     plane_shape = (8, 8)
     plane_voxels = int(np.prod(plane_shape))
@@ -3494,6 +3667,141 @@ def test_streaming_aio_watershed_gasp_timeseries_independent_and_cleanup(
     assert all(not path.exists() for path in created_dirs)
     assert _staging_files() == before_staging
     result.release_runtime_resources()
+
+
+def test_streaming_aio_watershed_gasp_timeseries_repeated_read_prior_release(
+    monkeypatch,
+):
+    shape = (2, 2, 4, 4)
+    data, image, source = _aio_lazy_fixture(
+        shape=shape, layout="TZYX", seed=63, t_spacing=2.0
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        expected = np.stack(
+            [
+                _eager_aio(
+                    data[t],
+                    "ZYX",
+                    stacked=True,
+                    blockwise=False,
+                    min_size=1,
+                    beta=0.5,
+                    mode="gasp",
+                )
+                for t in range(shape[0])
+            ]
+        )
+
+    created_dirs = _record_temp_dirs(monkeypatch)
+    events, _live, max_live = _record_staging_lifecycle(monkeypatch)
+    before_staging = _staging_files()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with streaming_mode(True):
+            result = aio_watershed_task(
+                image=image,
+                nuclei=None,
+                stacked=True,
+                blockwise=False,
+                min_size=1,
+                beta=0.5,
+                mode="gasp",
+            )
+    states = [
+        resource
+        for resource in result.runtime_resources
+        if hasattr(resource, "has_active_staging")
+    ]
+    assert len(states) == 2
+    state_t0, state_t1 = states
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result.lazy_data[0, 0].compute(scheduler="single-threaded")
+        assert state_t0.has_active_staging()
+        assert len(_staging_files() - before_staging) == 1
+        t0_path = next(iter(_staging_files() - before_staging))
+        computed_t0 = result.lazy_data[0].compute(scheduler="single-threaded")
+    np.testing.assert_array_equal(computed_t0, expected[0])
+    assert state_t0.has_active_staging()
+    assert events == [("create", t0_path)]
+    # The task-private superpixel store is still deleted after the solve.
+    assert created_dirs
+    assert all(not path.exists() for path in created_dirs)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        computed_t1 = result.lazy_data[1].compute(scheduler="single-threaded")
+    np.testing.assert_array_equal(computed_t1, expected[1])
+    assert max_live[0] == 1
+    assert state_t0.is_exhausted
+    assert not state_t0.is_released
+    assert not state_t0.is_aborted
+    assert not state_t0.has_active_staging()
+    assert not os.path.exists(t0_path)
+    assert not state_t1.has_active_staging()
+    assert _staging_files() == before_staging
+    assert all(not path.exists() for path in created_dirs)
+    creates = [
+        (index, path) for index, (kind, path) in enumerate(events) if kind == "create"
+    ]
+    assert len(creates) == 2
+    assert creates[0] == (0, t0_path)
+    assert events.index(("unlink", t0_path)) < creates[1][0]
+
+    with pytest.raises(StreamingUnsupportedError, match="already consumed"):
+        state_t0.read_plane(0)
+    # The composite superpixel store was released after T0's solve, so a
+    # later separate compute of exhausted T0 refuses before any new reads.
+    reads_before_refusal = source.request_count
+    dirs_before_refusal = list(created_dirs)
+    with pytest.raises(StreamingUnsupportedError, match="exhausted"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result.lazy_data[0].compute(scheduler="single-threaded")
+    assert source.request_count == reads_before_refusal
+    assert created_dirs == dirs_before_refusal
+    assert _staging_files() == before_staging
+    result.release_runtime_resources()
+    assert _staging_files() == before_staging
+
+    def produce_and_drop():
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with streaming_mode(True):
+                dropped = aio_watershed_task(
+                    image=image,
+                    nuclei=None,
+                    stacked=True,
+                    blockwise=False,
+                    min_size=1,
+                    beta=0.5,
+                    mode="gasp",
+                )
+        dropped_states = [
+            resource
+            for resource in dropped.runtime_resources
+            if hasattr(resource, "has_active_staging")
+        ]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            dropped.lazy_data[0, 0].compute(scheduler="single-threaded")
+            dropped.lazy_data[0].compute(scheduler="single-threaded")
+            assert dropped_states[0].has_active_staging()
+            dropped.lazy_data[1, 0].compute(scheduler="single-threaded")
+        assert dropped_states[0].is_exhausted
+        assert not dropped_states[0].has_active_staging()
+        assert dropped_states[1].has_active_staging()
+        assert len(_staging_files() - before_staging) == 1
+        assert all(not path.exists() for path in created_dirs)
+
+    produce_and_drop()
+    gc.collect()
+    gc.collect()
+    assert max_live[0] == 1
+    assert _staging_files() == before_staging
+    del data
 
 
 def test_streaming_aio_watershed_capability_and_refusals_before_reads(

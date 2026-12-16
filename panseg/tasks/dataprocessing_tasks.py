@@ -1,12 +1,22 @@
 import logging
+from collections.abc import Mapping
+from typing import Any
 
 import numpy as np
 
 from panseg.core.image import (
     ImageDimensionality,
     ImageLayout,
+    ImageProperties,
     PanSegImage,
     SemanticType,
+)
+from panseg.core.streaming import (
+    StreamingCapability,
+    StreamingUnsupportedError,
+    WorkingSet,
+    is_streaming,
+    max_chunk_bytes,
 )
 from panseg.functionals.dataprocessing import (
     ImagePairOperation,
@@ -14,6 +24,7 @@ from panseg.functionals.dataprocessing import (
     image_gaussian_smoothing,
     image_rescale,
     process_images,
+    process_images_lazy,
     relabel_segmentation,
     remove_false_positives_by_foreground_probability,
     set_biggest_instance_to_zero,
@@ -22,6 +33,132 @@ from panseg.io.voxelsize import VoxelSize
 from panseg.tasks import task_tracker, timepoint_map
 
 logger = logging.getLogger(__name__)
+
+_IMAGE_PAIR_OPERATIONS = frozenset({"add", "multiply", "subtract", "divide", "max"})
+
+
+def _crop_slices_for_image(image: PanSegImage, rectangle, crop_z):
+    layout = image.image_layout
+    spatial_axes = layout.spatial_axis_indices
+    spatial_shape = tuple(image.shape[axis] for axis in spatial_axes)
+    if layout.dimensionality == ImageDimensionality.TWO:
+        x_slice, y_slice = _compute_slices_2d(rectangle, spatial_shape)
+        spatial_slices = (x_slice, y_slice)
+    else:
+        z_slice, x_slice, y_slice = _compute_slices_3d(rectangle, crop_z, spatial_shape)
+        spatial_slices = (z_slice, x_slice, y_slice)
+    crop_slices: list[slice | int] = [slice(None)] * len(image.shape)
+    for axis, spatial_slice in zip(spatial_axes, spatial_slices, strict=True):
+        crop_slices[axis] = spatial_slice
+    return tuple(crop_slices)
+
+
+def _check_crop_streaming(kwargs: Mapping[str, Any]):
+    image = kwargs.get("image")
+    if not isinstance(image, PanSegImage):
+        raise StreamingUnsupportedError(
+            "image_cropping_task", "image input is required"
+        )
+    if image.is_multichannel:
+        raise StreamingUnsupportedError(
+            "image_cropping_task",
+            "Cropping is not supported for multichannel images.",
+        )
+    if image.image_layout not in {
+        ImageLayout.YX,
+        ImageLayout.ZYX,
+        ImageLayout.TYX,
+        ImageLayout.TZYX,
+    }:
+        raise StreamingUnsupportedError(
+            "image_cropping_task",
+            f"unsupported image axes {image.image_layout.value!r} for cropping",
+        )
+    try:
+        _crop_slices_for_image(
+            image,
+            kwargs.get("rectangle"),
+            kwargs.get("crop_z", (0, 100)),
+        )
+    except Exception as error:
+        raise StreamingUnsupportedError(
+            "image_cropping_task", f"Invalid crop parameters: {error}"
+        ) from error
+    chunk_bytes = max_chunk_bytes(image.lazy_data)
+    return WorkingSet(
+        unit_name="one cropped image chunk",
+        decoded_input=chunk_bytes,
+        output_buffers=chunk_bytes,
+    )
+
+
+def _check_set_voxel_size_streaming(kwargs: Mapping[str, Any]):
+    try:
+        VoxelSize(voxels_size=kwargs["voxel_size"])
+    except Exception as error:
+        raise StreamingUnsupportedError("set_voxel_size_task", str(error)) from error
+    return WorkingSet(unit_name="metadata-only voxel-size update")
+
+
+def _check_set_t_spacing_streaming(kwargs: Mapping[str, Any]):
+    image = kwargs.get("image")
+    try:
+        if isinstance(image, PanSegImage):
+            properties = image.properties.model_dump()
+            properties["t_spacing"] = kwargs.get("t_spacing")
+            properties["t_unit"] = kwargs.get("t_unit", "s")
+            ImageProperties(**properties)
+        else:
+            t_spacing = kwargs.get("t_spacing")
+            if t_spacing is not None and t_spacing <= 0:
+                raise ValueError("Time spacing must be positive")
+    except Exception as error:
+        raise StreamingUnsupportedError("set_t_spacing_task", str(error)) from error
+    return WorkingSet(unit_name="metadata-only time-spacing update")
+
+
+def _paired_frame_shape(image: PanSegImage) -> tuple[int, ...]:
+    if not image.is_timeseries:
+        return tuple(image.shape)
+    time_axis = image.time_axis
+    assert time_axis is not None, "No time axis known!"
+    return tuple(
+        extent for index, extent in enumerate(image.shape) if index != time_axis
+    )
+
+
+def _check_image_pair_operation_streaming(kwargs: Mapping[str, Any]):
+    operation = kwargs.get("operation")
+    if operation not in _IMAGE_PAIR_OPERATIONS:
+        raise StreamingUnsupportedError(
+            "image_pair_operation_task", f"Unsupported operation: {operation}"
+        )
+    image1 = kwargs.get("image1")
+    image2 = kwargs.get("image2")
+    if not isinstance(image1, PanSegImage) or not isinstance(image2, PanSegImage):
+        raise StreamingUnsupportedError(
+            "image_pair_operation_task",
+            "image1 and image2 must both be PanSegImage inputs",
+        )
+    shape1 = _paired_frame_shape(image1)
+    shape2 = _paired_frame_shape(image2)
+    if shape1 != shape2:
+        raise StreamingUnsupportedError(
+            "image_pair_operation_task",
+            "Streaming image-pair operations require matching input shapes, "
+            f"got {shape1} and {shape2}",
+        )
+    bytes1 = max_chunk_bytes(image1.lazy_data)
+    bytes2 = max_chunk_bytes(image2.lazy_data)
+    normalize = bool(kwargs.get("normalize_input")) or bool(
+        kwargs.get("normalize_output")
+    )
+    return WorkingSet(
+        unit_name="one pointwise image block",
+        decoded_input=bytes1 + bytes2,
+        task_scratch=(bytes1 + bytes2) if normalize else 0,
+        output_buffers=max(bytes1, bytes2),
+    )
 
 
 @task_tracker
@@ -89,8 +226,10 @@ def _cropping(data, crop_slices):
     return data[crop_slices]
 
 
-@task_tracker
-@timepoint_map
+@task_tracker(
+    streaming=StreamingCapability(check=_check_crop_streaming),
+)
+@timepoint_map(streaming_whole_image=True)
 def image_cropping_task(
     image: PanSegImage, rectangle=None, crop_z: tuple[int, int] = (0, 100)
 ) -> PanSegImage:
@@ -108,13 +247,11 @@ def image_cropping_task(
     if image.is_multichannel:
         raise ValueError("Cropping is not supported for multichannel images.")
 
-    data = image.get_data()
+    data = image.lazy_data
 
-    # Compute crop slices
-    if image.dimensionality == ImageDimensionality.TWO:
-        crop_slices = _compute_slices_2d(rectangle, data.shape)
-    else:
-        crop_slices = _compute_slices_3d(rectangle, crop_z, data.shape)
+    # Compute crop slices on the spatial axes, leaving T untouched. Slicing a
+    # lazy Dask array reads only the source chunks intersecting the crop.
+    crop_slices = _crop_slices_for_image(image, rectangle, crop_z)
 
     # Perform cropping on the data
     cropped_data = _cropping(data, crop_slices)
@@ -125,8 +262,8 @@ def image_cropping_task(
     return cropped_image
 
 
-@task_tracker
-@timepoint_map
+@task_tracker(streaming=StreamingCapability(check=_check_set_voxel_size_streaming))
+@timepoint_map(streaming_whole_image=True)
 def set_voxel_size_task(
     image: PanSegImage, voxel_size: tuple[float, float, float]
 ) -> PanSegImage:
@@ -148,8 +285,8 @@ def set_voxel_size_task(
     return new_image
 
 
-@task_tracker
-@timepoint_map
+@task_tracker(streaming=StreamingCapability(check=_check_set_t_spacing_streaming))
+@timepoint_map(streaming_whole_image=True)
 def set_t_spacing_task(
     image: PanSegImage, t_spacing: float | None, t_unit: str = "s"
 ) -> PanSegImage:
@@ -171,11 +308,31 @@ def set_t_spacing_task(
     Returns:
         PanSegImage: new image with the new time spacing
     """
+    effective_t_spacing = t_spacing
+    effective_t_unit = t_unit
+    if (
+        image.is_timeseries
+        and t_spacing is None
+        and image.properties.t_spacing is not None
+    ):
+        # Mirror the frame-by-frame wrapper's shared-spacing fallback: the
+        # whole-series streaming path has no restack step, so preserve the
+        # known spacing here with the same warning.
+        logger.warning(
+            "Task %s: per-timepoint outputs carry no t_spacing, "
+            "falling back to the inputs' shared t_spacing (%g s). "
+            "Derive task outputs from their input (derive_new) or "
+            "set t_spacing explicitly to avoid this.",
+            "set_t_spacing_task",
+            image.properties.t_spacing,
+        )
+        effective_t_spacing = image.properties.t_spacing
+        effective_t_unit = "s"
     new_image = image.derive_new(
         image.lazy_data,
         name=f"{image.name}_set_t_spacing",
-        t_spacing=t_spacing,
-        t_unit=t_unit,
+        t_spacing=effective_t_spacing,
+        t_unit=effective_t_unit,
     )
     return new_image
 
@@ -422,7 +579,9 @@ def relabel_segmentation_task(
     return new_image
 
 
-@task_tracker
+@task_tracker(
+    streaming=StreamingCapability(check=_check_image_pair_operation_streaming)
+)
 @timepoint_map(broadcast=True)
 def image_pair_operation_task(
     image1: PanSegImage,
@@ -448,14 +607,24 @@ def image_pair_operation_task(
     Returns:
         PanSegImage: New image resulting from the operation.
     """
-    result = process_images(
-        image1.get_data(),
-        image2.get_data(),
-        operation=operation,
-        normalize_input=normalize_input,
-        clip_output=clip_output,
-        normalize_output=normalize_output,
-    )
+    if is_streaming():
+        result = process_images_lazy(
+            image1.lazy_data,
+            image2.lazy_data,
+            operation=operation,
+            normalize_input=normalize_input,
+            clip_output=clip_output,
+            normalize_output=normalize_output,
+        )
+    else:
+        result = process_images(
+            image1.get_data(),
+            image2.get_data(),
+            operation=operation,
+            normalize_input=normalize_input,
+            clip_output=clip_output,
+            normalize_output=normalize_output,
+        )
     new_image = image1.derive_new(
         result, name=f"{image1.name}_{operation}_{image2.name}"
     )

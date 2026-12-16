@@ -907,8 +907,9 @@ def _timepoint_map_streaming(
     are non-computing views, every body receives lazy data, and no source
     pixel read or progress happens while the result graph is built. Such
     tasks still run one metadata-only body per admitted timepoint and add no
-    stacked pixel graph beyond their lazy pieces; a dedicated metadata-only
-    pass that skips per-frame bodies entirely is deferred to ticket 24.
+    stacked pixel graph beyond their lazy pieces. Tasks that can operate on
+    the whole timeseries directly opt into ``@timepoint_map(
+    streaming_whole_image=True)`` to skip per-frame bodies and restacking.
     """
     capability = workflow_handler.func_registry.get_streaming_capability(task_name)
 
@@ -949,10 +950,36 @@ def _timepoint_map_streaming(
     return accumulator.finish()
 
 
+def _timepoint_map_streaming_whole(
+    func: Callable,
+    kwargs: dict,
+    *,
+    broadcast: bool,
+    task_name: str,
+) -> Any:
+    """Streaming path for tasks that operate on the whole lazy timeseries.
+
+    Metadata-only edits and whole-array lazy slicing do not need per-frame
+    bodies or restacking: the pairing plan is validated metadata-only (no
+    timepoint views or pixel reads), the tracker total is set without
+    reporting progress for graph construction, and the task body runs once
+    with the full image(s).
+    """
+    plan = BoundedTimepointExecutor(task_name).plan(kwargs, broadcast=broadcast)
+    tracker = kwargs.get("_tracker")
+    if tracker is not None:
+        tracker.total = plan.n_timepoints
+    call_kwargs = dict(kwargs)
+    if "_tracker" in call_kwargs:
+        call_kwargs["_tracker"] = None
+    return func(**call_kwargs)
+
+
 def timepoint_map(
     func: Callable | None = None,
     *,
     broadcast: bool = False,
+    streaming_whole_image: bool = False,
 ):
     """
     Decorator that runs a task frame-by-frame over timeseries input.
@@ -996,14 +1023,25 @@ def timepoint_map(
       compute pixel data (zero pixel reads and zero progress while the output
       graph is constructed), and frame contexts inherit streaming mode so
       working-set rechecks stay active inside frame bodies.
+    - With ``streaming_whole_image=True`` the streaming path skips the
+      per-frame bodies and restacking entirely: the body receives the whole
+      lazy timeseries once after metadata-only pairing validation. Eager mode
+      is unchanged and still runs the frame-by-frame loop.
 
     Args:
         func (Callable): The task function wrapped by this decorator.
         broadcast (bool): Opt in to applying still-image inputs to every
             timepoint instead of rejecting mixed inputs.
+        streaming_whole_image (bool): In streaming mode call the task body
+            once on the whole lazy timeseries instead of splitting frames.
+            Intended for metadata-only edits and whole-array lazy slicing;
+            the body must preserve the timeseries layout and spacing itself.
     """
 
     def _inner_decorator(func):
+        if streaming_whole_image:
+            setattr(func, "__panseg_streaming_whole_image__", True)
+
         @wraps(func)
         def wrapper(*args, **kwargs):
             assert len(args) == 0, (
@@ -1023,6 +1061,13 @@ def timepoint_map(
                 return func(*args, **kwargs)
 
             if is_streaming():
+                if getattr(func, "__panseg_streaming_whole_image__", False):
+                    return _timepoint_map_streaming_whole(
+                        func,
+                        kwargs,
+                        broadcast=broadcast,
+                        task_name=_task_name(func),
+                    )
                 return _timepoint_map_streaming(
                     func,
                     kwargs,

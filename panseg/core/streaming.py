@@ -227,6 +227,29 @@ class DeviceWorkingSet:
             raise ValueError("DeviceWorkingSet.bytes must be non-negative")
 
 
+def max_chunk_bytes(data: Any) -> int:
+    """Metadata-only byte size of the largest decoded block of an array.
+
+    Dask arrays report the largest chunk footprint from their chunk metadata;
+    NumPy-backed arrays report their full size because their data is already
+    resident. No pixel data is read.
+    """
+    itemsize = int(getattr(data.dtype, "itemsize", 0))
+    chunks = getattr(data, "chunks", None)
+    if isinstance(chunks, tuple) and all(isinstance(axis, tuple) for axis in chunks):
+        if getattr(data, "ndim", 0) == 0:
+            return itemsize
+        axis_chunks = tuple(axis for axis in chunks if len(axis))
+        if not axis_chunks:
+            return 0
+        max_voxels = math.prod(max(int(size) for size in axis) for axis in axis_chunks)
+        return max_voxels * itemsize
+    nbytes = getattr(data, "nbytes", None)
+    if nbytes is not None:
+        return int(nbytes)
+    return math.prod(int(size) for size in data.shape) * itemsize
+
+
 StreamingCapabilityCheck = Callable[
     [Mapping[str, Any]], "WorkingSet | Iterable[WorkingSet] | None"
 ]
@@ -518,6 +541,7 @@ __all__ = [
     "execution_mode",
     "host_memory_budget",
     "is_streaming",
+    "max_chunk_bytes",
     "remaining_host_memory",
     "reset_streaming_mode",
     "set_streaming_mode",

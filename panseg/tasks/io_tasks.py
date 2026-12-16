@@ -5,12 +5,19 @@ from typing import Any, Optional
 from panseg.core.image import (
     _DEFAULT_IMAGE_NAME,
     PanSegImage,
+    SemanticType,
     import_image,
+    merge_compatibility_error,
     plan_streaming_export,
     plan_streaming_import,
     save_image,
 )
-from panseg.core.streaming import StreamingCapability
+from panseg.core.streaming import (
+    StreamingCapability,
+    StreamingUnsupportedError,
+    WorkingSet,
+    max_chunk_bytes,
+)
 from panseg.io.io import natural_sort_key
 from panseg.tasks import task_tracker
 from panseg.tasks.workflow_handler import RunTimeInputSchema, Task_message
@@ -172,7 +179,59 @@ def export_image_task(
     return None
 
 
-@task_tracker(stack_level=True)
+def _merge_channel_free_shape(image: PanSegImage) -> tuple[int, ...]:
+    channel_axis = image.channel_axis
+    if channel_axis is None:
+        return tuple(image.shape)
+    return tuple(
+        extent for index, extent in enumerate(image.shape) if index != channel_axis
+    )
+
+
+def _check_merge_streaming(kwargs: Mapping[str, Any]):
+    images = [kwargs[key] for key in sorted(kwargs.keys())]
+    if not images:
+        raise StreamingUnsupportedError(
+            "merge_channels_task", "merge_channels_task needs at least one image"
+        )
+    for key in sorted(kwargs.keys()):
+        if not isinstance(kwargs[key], PanSegImage):
+            raise StreamingUnsupportedError(
+                "merge_channels_task",
+                f"input {key!r} is not a PanSegImage",
+            )
+    if len(images) > 1:
+        first = images[0]
+        first_shape = _merge_channel_free_shape(first)
+        for image in images[1:]:
+            compatibility_error = merge_compatibility_error(first, image)
+            if compatibility_error is not None:
+                raise StreamingUnsupportedError(
+                    "merge_channels_task", compatibility_error
+                )
+            if _merge_channel_free_shape(image) != first_shape:
+                raise StreamingUnsupportedError(
+                    "merge_channels_task",
+                    "Images can't be merged, input shapes differ outside the "
+                    f"channel axis: {first_shape} and {_merge_channel_free_shape(image)}",
+                )
+        if first.semantic_type == SemanticType.SEGMENTATION:
+            raise StreamingUnsupportedError(
+                "merge_channels_task",
+                "Label images should not have channel axis",
+            )
+    max_bytes = max(max_chunk_bytes(image.lazy_data) for image in images)
+    return WorkingSet(
+        unit_name="one merged channel chunk",
+        decoded_input=max_bytes,
+        output_buffers=max_bytes,
+    )
+
+
+@task_tracker(
+    stack_level=True,
+    streaming=StreamingCapability(check=_check_merge_streaming),
+)
 def merge_channels_task(**kwargs) -> PanSegImage:
     """Merge an arbitrary number of PanSegImages
 

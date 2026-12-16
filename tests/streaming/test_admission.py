@@ -416,16 +416,17 @@ def test_data_dependent_recheck_refuses_before_allocation_or_read(low_budget):
     assert source.request_count == 0
 
 
-def test_direct_gui_export_and_merge_refused_before_reads(tmp_path):
+def test_direct_gui_merge_admitted_lazily_and_export_refused_before_reads(tmp_path):
     left, left_source = make_lazy_image(np.zeros((4, 4), dtype=np.float32))
     right, right_source = make_lazy_image(
         np.ones((4, 4), dtype=np.float32), name="right"
     )
 
     with streaming_mode(True):
-        with pytest.raises(StreamingUnsupportedError) as merge_exc:
-            merge_channels_task(image_0=left, image_1=right)
-        assert merge_exc.value.task_name == "merge_channels_task"
+        merged = merge_channels_task(image_0=left, image_1=right)
+        assert merged.is_lazy
+        assert merged.image_layout == ImageLayout.CYX
+        assert merged.shape == (2, 4, 4)
 
         with pytest.raises(StreamingUnsupportedError) as export_exc:
             export_image_task(

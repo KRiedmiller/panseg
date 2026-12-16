@@ -21,6 +21,7 @@ from panseg.functionals.dataprocessing.dataprocessing import (
     normalize_01,
     normalize_01_channel_wise,
     process_images,
+    process_images_lazy,
     scale_image_to_voxelsize,
     select_channel,
     subtract_images,
@@ -53,6 +54,7 @@ __all__ = [
     # simple image operations
     "ImagePairOperation",
     "process_images",
+    "process_images_lazy",
     "max_images",
     "add_images",
     "subtract_images",

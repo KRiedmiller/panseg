@@ -1,0 +1,628 @@
+"""Lazy, bounded-memory native U-Net prediction for a single spatial frame.
+
+The eager path stays in :mod:`panseg.functionals.prediction.prediction`. This
+module shares its planner (:func:`resolve_native_unet_plan`), patch grid
+(:func:`patch_starts`), input framing, output activation and halo/activation
+post-processing, and replaces only the full-volume padding/statistics/output
+accumulators with lazy bounded tasks:
+
+* global mean/std are lazy Dask reductions over the original unpadded float32
+  input (all input channels) and are shared by every patch task;
+* a patch read maps padded halo coordinates through the existing two-stage
+  reflection directly to a bounded slice of the unpadded input;
+* each patch forward returns all output channels together, and every output
+  block task reduces its contributing patches in native tile order into
+  block-local sums and counts before cropping the halo and averaging;
+* output blocks are published as chunks of one lazy Dask array, so the task
+  layer can expose one lazy ``PanSegImage`` per output channel.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import threading
+from bisect import bisect_right
+from pathlib import Path
+from typing import Any, cast
+
+import dask
+import dask.array as da
+import numpy as np
+import torch
+
+from panseg.core.streaming import (
+    StreamingUnsupportedError,
+    WorkingSet,
+    check_working_set,
+    execution_mode,
+    is_streaming,
+)
+from panseg.functionals.dataprocessing.dataprocessing import (
+    fix_layout_to_CZYX,
+    fix_layout_to_ZYX,
+)
+from panseg.functionals.precision import AmpSetting, amp_context, validate_amp
+from panseg.functionals.prediction.prediction import (
+    NativeUNetPlan,
+    load_native_unet_architecture,
+    load_native_unet_weights,
+    resolve_native_unet_plan,
+)
+from panseg.functionals.prediction.utils.array_predictor import (
+    finalize_patch_predictions,
+    resolve_output_activation,
+    run_model_forward,
+)
+from panseg.functionals.prediction.utils.size_finder import channels_last_3d_enabled
+from panseg.functionals.prediction.utils.slice_builder import patch_starts
+from panseg.functionals.training.augs import Standardize, ToTensor
+from panseg.functionals.transfer import to_device
+
+logger = logging.getLogger(__name__)
+
+TASK_NAME = "unet_prediction_task"
+SUPPORTED_LAYOUTS = frozenset({"YX", "ZYX", "CYX", "CZYX"})
+
+# One model forward at a time bounds the active patch batch per process; Dask
+# can still evaluate independent statistics/output-block tasks concurrently.
+_MODEL_FORWARD_LOCK = threading.Lock()
+
+
+def unet_streaming_working_set(plan: NativeUNetPlan) -> WorkingSet:
+    """Host working unit of one streaming patch and its output block group.
+
+    Depends only on the resolved spatial plan, never on the input extent, so
+    growing the image adds output blocks but not a larger working unit.
+    """
+    patch_voxels = math.prod(plan.patch)
+    model_input = tuple(p + 2 * h for p, h in zip(plan.patch, plan.patch_halo))
+    model_input_voxels = math.prod(model_input)
+    halo_voxels = max(0, model_input_voxels - patch_voxels)
+    input_bytes = plan.in_channels * 4  # float32 input patch
+
+    # The output block grid uses one patch-shaped block per dimension. Bound
+    # the number of native patches that can intersect one block: regular
+    # starts are at most `stride` apart, plus at most one flush-to-edge start.
+    max_patches = 1
+    for block_len, patch_len, stride in zip(plan.patch, plan.patch, plan.stride):
+        span = max(block_len + patch_len - 2, 0)
+        max_patches *= span // max(int(stride), 1) + 2
+
+    patch_result_bytes = patch_voxels * plan.out_channels * 4
+    block_accumulator_bytes = patch_voxels * plan.out_channels * 4
+    block_count_bytes = patch_voxels * 1  # uint8 visit counts
+    block_output_bytes = patch_voxels * plan.out_channels * 4
+
+    return WorkingSet(
+        unit_name="one U-Net patch and output block",
+        # source slice plus halo; the patch task also holds one standardized
+        # copy and its temporary arithmetic buffers
+        decoded_input=patch_voxels * input_bytes,
+        halos=halo_voxels * input_bytes,
+        task_scratch=2 * model_input_voxels * input_bytes,
+        # block-local sums/counts/output and the contributing patch results
+        output_buffers=(
+            block_accumulator_bytes
+            + block_count_bytes
+            + block_output_bytes
+            + max_patches * patch_result_bytes
+        ),
+    )
+
+
+def _resolve_plan(
+    image_shape: tuple[int, ...],
+    layout: str,
+    *,
+    model_name: str | None,
+    model_id: str | None,
+    model_update: bool,
+    config_path: Path | None,
+    model_weights_path: Path | None,
+    patch: tuple[int, int, int] | None,
+    patch_halo: tuple[int, int, int] | None,
+    device: str,
+    amp: AmpSetting,
+    log_plan: bool,
+):
+    model, model_config, weights_path = load_native_unet_architecture(
+        model_name=model_name,
+        model_id=model_id,
+        model_update=model_update,
+        config_path=config_path,
+        model_weights_path=model_weights_path,
+    )
+    plan = resolve_native_unet_plan(
+        tuple(image_shape),
+        layout,
+        model,
+        model_config,
+        patch=patch,
+        patch_halo=patch_halo,
+        device=device,
+        amp=amp,
+        log_plan=log_plan,
+    )
+    return plan, model, weights_path
+
+
+def _check_layout(image) -> None:
+    layout = str(getattr(getattr(image, "image_layout", None), "value", None))
+    if getattr(image, "is_timeseries", False) or "T" in layout:
+        raise StreamingUnsupportedError(
+            TASK_NAME,
+            "time series inputs are not supported in streaming U-Net prediction "
+            "yet; a single spatial frame is required",
+        )
+    if layout not in SUPPORTED_LAYOUTS:
+        raise StreamingUnsupportedError(
+            TASK_NAME,
+            f"unsupported image layout {layout!r}; supported single-frame "
+            f"layouts are: {', '.join(sorted(SUPPORTED_LAYOUTS))}",
+        )
+
+
+def _check_channel_layout(image, plan: NativeUNetPlan) -> None:
+    channel_axis = getattr(image, "channel_axis", None)
+    n_channels = int(image.shape[channel_axis]) if channel_axis is not None else 1
+    if plan.in_channels > 1:
+        if channel_axis is None or n_channels != plan.in_channels:
+            raise StreamingUnsupportedError(
+                TASK_NAME,
+                f"unsupported input layout/channels {image.image_layout.value!r} "
+                f"({n_channels} channel(s)); the streaming model expects "
+                f"{plan.in_channels} input channels",
+            )
+    elif n_channels != 1:
+        raise StreamingUnsupportedError(
+            TASK_NAME,
+            f"unsupported input layout/channels {image.image_layout.value!r} "
+            f"({n_channels} channels); the streaming model expects a "
+            "single-channel spatial input",
+        )
+
+
+def check_unet_prediction_streaming(kwargs: dict[str, Any]) -> WorkingSet:
+    """Metadata-only streaming capability check for `unet_prediction_task`."""
+    image = kwargs.get("image")
+    if image is None:
+        raise StreamingUnsupportedError(TASK_NAME, "missing image input")
+    _check_layout(image)
+    amp = validate_amp("auto")
+    plan, _, _ = _resolve_plan(
+        tuple(image.shape),
+        image.image_layout.value,
+        model_name=kwargs.get("model_name"),
+        model_id=kwargs.get("model_id"),
+        model_update=bool(kwargs.get("model_update", False)),
+        config_path=kwargs.get("config_path"),
+        model_weights_path=kwargs.get("model_weights_path"),
+        patch=kwargs.get("patch"),
+        patch_halo=kwargs.get("patch_halo"),
+        device=kwargs.get("device", "cuda"),
+        amp=amp,
+        log_plan=False,
+    )
+    _check_channel_layout(image, plan)
+    return unet_streaming_working_set(plan)
+
+
+def _reflect_indices(coords: np.ndarray, length: int) -> np.ndarray:
+    """Map coordinates through NumPy's ``mode='reflect'`` (no edge repeat)."""
+    coords = np.asarray(coords, dtype=np.int64)
+    if length <= 1:
+        return np.zeros_like(coords, dtype=np.int64)
+    period = 2 * (length - 1)
+    folded = np.mod(coords, period)
+    return np.where(folded < length, folded, period - folded).astype(np.int64)
+
+
+def _raw_patch_indices(
+    start: int,
+    patch_len: int,
+    halo: int,
+    domain_len: int,
+    raw_len: int,
+) -> np.ndarray:
+    """Original-input indices for a patch window with two-stage reflection.
+
+    Eager prediction first reflects the high end of the input up to the aligned
+    domain, then mirror-pads the halo around that domain. Composing the two
+    reflections gives the exact original index for every padded coordinate.
+    """
+    padded = np.arange(start - halo, start + patch_len + halo, dtype=np.int64)
+    domain_coords = _reflect_indices(padded, domain_len)
+    return _reflect_indices(domain_coords, raw_len)
+
+
+def _axis_source_bounds(
+    start: int,
+    patch_len: int,
+    halo: int,
+    domain_len: int,
+    raw_len: int,
+) -> tuple[int, int]:
+    indices = _raw_patch_indices(start, patch_len, halo, domain_len, raw_len)
+    return int(indices.min()), int(indices.max()) + 1
+
+
+def _source_bounds(
+    patch_start: tuple[int, int, int], plan: NativeUNetPlan
+) -> tuple[tuple[int, int], tuple[int, int], tuple[int, int]]:
+    z, y, x = (
+        _axis_source_bounds(start, patch_len, halo, domain_len, raw_len)
+        for start, patch_len, halo, domain_len, raw_len in zip(
+            patch_start,
+            plan.patch,
+            plan.patch_halo,
+            plan.domain_shape,
+            plan.raw_shape,
+        )
+    )
+    return z, y, x
+
+
+def _numpy_input_chunks(
+    layout: str, shape: tuple[int, ...], patch: tuple[int, int, int]
+) -> tuple[int, ...]:
+    """Bounded chunks for an eager NumPy input converted to a lazy source."""
+    chunks = []
+    for axis, extent in zip(layout, shape):
+        if axis == "Z":
+            chunk = patch[0]
+        elif axis == "Y":
+            chunk = patch[1]
+        elif axis == "X":
+            chunk = patch[2]
+        else:
+            chunk = extent
+        chunks.append(max(1, min(int(extent), int(chunk))))
+    return tuple(chunks)
+
+
+def _stats_pair(mean, std):
+    """Single shared Dask task for the per-frame mean/std scalars."""
+    return mean, std
+
+
+def _predict_patch_task(
+    source_slice: np.ndarray,
+    patch_start: tuple[int, int, int],
+    source_lo: tuple[int, int, int],
+    raw_shape: tuple[int, int, int],
+    domain_shape: tuple[int, int, int],
+    patch_shape: tuple[int, int, int],
+    halo_shape: tuple[int, int, int],
+    out_channels: int,
+    multichannel_input: bool,
+    model,
+    activate,
+    stats,
+    device: str,
+    amp: AmpSetting,
+    model_is_2d: bool,
+    channels_last_3d: bool,
+    working_set: WorkingSet,
+    streaming_enabled: bool,
+) -> np.ndarray:
+    if streaming_enabled:
+        with execution_mode(True):
+            check_working_set(
+                TASK_NAME,
+                working_set,
+                context="before patch read/allocation",
+            )
+
+    indices = [
+        _raw_patch_indices(start, patch_len, halo, domain_len, raw_len) - lo
+        for start, patch_len, halo, domain_len, raw_len, lo in zip(
+            patch_start,
+            patch_shape,
+            halo_shape,
+            domain_shape,
+            raw_shape,
+            source_lo,
+        )
+    ]
+    ix = np.ix_(*indices)
+    if multichannel_input:
+        patch = source_slice[(slice(None),) + ix]
+    else:
+        patch = source_slice[ix]
+    patch = np.asarray(patch, dtype=np.float32)
+
+    mean, std = stats
+    standardized = Standardize(mean=mean, std=std)(patch)
+    tensor = ToTensor(expand_dims=True)(standardized).unsqueeze(0)
+    tensor = to_device(tensor, device)
+
+    with _MODEL_FORWARD_LOCK, amp_context(amp, device), torch.no_grad():
+        prediction = run_model_forward(
+            model,
+            tensor,
+            model_is_2d=model_is_2d,
+            channels_last_3d=channels_last_3d,
+        )
+        result = finalize_patch_predictions(prediction, halo_shape, activate)
+
+    # Drop the batch axis and keep the configured output channels.
+    return result[0][:out_channels]
+
+
+def _evaluate_output_block_task(
+    block_shape: tuple[int, int, int],
+    contributor_specs: list[tuple[tuple[slice, ...], tuple[slice, ...]]],
+    patch_results: list[np.ndarray],
+    out_channels: int,
+    working_set: WorkingSet,
+    streaming_enabled: bool,
+) -> np.ndarray:
+    if streaming_enabled:
+        with execution_mode(True):
+            check_working_set(
+                TASK_NAME,
+                working_set,
+                context="before output block allocation",
+            )
+
+    sums = np.zeros((out_channels, *block_shape), dtype=np.float32)
+    counts = np.zeros(block_shape, dtype=np.uint8)
+    for (dest_slices, patch_slices), patch_result in zip(
+        contributor_specs, patch_results
+    ):
+        sums[(slice(None),) + dest_slices] += patch_result[
+            (slice(None),) + patch_slices
+        ]
+        counts[dest_slices] += 1
+    return sums / counts
+
+
+def _partition_axis(extent: int, block: int) -> list[tuple[int, int]]:
+    return [
+        (start, min(start + block, extent)) for start in range(0, extent, max(1, block))
+    ]
+
+
+def _block_index(starts: list[int], position: int) -> int:
+    return max(0, bisect_right(starts, position) - 1)
+
+
+def _contributor_specs(
+    patch_start: tuple[int, int, int],
+    patch_shape: tuple[int, int, int],
+    block_start: tuple[int, int, int],
+    block_stop: tuple[int, int, int],
+) -> tuple[tuple[slice, ...], tuple[slice, ...]]:
+    dest = []
+    source = []
+    for p0, psize, b0, b1 in zip(patch_start, patch_shape, block_start, block_stop):
+        lo = max(p0, b0)
+        hi = min(p0 + psize, b1)
+        dest.append(slice(lo - b0, hi - b0))
+        source.append(slice(lo - p0, hi - p0))
+    return tuple(dest), tuple(source)
+
+
+def _assemble_block_grid(blocks: list[list[list[da.Array]]]) -> da.Array:
+    rows = [
+        [da.concatenate(block_row, axis=3) for block_row in plane] for plane in blocks
+    ]
+    planes = [da.concatenate(row, axis=2) for row in rows]
+    return da.concatenate(planes, axis=1)
+
+
+def unet_prediction_streaming(
+    raw,
+    input_layout: str,
+    model_name: str | None,
+    model_id: str | None,
+    patch: tuple[int, int, int] | None = None,
+    patch_halo: tuple[int, int, int] | None = None,
+    single_batch_mode: bool = True,
+    device: str = "cuda",
+    model_update: bool = False,
+    disable_tqdm: bool = False,
+    config_path: Path | None = None,
+    model_weights_path: Path | None = None,
+    tracker=None,
+    amp: AmpSetting = "auto",
+    channels_last_3d: bool = False,
+    task_name: str = TASK_NAME,
+) -> da.Array:
+    """Lazy native U-Net prediction for one spatial frame.
+
+    Returns a Dask array shaped ``(out_channels, Z, Y, X)`` (with singleton Z
+    for 2D layouts), mirroring `unet_prediction` but without allocating a
+    padded input volume or full-volume output accumulators. `single_batch_mode`
+    and `tracker` are accepted for parity with the eager surface; single-frame
+    streaming evaluates one patch at a time and reports progress only as Dask
+    work completes.
+    """
+    del single_batch_mode, tracker  # accelerator batching/progress are ticket 31
+    amp = validate_amp(amp)
+    layout = str(getattr(input_layout, "value", input_layout))
+
+    model, model_config, weights_path = load_native_unet_architecture(
+        model_name=model_name,
+        model_id=model_id,
+        model_update=model_update,
+        config_path=config_path,
+        model_weights_path=model_weights_path,
+    )
+    plan = resolve_native_unet_plan(
+        tuple(raw.shape),
+        layout,
+        model,
+        model_config,
+        patch=patch,
+        patch_halo=patch_halo,
+        device=device,
+        amp=amp,
+        channels_last_3d=channels_last_3d,
+        log_plan=True,
+    )
+    working_set = unet_streaming_working_set(plan)
+    check_working_set(
+        task_name,
+        working_set,
+        context="before streaming U-Net prediction graph/allocation",
+    )
+
+    load_native_unet_weights(model, weights_path)
+    activate = resolve_output_activation(model)
+    model.eval()
+    model = model.to(device)
+    channels_last = channels_last_3d_enabled(model, device, channels_last_3d)
+    if channels_last:
+        model = model.to(memory_format=torch.channels_last_3d)
+
+    if isinstance(raw, da.Array):
+        raw_lazy = raw
+    else:
+        raw_array = np.asarray(raw)
+        raw_lazy = da.from_array(
+            raw_array,
+            chunks=_numpy_input_chunks(layout, raw_array.shape, plan.patch),
+        )
+
+    if plan.multichannel_input:
+        layout_fixed = fix_layout_to_CZYX(raw_lazy, cast(Any, plan.input_layout))
+    else:
+        layout_fixed = fix_layout_to_ZYX(raw_lazy, cast(Any, plan.input_layout))
+    raw_f32 = layout_fixed.astype(np.float32)
+
+    # One global pair of statistics over the original unpadded float32 input,
+    # including all input channels; Dask reduces the source chunks in bounded
+    # passes and the small scalars are shared by every patch task.
+    mean = da.mean(raw_f32).astype(np.float32)
+    std = da.std(raw_f32).astype(np.float32)
+    # One delayed node owns both statistics so every patch task shares the
+    # same computed scalars (Dask delayed does not deduplicate a collection
+    # passed directly to multiple tasks).
+    stats = dask.delayed(_stats_pair, pure=False)(mean, std)
+
+    starts = patch_starts(plan.domain_shape, plan.patch, plan.stride)
+    streaming_enabled = is_streaming()
+
+    patch_results: list[Any] = []
+    for start in starts:
+        bounds = _source_bounds(start, plan)
+        spatial_index = tuple(slice(lo, hi) for lo, hi in bounds)
+        if plan.multichannel_input:
+            source_slice = raw_f32[(slice(None),) + spatial_index]
+        else:
+            source_slice = raw_f32[spatial_index]
+        delayed_patch = dask.delayed(_predict_patch_task, pure=False)(
+            source_slice,
+            start,
+            (bounds[0][0], bounds[1][0], bounds[2][0]),
+            plan.raw_shape,
+            plan.domain_shape,
+            plan.patch,
+            plan.patch_halo,
+            plan.out_channels,
+            plan.multichannel_input,
+            model,
+            activate,
+            stats,
+            device,
+            amp,
+            plan.model_is_2d,
+            channels_last,
+            working_set,
+            streaming_enabled,
+        )
+        patch_results.append(delayed_patch)
+
+    partitions = [
+        _partition_axis(extent, block)
+        for extent, block in zip(plan.raw_shape, plan.patch)
+    ]
+    axis_starts = [[start for start, _ in blocks] for blocks in partitions]
+    block_contributors: dict[
+        tuple[int, int, int],
+        list[tuple[int, tuple[slice, ...], tuple[slice, ...]]],
+    ] = {}
+
+    for patch_index, start in enumerate(starts):
+        stop = tuple(s + p for s, p in zip(start, plan.patch))
+        if any(p0 >= extent for p0, extent in zip(start, plan.raw_shape)):
+            # A flush-tail patch lying wholly in the aligned domain padding
+            # never contributes to the cropped output.
+            continue
+        index_ranges = []
+        for axis, (p0, p1, blocks, starts_, extent) in enumerate(
+            zip(start, stop, partitions, axis_starts, plan.raw_shape)
+        ):
+            if p1 <= 0:
+                index_ranges.append(())
+                continue
+            first = _block_index(starts_, max(0, p0))
+            last = _block_index(starts_, min(p1 - 1, extent - 1))
+            index_ranges.append(range(first, last + 1))
+        for iz in index_ranges[0]:
+            for iy in index_ranges[1]:
+                for ix in index_ranges[2]:
+                    block_start = (
+                        partitions[0][iz][0],
+                        partitions[1][iy][0],
+                        partitions[2][ix][0],
+                    )
+                    block_stop = (
+                        partitions[0][iz][1],
+                        partitions[1][iy][1],
+                        partitions[2][ix][1],
+                    )
+                    if not all(
+                        p0 < b1 and p1 > b0
+                        for p0, p1, b0, b1 in zip(start, stop, block_start, block_stop)
+                    ):
+                        continue
+                    dest, source = _contributor_specs(
+                        start, plan.patch, block_start, block_stop
+                    )
+                    block_contributors.setdefault((iz, iy, ix), []).append(
+                        (patch_index, dest, source)
+                    )
+
+    block_grid: list[list[list[da.Array]]] = []
+    for iz, (z0, z1) in enumerate(partitions[0]):
+        plane: list[list[da.Array]] = []
+        for iy, (y0, y1) in enumerate(partitions[1]):
+            row: list[da.Array] = []
+            for ix, (x0, x1) in enumerate(partitions[2]):
+                block_shape = (z1 - z0, y1 - y0, x1 - x0)
+                contributors = block_contributors.get((iz, iy, ix), [])
+                specs = [(dest, source) for _, dest, source in contributors]
+                delayed_results = [
+                    patch_results[patch_index] for patch_index, _, _ in contributors
+                ]
+                blocked = dask.delayed(_evaluate_output_block_task, pure=False)(
+                    block_shape,
+                    specs,
+                    delayed_results,
+                    plan.out_channels,
+                    working_set,
+                    streaming_enabled,
+                )
+                row.append(
+                    da.from_delayed(
+                        blocked,
+                        shape=(plan.out_channels, *block_shape),
+                        dtype=np.float32,
+                    )
+                )
+            plane.append(row)
+        block_grid.append(plane)
+
+    return _assemble_block_grid(block_grid)
+
+
+__all__ = [
+    "SUPPORTED_LAYOUTS",
+    "TASK_NAME",
+    "check_unet_prediction_streaming",
+    "unet_prediction_streaming",
+    "unet_streaming_working_set",
+]

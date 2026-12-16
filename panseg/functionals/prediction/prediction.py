@@ -1,6 +1,7 @@
 import logging
+from dataclasses import dataclass
 from pathlib import Path
-from typing import assert_never
+from typing import Any, Mapping, assert_never
 
 import numpy as np
 import torch
@@ -265,6 +266,184 @@ def biio_prediction(
     return named_pmaps  # list of CZYX arrays
 
 
+@dataclass(frozen=True)
+class NativeUNetPlan:
+    """Resolved patch plan shared by eager and streaming native prediction."""
+
+    raw_shape: tuple[int, int, int]
+    domain_shape: tuple[int, int, int]
+    patch: tuple[int, int, int]
+    patch_halo: tuple[int, int, int]
+    stride: tuple[int, int, int]
+    geometry: ModelGeometry
+    input_layout: str
+    multichannel_input: bool
+    in_channels: int
+    out_channels: int
+    model_is_2d: bool
+    auto_patch: bool
+    amp: AmpSetting
+
+
+def load_native_unet_architecture(
+    model_name: str | None,
+    model_id: str | None,
+    model_update: bool = False,
+    config_path: Path | None = None,
+    model_weights_path: Path | None = None,
+):
+    """Create a native U-Net architecture and config without loading weights.
+
+    Splitting model creation from state loading lets streaming admission inspect
+    the fixed plan metadata without reading input pixels or allocating model
+    weights, then load the weights only after admission succeeds.
+    """
+    if config_path is not None:  # Safari mode for custom models outside zoos
+        logger.info("Safari prediction: Running model from custom config path.")
+        model, model_config, model_path = model_zoo.get_model_by_config_path(
+            config_path, model_weights_path
+        )
+    elif model_id is not None:  # BioImage.IO zoo mode
+        logger.info("BioImage.IO prediction: Running model from BioImage.IO model zoo.")
+        model, model_config, model_path = model_zoo.get_model_by_id(model_id)
+    elif model_name is not None:  # PanSeg zoo mode
+        logger.info("Zoo prediction: Running model from PanSeg official zoo.")
+        model, model_config, model_path = model_zoo.get_model_by_name(
+            model_name, model_update=model_update
+        )
+    else:
+        raise ValueError(
+            "Either `model_name` or `model_id` or `model_path` must be provided."
+        )
+    return model, model_config, model_path
+
+
+def load_native_unet_weights(model, model_path) -> None:
+    """Load a native U-Net checkpoint into an already-created model."""
+    state = torch.load(model_path, map_location="cpu", weights_only=True)
+
+    if "model_state_dict" in state:  # Model weights format may vary between versions
+        state = state["model_state_dict"]
+    model.load_state_dict(state)
+
+
+def resolve_native_unet_plan(
+    input_shape: tuple[int, ...],
+    input_layout: str | ImageLayout,
+    model,
+    model_config: Mapping[str, Any],
+    patch: tuple[int, int, int] | None = None,
+    patch_halo: tuple[int, int, int] | None = None,
+    device: str = "cuda",
+    *,
+    amp: AmpSetting = "auto",
+    channels_last_3d: bool = False,
+    log_plan: bool = True,
+) -> NativeUNetPlan:
+    """Resolve the native patch/halo/domain plan for one spatial input frame.
+
+    Only metadata and the model architecture are read; input pixels are never
+    touched. Both `unet_prediction` and streaming prediction use this planner so
+    automatic/manual patch, halo, geometry, increment, stride and alignment stay
+    identical.
+    """
+    layout = str(getattr(input_layout, "value", input_layout))
+    amp = validate_amp(amp)
+
+    if layout == "YX":
+        raw_shape = (1,) + tuple(input_shape)
+    elif layout == "ZYX":
+        raw_shape = tuple(input_shape)
+    elif layout == "CYX":
+        raw_shape = (1,) + tuple(input_shape[1:])
+    elif layout == "CZYX":
+        raw_shape = tuple(input_shape[1:])
+    else:
+        raise ValueError(f"Unsupported input layout {input_layout!r}")
+
+    assert len(raw_shape) == 3
+    raw_shape = (int(raw_shape[0]), int(raw_shape[1]), int(raw_shape[2]))
+
+    # One architecture traversal per prediction: the default halo, the
+    # pre-probe checks and the final validation all share this geometry.
+    geometry = model_geometry(model)
+    in_channels = int(model_config["in_channels"])
+    out_channels = int(model_config["out_channels"])
+    user_halo = patch_halo is not None
+    if patch_halo is None:
+        patch_halo = geometry.halo
+        if log_plan:
+            logger.info(f"Computed theoretical minimum halo from model: {patch_halo}")
+
+    # A manual patch is used verbatim, even on a small image; only the derived
+    # patch (from an auto-sized domain) must fit the architectural minimum.
+    if patch is None:
+        geometry.check_input(raw_shape)
+
+    # Predict on an aligned domain: SliceBuilder flushes the last patch start
+    # to `i - k`, which stays on the phase grid only when the domain is a
+    # multiple of the increment. Reflect-pad the domain up to it; the result is
+    # cropped back to `raw_shape` below.
+    domain_shape = geometry.aligned_shape(raw_shape)
+    auto_patch = patch is None
+    if auto_patch:
+        if user_halo and log_plan:
+            logger.info(
+                f"Using the manually specified halo {patch_halo} while deriving a "
+                "phase-aligned patch."
+            )
+        patch, patch_halo = find_feasible_patch_and_halo_shapes(
+            model,
+            in_channels,
+            domain_shape,
+            patch_halo,
+            device,
+            amp=amp,
+            channels_last_3d=channels_last_3d,
+            geometry=geometry,
+        )
+
+    geometry.check_patch(patch, patch_halo)
+    patch = (int(patch[0]), int(patch[1]), int(patch[2]))
+    patch_halo = (int(patch_halo[0]), int(patch_halo[1]), int(patch_halo[2]))
+    if auto_patch and log_plan:
+        _warn_inefficient_auto_patch(geometry, patch, patch_halo)
+
+    oversized_dims = [
+        f"{dim}: patch {p} > domain {s}"
+        for dim, p, s in zip(("Z", "Y", "X"), patch, domain_shape)
+        if p > s
+    ]
+    if oversized_dims:
+        raise ValueError(
+            f"Patch shape {tuple(patch)} is bigger than the aligned domain shape "
+            f"{tuple(domain_shape)} in: {', '.join(oversized_dims)}. "
+            "Reduce the patch size, or leave it unset to derive a feasible one."
+        )
+
+    if log_plan:
+        logger.info(
+            f"For raw in shape {tuple(input_shape)}: set patch shape {patch}, "
+            f"set halo shape {patch_halo}"
+        )
+
+    return NativeUNetPlan(
+        raw_shape=raw_shape,
+        domain_shape=(int(domain_shape[0]), int(domain_shape[1]), int(domain_shape[2])),
+        patch=patch,
+        patch_halo=patch_halo,
+        stride=geometry.stride_shape(patch),
+        geometry=geometry,
+        input_layout=layout,
+        multichannel_input=in_channels > 1,
+        in_channels=in_channels,
+        out_channels=out_channels,
+        model_is_2d=geometry.is_2d,
+        auto_patch=auto_patch,
+        amp=amp,
+    )
+
+
 def unet_prediction(
     raw: np.ndarray,
     input_layout: ImageLayout,
@@ -329,102 +508,35 @@ def unet_prediction(
         ValueError: If the patch or halo shape cannot run on the model.
     """
     amp = validate_amp(amp)
-    if config_path is not None:  # Safari mode for custom models outside zoos
-        logger.info("Safari prediction: Running model from custom config path.")
-        model, model_config, model_path = model_zoo.get_model_by_config_path(
-            config_path, model_weights_path
-        )
-    elif model_id is not None:  # BioImage.IO zoo mode
-        logger.info("BioImage.IO prediction: Running model from BioImage.IO model zoo.")
-        model, model_config, model_path = model_zoo.get_model_by_id(model_id)
-    elif model_name is not None:  # PanSeg zoo mode
-        logger.info("Zoo prediction: Running model from PanSeg official zoo.")
-        model, model_config, model_path = model_zoo.get_model_by_name(
-            model_name, model_update=model_update
-        )
-    else:
-        raise ValueError(
-            "Either `model_name` or `model_id` or `model_path` must be provided."
-        )
-    state = torch.load(model_path, map_location="cpu", weights_only=True)
+    model, model_config, model_path = load_native_unet_architecture(
+        model_name=model_name,
+        model_id=model_id,
+        model_update=model_update,
+        config_path=config_path,
+        model_weights_path=model_weights_path,
+    )
+    load_native_unet_weights(model, model_path)
 
-    if "model_state_dict" in state:  # Model weights format may vary between versions
-        state = state["model_state_dict"]
-    model.load_state_dict(state)
-
-    # One architecture traversal per prediction: the default halo, the
-    # pre-probe checks and the final validation all share this geometry.
-    geometry = model_geometry(model)
-    user_halo = patch_halo is not None
-    if patch_halo is None:
-        patch_halo = geometry.halo
-        logger.info(f"Computed theoretical minimum halo from model: {patch_halo}")
-
-    if input_layout == "YX":
-        raw_shape = (1,) + raw.shape
-    elif input_layout == "ZYX":
-        raw_shape = raw.shape
-    elif input_layout == "CYX":
-        raw_shape = (1,) + raw.shape[1:]
-    elif input_layout == "CZYX":
-        raw_shape = raw.shape[1:]
-
-    assert len(raw_shape) == 3
-    # A manual patch is used verbatim, even on a small image; only the derived
-    # patch (from an auto-sized domain) must fit the architectural minimum.
-    if patch is None:
-        geometry.check_input(raw_shape)
-
-    # Predict on an aligned domain: SliceBuilder flushes the last patch start
-    # to `i - k`, which stays on the phase grid only when the domain is a
-    # multiple of the increment. Reflect-pad the domain up to it; the result is
-    # cropped back to `raw_shape` below.
-    domain_shape = geometry.aligned_shape(raw_shape)
-    auto_patch = patch is None
-    if auto_patch:
-        if user_halo:
-            logger.info(
-                f"Using the manually specified halo {patch_halo} while deriving a "
-                "phase-aligned patch."
-            )
-        patch, patch_halo = find_feasible_patch_and_halo_shapes(
-            model,
-            model_config["in_channels"],
-            domain_shape,
-            patch_halo,
-            device,
-            amp=amp,
-            channels_last_3d=channels_last_3d,
-            geometry=geometry,
-        )
-
-    geometry.check_patch(patch, patch_halo)
-    if auto_patch:
-        _warn_inefficient_auto_patch(geometry, patch, patch_halo)
-
-    oversized_dims = [
-        f"{dim}: patch {p} > domain {s}"
-        for dim, p, s in zip(("Z", "Y", "X"), patch, domain_shape)
-        if p > s
-    ]
-    if oversized_dims:
-        raise ValueError(
-            f"Patch shape {tuple(patch)} is bigger than the aligned domain shape "
-            f"{tuple(domain_shape)} in: {', '.join(oversized_dims)}. "
-            "Reduce the patch size, or leave it unset to derive a feasible one."
-        )
-
-    logger.info(
-        f"For raw in shape {raw.shape}: set patch shape {patch}, set halo shape {patch_halo}"
+    plan = resolve_native_unet_plan(
+        raw.shape,
+        input_layout,
+        model,
+        model_config,
+        patch=patch,
+        patch_halo=patch_halo,
+        device=device,
+        amp=amp,
+        channels_last_3d=channels_last_3d,
+        log_plan=True,
     )
 
     predictor = ArrayPredictor(
         model=model,
-        in_channels=model_config["in_channels"],
-        out_channels=model_config["out_channels"],
+        in_channels=plan.in_channels,
+        out_channels=plan.out_channels,
         device=device,
-        patch=patch,
-        patch_halo=patch_halo,
+        patch=plan.patch,
+        patch_halo=plan.patch_halo,
         single_batch_mode=single_batch_mode,
         headless=False,
         verbose_logging=False,
@@ -434,26 +546,25 @@ def unet_prediction(
         channels_last_3d=channels_last_3d,
     )
 
-    if int(model_config["in_channels"]) > 1:  # if multi-channel input
-        raw = fix_layout_to_CZYX(raw, input_layout)
+    if plan.multichannel_input:  # if multi-channel input
+        raw = fix_layout_to_CZYX(raw, plan.input_layout)
         multichannel_input = True
     else:
-        raw = fix_layout_to_ZYX(raw, input_layout)
+        raw = fix_layout_to_ZYX(raw, plan.input_layout)
         multichannel_input = False
     raw = raw.astype("float32")
     augs = get_test_augmentations(
         raw
     )  # normalization stats of the original raw, before the domain pad
-    raw = pad_to_shape(raw, domain_shape)
-    stride = geometry.stride_shape(patch)
+    raw = pad_to_shape(raw, plan.domain_shape)
     slice_builder = SliceBuilder(
-        raw, label_dataset=None, patch_shape=patch, stride_shape=stride
+        raw, label_dataset=None, patch_shape=plan.patch, stride_shape=plan.stride
     )
     test_dataset = ArrayDataset(
         raw,
         slice_builder,
         augs,
-        halo_shape=patch_halo,
+        halo_shape=plan.patch_halo,
         multichannel=multichannel_input,
         verbose_logging=False,
     )
@@ -462,5 +573,5 @@ def unet_prediction(
     # `raw` was reflect-padded up to the phase-aligned domain, so the map covers
     # the padded extent; the public API returns the raw extent. The last three
     # axes are spatial even for 2D models (singleton z), so C stays untouched.
-    z, y, x = raw_shape
+    z, y, x = plan.raw_shape
     return prediction[..., :z, :y, :x]

@@ -2757,6 +2757,275 @@ def test_post_minsize_component_bbox_refusal_before_fill_reads(monkeypatch):
     assert _staging_files() == before_staging
 
 
+def _multi_seed_cross_slab_fixture():
+    shape = (8, 8, 8)
+    superpixels = np.zeros(shape, dtype=np.uint32)
+    superpixels[:, :, 0:2] = 1
+    superpixels[:, :, 2:3] = 2
+    superpixels[:, :, 3:8] = 3
+    boundary = np.zeros(shape, dtype=np.float32)
+    boundary[:, :, 1] = 1.0
+    boundary[:, :, 2] = 1.0
+    return boundary, superpixels
+
+
+def _two_dimensional_fallback_fixture():
+    shape = (16, 16)
+    superpixels = np.zeros(shape, dtype=np.uint32)
+    superpixels[:, 0:5] = 1
+    superpixels[:, 5:6] = 2
+    superpixels[:, 6:16] = 3
+    boundary = np.zeros(shape, dtype=np.float32)
+    boundary[:, 4] = 1.0
+    boundary[:, 5] = 1.0
+    return boundary, superpixels
+
+
+def _multi_round_slab_fixture(z_count=100, side=16):
+    """Middle full planes of small removed clusters between two outer seed planes."""
+    shape = (z_count, side, side)
+    superpixels = np.zeros(shape, dtype=np.uint32)
+    middle_labels = (np.arange(side * side, dtype=np.uint32) + 1).reshape(side, side)
+    for z_index in range(1, z_count - 1):
+        superpixels[z_index] = middle_labels
+    superpixels[0, :, : side // 2] = side * side + 1
+    superpixels[0, :, side // 2 :] = side * side + 2
+    superpixels[-1, :, : side // 2] = side * side + 3
+    superpixels[-1, :, side // 2 :] = side * side + 4
+    boundary = np.zeros(shape, dtype=np.float32)
+    for z_index in range(z_count):
+        plane = superpixels[z_index]
+        boundary[z_index, :, :-1] = np.maximum(
+            boundary[z_index, :, :-1],
+            (plane[:, :-1] != plane[:, 1:]).astype(np.float32),
+        )
+        boundary[z_index, :-1, :] = np.maximum(
+            boundary[z_index, :-1, :],
+            (plane[:-1, :] != plane[1:, :]).astype(np.float32),
+        )
+    boundary[0] = np.where(superpixels[0] != superpixels[1], 1.0, boundary[0]).astype(
+        np.float32
+    )
+    boundary[-2] = np.where(
+        superpixels[-2] != superpixels[-1], 1.0, boundary[-2]
+    ).astype(np.float32)
+    return boundary, superpixels
+
+
+def _eager_before_post_minsize(boundary, superpixels, beta):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return gasp(boundary, superpixels=superpixels, beta=beta, post_minsize=0)
+
+
+def _assert_fallback_invariants(before, streamed, repeated, *, post_minsize):
+    ids, counts = np.unique(before, return_counts=True)
+    surviving = ids[(counts >= post_minsize) & (ids != 0)]
+    assert surviving.size >= 2
+    surviving_mask = np.isin(before, surviving)
+    assert streamed.dtype == np.uint32
+    assert not np.any(streamed == 0)
+    np.testing.assert_array_equal(streamed[surviving_mask], before[surviving_mask])
+    assert np.all(np.isin(streamed[~surviving_mask], surviving))
+    np.testing.assert_array_equal(streamed, repeated)
+
+
+def _forbid_local_component_fill(monkeypatch):
+    monkeypatch.setattr(
+        gasp_streaming_module,
+        "_fill_component_local",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("component fill should use checkerboard fallback")
+        ),
+    )
+
+
+def test_post_minsize_checkerboard_multiseed_cross_slab_fallback_invariants(
+    monkeypatch,
+):
+    boundary, superpixels = _multi_seed_cross_slab_fixture()
+    budget = _fallback_budget(boundary, superpixels)
+    assert gasp_component_working_set((8, 8, 1), halo=1).total_bytes > budget
+    monkeypatch.setenv(BUDGET_ENV_VAR, str(budget))
+    _forbid_local_component_fill(monkeypatch)
+    before = _eager_before_post_minsize(boundary, superpixels, beta=0.5)
+
+    tile_counts = []
+    real_tiles = gasp_streaming_module._checkerboard_tiles_3d
+
+    def recording_tiles(*args, **kwargs):
+        tiles = real_tiles(*args, **kwargs)
+        tile_counts.append(len(tiles))
+        return tiles
+
+    monkeypatch.setattr(
+        gasp_streaming_module, "_checkerboard_tiles_3d", recording_tiles
+    )
+    watershed_shapes = []
+    real_watershed = gasp_streaming_module.bic.segmentation.watershed
+
+    def spy_watershed(height, markers):
+        watershed_shapes.append(tuple(np.asarray(height).shape))
+        return real_watershed(height, markers)
+
+    monkeypatch.setattr(
+        gasp_streaming_module.bic.segmentation, "watershed", spy_watershed
+    )
+    before_staging = _staging_files()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        first = np.asarray(
+            streaming_gasp(
+                boundary,
+                superpixels,
+                beta=0.5,
+                post_minsize=100,
+                streaming_enabled=True,
+            )
+        )
+        second = np.asarray(
+            streaming_gasp(
+                boundary,
+                superpixels,
+                beta=0.5,
+                post_minsize=100,
+                streaming_enabled=True,
+            )
+        )
+    assert _staging_files() == before_staging
+    _assert_fallback_invariants(before, first, second, post_minsize=100)
+    assert len(tile_counts) == 2
+    assert all(count > 1 for count in tile_counts)
+    assert len(watershed_shapes) >= sum(tile_counts)
+    assert all(len(shape) == 3 for shape in watershed_shapes)
+    assert all(shape[1:] == (8, 8) for shape in watershed_shapes)
+    # The cross-slab component is flooded per slab, not as the full 8-plane box.
+    assert max(shape[0] for shape in watershed_shapes) < 8
+
+
+def test_post_minsize_checkerboard_2d_block_fallback_invariants(monkeypatch):
+    boundary, superpixels = _two_dimensional_fallback_fixture()
+    budget = _fallback_budget(boundary, superpixels, plane_shape=(16, 16))
+    monkeypatch.setenv(BUDGET_ENV_VAR, str(budget))
+    monkeypatch.setattr(
+        gasp_streaming_module, "_GASP_COMPONENT_FILL_BYTES_PER_VOXEL", 2048
+    )
+    assert gasp_component_working_set((16, 1), halo=1).total_bytes > budget
+    _forbid_local_component_fill(monkeypatch)
+    before = _eager_before_post_minsize(boundary, superpixels, beta=0.5)
+
+    tile_counts = []
+    real_tiles = gasp_streaming_module._checkerboard_tiles_2d
+
+    def recording_tiles(*args, **kwargs):
+        tiles = real_tiles(*args, **kwargs)
+        tile_counts.append(len(tiles))
+        return tiles
+
+    monkeypatch.setattr(
+        gasp_streaming_module, "_checkerboard_tiles_2d", recording_tiles
+    )
+    watershed_shapes = []
+    real_watershed = gasp_streaming_module.bic.segmentation.watershed
+
+    def spy_watershed(height, markers):
+        watershed_shapes.append(tuple(np.asarray(height).shape))
+        return real_watershed(height, markers)
+
+    monkeypatch.setattr(
+        gasp_streaming_module.bic.segmentation, "watershed", spy_watershed
+    )
+    before_staging = _staging_files()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        first = np.asarray(
+            streaming_gasp(
+                boundary,
+                superpixels,
+                beta=0.5,
+                post_minsize=40,
+                streaming_enabled=True,
+            )
+        )
+        second = np.asarray(
+            streaming_gasp(
+                boundary,
+                superpixels,
+                beta=0.5,
+                post_minsize=40,
+                streaming_enabled=True,
+            )
+        )
+    assert _staging_files() == before_staging
+    _assert_fallback_invariants(before, first, second, post_minsize=40)
+    assert len(tile_counts) == 2
+    assert all(count > 1 for count in tile_counts)
+    assert len(watershed_shapes) >= sum(tile_counts)
+    assert all(len(shape) == 2 for shape in watershed_shapes)
+    assert max(max(shape) for shape in watershed_shapes) < 16
+
+
+def test_post_minsize_checkerboard_multiround_3d_slab_convergence(monkeypatch):
+    boundary, superpixels = _multi_round_slab_fixture()
+    budget = _fallback_budget(boundary, superpixels, plane_shape=(16, 16))
+    monkeypatch.setenv(BUDGET_ENV_VAR, str(budget))
+    assert gasp_component_working_set((98, 16, 16), halo=1).total_bytes > budget
+    _forbid_local_component_fill(monkeypatch)
+    before = _eager_before_post_minsize(boundary, superpixels, beta=0.5)
+
+    tile_counts = []
+    real_tiles = gasp_streaming_module._checkerboard_tiles_3d
+
+    def recording_tiles(*args, **kwargs):
+        tiles = real_tiles(*args, **kwargs)
+        tile_counts.append(len(tiles))
+        return tiles
+
+    monkeypatch.setattr(
+        gasp_streaming_module, "_checkerboard_tiles_3d", recording_tiles
+    )
+    watershed_shapes = []
+    real_watershed = gasp_streaming_module.bic.segmentation.watershed
+
+    def spy_watershed(height, markers):
+        watershed_shapes.append(tuple(np.asarray(height).shape))
+        return real_watershed(height, markers)
+
+    monkeypatch.setattr(
+        gasp_streaming_module.bic.segmentation, "watershed", spy_watershed
+    )
+    before_staging = _staging_files()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        first = np.asarray(
+            streaming_gasp(
+                boundary,
+                superpixels,
+                beta=0.5,
+                post_minsize=110,
+                streaming_enabled=True,
+            )
+        )
+        second = np.asarray(
+            streaming_gasp(
+                boundary,
+                superpixels,
+                beta=0.5,
+                post_minsize=110,
+                streaming_enabled=True,
+            )
+        )
+    assert _staging_files() == before_staging
+    _assert_fallback_invariants(before, first, second, post_minsize=110)
+    assert len(tile_counts) == 2
+    assert all(count > 1 for count in tile_counts)
+    # Interior slabs cannot flood until neighboring parity slabs have
+    # converged, so more than one bounded checkerboard retry pass is required.
+    assert len(watershed_shapes) > sum(tile_counts)
+    assert len(watershed_shapes) <= sum(count * (count + 1) for count in tile_counts)
+    assert all(len(shape) == 3 for shape in watershed_shapes)
+
+
 def test_clustering_streaming_capability_accepts_post_minsize_metadata_only(
     monkeypatch,
 ):
@@ -2812,6 +3081,7 @@ def _eager_aio(data, layout, **kwargs):
         return aio_watershed_task(image=image, nuclei=None, **kwargs).get_data()
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "shape,layout,min_size",
     [

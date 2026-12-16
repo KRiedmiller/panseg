@@ -103,3 +103,19 @@ the ELF graph and GASP solver on a 512x512 synthetic graph (262144 nodes,
 declared constants (192 B/node, 320 B/edge, 128 B/voxel plane scratch, plus
 48 B/node and 96 B/voxel when collecting bounding boxes) round those
 measurements up.
+
+## GASP post-minsize component fill
+
+With `post_minsize > 0`, removed GASP clusters are grouped into maximal zero
+components (including `-1` background and any removed cluster touching it) and
+filled by seeded watershed. A component whose bounding box plus halo fits the
+budget uses exact component-local watershed and matches eager labels. An
+oversized component falls back to bounded checkerboard Z-slabs (3D) or
+checkerboard 2D blocks: each pass floods one parity from the current staged
+labels, and a bounded number of retry passes must converge or the task refuses
+with `StreamingUnsupportedError`. Because slabs are flooded sequentially rather
+than in eager's single global watershed, the flood partition of removed pixels
+may differ from eager for this oversized-component fallback. The accepted
+invariants are that no zeros remain, surviving labels stay exact and immutable,
+every removed pixel is assigned to a valid surviving seed label, the fill
+converges within the retry bound, and the staged output cleans up normally.

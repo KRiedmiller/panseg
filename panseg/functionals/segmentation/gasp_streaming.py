@@ -230,6 +230,7 @@ class GaspRagFeatures:
     bbox_upper: np.ndarray | None = None
     background_bbox_lower: np.ndarray | None = None
     background_bbox_upper: np.ndarray | None = None
+    background_adjacent_nodes: np.ndarray | None = None
 
 
 def gasp_graph_working_set(
@@ -340,7 +341,7 @@ class _GaspZeroComponent:
     bbox_lower: tuple[int, ...]
     bbox_upper: tuple[int, ...]
     cluster_indices: tuple[int, ...]
-    is_background: bool = False
+    include_background: bool = False
 
 
 def _cluster_sizes_and_removed(
@@ -976,6 +977,7 @@ def _accumulate_edge_segment(
     node_range: int,
     node_working_set_bytes: int = 0,
     decoded_source_bytes: int = 0,
+    background_adjacent: np.ndarray | None = None,
 ) -> None:
     """Deduplicate one plane/interface's edges and merge into the graph."""
     ua = np.asarray(ua)
@@ -985,6 +987,21 @@ def _accumulate_edge_segment(
     values = np.asarray(values)
     if values.shape != ua.shape:
         raise ValueError("affinity values and edge labels must have the same shape")
+    if background_adjacent is not None:
+        u_background = ua < 0
+        v_background = va < 0
+        touches_background = np.concatenate(
+            [
+                va[u_background & (va >= 0)],
+                ua[v_background & (ua >= 0)],
+            ]
+        )
+        if touches_background.size:
+            touches_background = touches_background[
+                (touches_background >= 0) & (touches_background < node_range)
+            ]
+            if touches_background.size:
+                background_adjacent[touches_background.astype(np.intp)] = True
     mask = (ua >= 0) & (va >= 0) & (ua != va)
     if not np.any(mask):
         return
@@ -1207,7 +1224,9 @@ def _accumulate_from_sources(
     bbox_upper = None
     background_bbox_lower = None
     background_bbox_upper = None
+    background_adjacent_nodes = None
     if collect_bboxes:
+        background_adjacent_nodes = np.zeros(node_range, dtype=bool)
         spatial_ndim = 3 if superpixels_source.ndim == 3 else 2
         initial_lower = (
             np.array([z_count, plane_shape[0], plane_shape[1]], dtype=np.int64)
@@ -1316,6 +1335,7 @@ def _accumulate_from_sources(
                 node_range=node_range,
                 node_working_set_bytes=node_working_set_bytes,
                 decoded_source_bytes=decoded_source_bytes,
+                background_adjacent=background_adjacent_nodes,
             )
         if plane_shape[0] > 1:
             _accumulate_edge_segment(
@@ -1330,6 +1350,7 @@ def _accumulate_from_sources(
                 node_range=node_range,
                 node_working_set_bytes=node_working_set_bytes,
                 decoded_source_bytes=decoded_source_bytes,
+                background_adjacent=background_adjacent_nodes,
             )
         # Cross-plane +Z edge between z-1 (lower) and z uses labels from both
         # planes and the lower plane's boundary value.
@@ -1346,6 +1367,7 @@ def _accumulate_from_sources(
                 node_range=node_range,
                 node_working_set_bytes=node_working_set_bytes,
                 decoded_source_bytes=decoded_source_bytes,
+                background_adjacent=background_adjacent_nodes,
             )
         previous_superpixels = superpixels_plane
         previous_affinity = affinity
@@ -1399,6 +1421,7 @@ def _accumulate_from_sources(
         bbox_upper=bbox_upper,
         background_bbox_lower=background_bbox_lower,
         background_bbox_upper=background_bbox_upper,
+        background_adjacent_nodes=background_adjacent_nodes,
     )
 
 
@@ -1569,7 +1592,12 @@ def _build_zero_components(
 ) -> tuple[np.ndarray, np.ndarray, list[_GaspZeroComponent]]:
     """Build zeroed-component union-find, bounding boxes and node map.
 
-    Returns ``(filtered_lut, node_component, components)``.
+    Removed clusters are united through RAG edges and, when ``-1`` background
+    is present, background is included as a zero component united with every
+    removed cluster whose superpixels are face-adjacent to background.  This
+    keeps each maximal zero flood region in one seeded watershed, matching
+    eager ``apply_size_filter``.  Returns ``(filtered_lut, node_component,
+    components)``.
     """
     if features.bbox_lower is None or features.bbox_upper is None:
         raise ValueError("post_minsize filtering requires superpixel bounding boxes")
@@ -1589,9 +1617,17 @@ def _build_zero_components(
             f"no GASP cluster survives post_minsize={int(post_minsize)}; "
             "streaming GASP does not reproduce eager's unseeded minima fallback",
         )
+    background_present = bool(
+        features.has_background_label
+        and features.background_bbox_lower is not None
+        and features.background_bbox_upper is not None
+        and np.all(features.background_bbox_lower < features.background_bbox_upper)
+    )
     cluster_count = int(unique_clusters.size)
-    parent = np.arange(cluster_count, dtype=np.int64)
-    rank = np.zeros(cluster_count, dtype=np.int8)
+    background_index = cluster_count if background_present else -1
+    union_count = cluster_count + (1 if background_present else 0)
+    parent = np.arange(union_count, dtype=np.int64)
+    rank = np.zeros(union_count, dtype=np.int8)
 
     def find(index: int) -> int:
         root = index
@@ -1634,10 +1670,27 @@ def _build_zero_components(
         ):
             union(int(left_index), int(right_index))
 
+    if (
+        background_present
+        and features.background_adjacent_nodes is not None
+        and features.background_adjacent_nodes.size
+    ):
+        adjacent_nodes = np.flatnonzero(features.background_adjacent_nodes)
+        if adjacent_nodes.size:
+            adjacent_clusters = node_cluster_index[adjacent_nodes]
+            adjacent_clusters = adjacent_clusters[adjacent_clusters >= 0]
+            if adjacent_clusters.size:
+                adjacent_clusters = adjacent_clusters[removed_mask[adjacent_clusters]]
+            for cluster_index in np.unique(adjacent_clusters).tolist():
+                union(background_index, int(cluster_index))
+
     removed_indices = np.flatnonzero(removed_mask)
     root_groups: dict[int, list[int]] = {}
     for cluster_index in removed_indices.tolist():
         root_groups.setdefault(find(int(cluster_index)), []).append(int(cluster_index))
+    background_root = find(background_index) if background_present else -1
+    if background_present and background_root not in root_groups:
+        root_groups[background_root] = []
 
     spatial_ndim = features.bbox_lower.shape[1]
     find_inf = np.iinfo(np.int64).max
@@ -1658,8 +1711,25 @@ def _build_zero_components(
     components: list[_GaspZeroComponent] = []
     for root in sorted(root_groups):
         group = tuple(sorted(root_groups[root]))
-        lower = np.min(cluster_lower[list(group)], axis=0)
-        upper = np.max(cluster_upper[list(group)], axis=0)
+        include_background = background_present and root == background_root
+        if group:
+            lower = np.min(cluster_lower[list(group)], axis=0)
+            upper = np.max(cluster_upper[list(group)], axis=0)
+        else:
+            assert include_background
+            lower = np.asarray(features.background_bbox_lower, dtype=np.int64).copy()
+            upper = np.asarray(features.background_bbox_upper, dtype=np.int64).copy()
+        if include_background:
+            assert features.background_bbox_lower is not None
+            assert features.background_bbox_upper is not None
+            lower = np.minimum(
+                lower,
+                np.asarray(features.background_bbox_lower, dtype=np.int64),
+            )
+            upper = np.maximum(
+                upper,
+                np.asarray(features.background_bbox_upper, dtype=np.int64),
+            )
         if np.any(lower >= upper):
             continue
         component_id = len(components)
@@ -1671,26 +1741,7 @@ def _build_zero_components(
                 bbox_lower=tuple(int(value) for value in lower),
                 bbox_upper=tuple(int(value) for value in upper),
                 cluster_indices=group,
-            )
-        )
-
-    if (
-        features.has_background_label
-        and features.background_bbox_lower is not None
-        and features.background_bbox_upper is not None
-        and np.all(features.background_bbox_lower < features.background_bbox_upper)
-    ):
-        components.append(
-            _GaspZeroComponent(
-                component_id=len(components),
-                bbox_lower=tuple(
-                    int(value) for value in features.background_bbox_lower
-                ),
-                bbox_upper=tuple(
-                    int(value) for value in features.background_bbox_upper
-                ),
-                cluster_indices=(),
-                is_background=True,
+                include_background=include_background,
             )
         )
 
@@ -1712,7 +1763,7 @@ def _component_pixel_mask(
     region_upper: tuple[int, ...],
     spatial_ndim: int,
     *,
-    is_background: bool = False,
+    include_background: bool = False,
 ) -> np.ndarray:
     """Boolean mask of one component's pixels in a spatial region."""
     region_shape = tuple(
@@ -1725,18 +1776,18 @@ def _component_pixel_mask(
         plane = superpixel_source.read_plane(0)
         region = plane[y_lower:y_upper, x_lower:x_upper]
         signed = np.issubdtype(region.dtype, np.signedinteger)
-        if is_background:
-            if not signed:
-                return mask
-            return region == -1
-        assert node_component is not None
-        if signed:
-            valid = region >= 0
-            safe = np.where(valid, region, 0).astype(np.intp, copy=False)
-            mapped = node_component[safe]
-            return valid & (mapped == component_id)
-        safe = region.astype(np.intp, copy=False)
-        return node_component[safe] == component_id
+        if include_background and signed:
+            mask |= region == -1
+        if node_component is not None:
+            if signed:
+                valid = region >= 0
+                safe = np.where(valid, region, 0).astype(np.intp, copy=False)
+                mapped = node_component[safe]
+                mask |= valid & (mapped == component_id)
+            else:
+                safe = region.astype(np.intp, copy=False)
+                mask |= node_component[safe] == component_id
+        return mask
     z_lower, y_lower, x_lower = (
         int(region_lower[0]),
         int(region_lower[1]),
@@ -1750,20 +1801,19 @@ def _component_pixel_mask(
     for z_index in range(z_lower, z_upper):
         plane = superpixel_source.read_plane(z_index)
         region = plane[y_lower:y_upper, x_lower:x_upper]
+        row = mask[z_index - z_lower]
         signed = np.issubdtype(region.dtype, np.signedinteger)
-        if is_background:
+        if include_background and signed:
+            row |= region == -1
+        if node_component is not None:
             if signed:
-                mask[z_index - z_lower] = region == -1
-            continue
-        assert node_component is not None
-        if signed:
-            valid = region >= 0
-            safe = np.where(valid, region, 0).astype(np.intp, copy=False)
-            mapped = node_component[safe]
-            mask[z_index - z_lower] = valid & (mapped == component_id)
-        else:
-            safe = region.astype(np.intp, copy=False)
-            mask[z_index - z_lower] = node_component[safe] == component_id
+                valid = region >= 0
+                safe = np.where(valid, region, 0).astype(np.intp, copy=False)
+                mapped = node_component[safe]
+                row |= valid & (mapped == component_id)
+            else:
+                safe = region.astype(np.intp, copy=False)
+                row |= node_component[safe] == component_id
     return mask
 
 
@@ -1849,7 +1899,7 @@ def _fill_component_local(
         expanded_lower,
         expanded_upper,
         spatial_ndim,
-        is_background=component.is_background,
+        include_background=component.include_background,
     )
     result = np.asarray(
         bic.segmentation.watershed(height, markers),
@@ -2045,6 +2095,15 @@ def _fill_component_checkerboard(
     streaming_enabled: bool,
     bbox_error: StreamingUnsupportedError | None,
 ) -> None:
+    """Fill one oversized zero component with checkerboard slabs or 2D blocks.
+
+    This fallback is bounded and keeps surviving labels immutable, but unlike
+    exact component-local fill its sequential parity passes can change which
+    surviving seed reaches a removed pixel compared with eager's single global
+    watershed.  Only partition-level invariants (no zeros, surviving labels
+    exact, every removed pixel assigned to a surviving seed label, bounded
+    convergence) are guaranteed for components that take this path.
+    """
     if spatial_ndim == 3:
         tiles = _checkerboard_tiles_3d(
             component,
@@ -2122,7 +2181,7 @@ def _fill_component_checkerboard(
                     tile.inner_lower,
                     tile.inner_upper,
                     spatial_ndim,
-                    is_background=component.is_background,
+                    include_background=component.include_background,
                 )
                 before_values = markers[inner_in_expanded][inner_mask].copy()
                 result = np.asarray(
@@ -2705,8 +2764,13 @@ def streaming_gasp(
     when ``post_minsize == 0`` and ``uint32`` after post-minsize filtering.
     Constructing the graph performs metadata-only source/provenance/chunk
     checks and reads no pixels; computing it runs the bounded plane sweep,
-    solver, staged projection and post-minsize component fill.  The returned
-    array carries runtime-only staging resources via
+    solver, staged projection and post-minsize component fill.  Components
+    whose bounding box fits the budget use exact component-local seeded
+    watershed; oversized components fall back to bounded checkerboard slabs or
+    2D blocks, whose sequential parity passes may acceptably change the
+    removed-pixel partition relative to eager (surviving labels stay exact and
+    all removed pixels receive valid surviving labels without zeros).  The
+    returned array carries runtime-only staging resources via
     ``_panseg_runtime_resources`` (non-serialized) that are inherited by
     derived ``PanSegImage`` results.
     """

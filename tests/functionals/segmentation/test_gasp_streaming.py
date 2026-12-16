@@ -389,6 +389,32 @@ def _fallback_component_fixture(z_count=8):
     return boundary, superpixels
 
 
+def _background_touching_removed_fixture():
+    # Fuzz-derived deterministic fixture: shape (3, 8, 5), beta 0.8 and
+    # post_minsize 21 remove below-threshold clusters that touch -1 background.
+    shape = (3, 8, 5)
+    rng = np.random.default_rng(4)
+    superpixels = rng.integers(0, 6, size=shape).astype(np.int64)
+    superpixels[rng.random(shape) < 0.18] = -1
+    boundary = rng.random(shape).astype(np.float32)
+    return boundary, superpixels
+
+
+def _mask_has_face_adjacency(left, right):
+    for axis in range(left.ndim):
+        left_slice = [slice(None)] * left.ndim
+        right_slice = [slice(None)] * left.ndim
+        left_slice[axis] = slice(0, -1)
+        right_slice[axis] = slice(1, None)
+        left_slice = tuple(left_slice)
+        right_slice = tuple(right_slice)
+        if np.any(left[left_slice] & right[right_slice]):
+            return True
+        if np.any(left[right_slice] & right[left_slice]):
+            return True
+    return False
+
+
 @pytest.mark.parametrize(
     "fixture, post_minsize",
     [
@@ -449,3 +475,26 @@ def test_post_minsize_background_pixels_filled_without_zeros():
             beta=0.5,
             post_minsize=post_minsize,
         )
+
+
+def test_post_minsize_background_adjacent_removed_cluster_matches_eager_exactly():
+    boundary, superpixels = _background_touching_removed_fixture()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        before = gasp(boundary, superpixels=superpixels, beta=0.8, post_minsize=0)
+    ids, counts = np.unique(before, return_counts=True)
+    surviving = ids[(counts >= 21) & (ids != 0)]
+    removed_pixels = (superpixels >= 0) & ~np.isin(before, surviving)
+    assert _mask_has_face_adjacency(superpixels == -1, removed_pixels)
+
+    streamed = _assert_post_minsize_parity(
+        boundary,
+        superpixels,
+        beta=0.8,
+        post_minsize=21,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        eager = gasp(boundary, superpixels=superpixels, beta=0.8, post_minsize=21)
+    # Exact labels, including the removed pixels flooded together with background.
+    np.testing.assert_array_equal(streamed, eager)

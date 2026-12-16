@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -646,15 +647,22 @@ def _restacked_name(output_name: str, timeseries_inputs: dict) -> str:
     Task bodies name their outputs from their input names (f"{name}_..."),
     and the input at timepoint 0 is named f"{parent.name}_t0": replacing
     each marker with the parent name yields the name the task gives a still
-    image. Longer parent names are replaced first so a name that is a
-    prefix of another cannot eat its marker.
+    image. Markers are matched in a single pass, longest first, so one
+    parent's name cannot consume another parent's marker and a replacement
+    cannot cascade into a second marker.
     """
-    name = output_name
-    for parent_name in sorted(
-        (image.name for image in timeseries_inputs.values()), key=len, reverse=True
-    ):
-        name = name.replace(f"{parent_name}_t0", parent_name)
-    return name
+    parents = sorted(
+        {image.name for image in timeseries_inputs.values()},
+        key=len,
+        reverse=True,
+    )
+    markers = {f"{parent_name}_t0": parent_name for parent_name in parents}
+    if not markers:
+        return output_name
+    pattern = re.compile(
+        "|".join(re.escape(marker) for marker in sorted(markers, key=len, reverse=True))
+    )
+    return pattern.sub(lambda match: markers[match.group(0)], output_name)
 
 
 def _restack_timepoint_outputs(

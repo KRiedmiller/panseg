@@ -2,6 +2,7 @@ from panseg.core.image import ImageProperties, PanSegImage
 from panseg.core.lifetime import ResourceLease, ResourceOwner
 from panseg.core.streaming import (
     BUDGET_ENV_VAR,
+    DEFAULT_DEVICE_AVAILABLE_MEMORY_FRACTION,
     DEVICE_BUDGET_ENV_VAR,
     DeviceWorkingSet,
     ExecutionMode,
@@ -32,6 +33,7 @@ from panseg.core.timepoint_executor import (
 __all__ = [
     "BUDGET_ENV_VAR",
     "BoundedTimepointExecutor",
+    "DEFAULT_DEVICE_AVAILABLE_MEMORY_FRACTION",
     "DEVICE_BUDGET_ENV_VAR",
     "DeviceWorkingSet",
     "ExecutionMode",

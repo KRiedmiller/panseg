@@ -21,6 +21,9 @@ Extension seams for later streaming tickets
   caps. GPU/accelerator admission is deliberately a separate concern:
   :class:`DeviceWorkingSet` and :func:`check_device_working_set` never
   contribute to the host budget and the host budget never inspects devices.
+  Automatic CUDA budgets apply a conservative headroom fraction to currently
+  free memory (allocator/other-process overhead); an explicit device-budget
+  override is honored verbatim as the calibrated budget.
 * Capability and working unit: declare per registered task support with
   :class:`StreamingCapability` (accepted by ``@task_tracker(streaming=...)`` or
   registered through ``workflow_handler.register_streaming_capability``). A
@@ -55,6 +58,7 @@ from typing import Any
 BUDGET_ENV_VAR = "PANSEG_STREAMING_BUDGET_BYTES"
 DEVICE_BUDGET_ENV_VAR = "PANSEG_STREAMING_DEVICE_BUDGET_BYTES"
 DEFAULT_AVAILABLE_MEMORY_FRACTION = 0.5
+DEFAULT_DEVICE_AVAILABLE_MEMORY_FRACTION = 0.5
 DEFAULT_FALLBACK_BUDGET_BYTES = 512 * 1024 * 1024
 
 
@@ -354,8 +358,11 @@ def device_memory_budget(device: str = "cpu") -> int | None:
     never calls it. ``PANSEG_STREAMING_DEVICE_BUDGET_BYTES`` overrides the
     device budget for any device on every call; this is also the injectable
     seam that lets CPU tests exercise accelerator admission/retry without a
-    GPU. Without an override, a CUDA device reports its currently free device
-    memory; other devices have no device-memory limit (``None``).
+    GPU, and the override is treated as an already calibrated budget. Without
+    an override, a CUDA device reports its currently free memory reduced by
+    :data:`DEFAULT_DEVICE_AVAILABLE_MEMORY_FRACTION` so allocator overhead and
+    other device users retain headroom; other devices have no device-memory
+    limit (``None``).
     """
     override = os.environ.get(DEVICE_BUDGET_ENV_VAR)
     if override is not None and override.strip() != "":
@@ -368,7 +375,10 @@ def device_memory_budget(device: str = "cpu") -> int | None:
         if torch.device(device).type != "cuda":
             return None
         free_bytes, _total_bytes = torch.cuda.mem_get_info(device)
-        return int(free_bytes)
+        return max(
+            0,
+            math.floor(int(free_bytes) * DEFAULT_DEVICE_AVAILABLE_MEMORY_FRACTION),
+        )
     except (RuntimeError, ValueError, AssertionError):
         return None
 
@@ -529,6 +539,7 @@ def check_streaming_task(
 __all__ = [
     "BUDGET_ENV_VAR",
     "DEFAULT_AVAILABLE_MEMORY_FRACTION",
+    "DEFAULT_DEVICE_AVAILABLE_MEMORY_FRACTION",
     "DEFAULT_FALLBACK_BUDGET_BYTES",
     "DEVICE_BUDGET_ENV_VAR",
     "DeviceWorkingSet",

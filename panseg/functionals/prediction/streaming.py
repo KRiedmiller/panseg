@@ -37,6 +37,8 @@ from __future__ import annotations
 
 import logging
 import math
+import operator
+import os
 import threading
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator, Mapping
@@ -55,9 +57,9 @@ from panseg.core.image import (
     ImageProperties,
     PanSegImage,
     SemanticType,
-    _stack_arrays,
 )
 from panseg.core.streaming import (
+    DEVICE_BUDGET_ENV_VAR,
     DeviceWorkingSet,
     StreamingUnsupportedError,
     WorkingSet,
@@ -65,6 +67,7 @@ from panseg.core.streaming import (
     check_working_set,
     device_memory_budget,
     execution_mode,
+    host_memory_budget,
     is_streaming,
 )
 from panseg.core.timepoint_executor import BoundedTimepointExecutor
@@ -96,6 +99,7 @@ from panseg.functionals.prediction.utils.size_finder import (
 from panseg.functionals.prediction.utils.slice_builder import patch_starts
 from panseg.functionals.training.augs import Standardize, ToTensor
 from panseg.functionals.transfer import to_device
+from panseg.io.voxelsize import VoxelSize
 
 logger = logging.getLogger(__name__)
 
@@ -110,9 +114,22 @@ SUPPORTED_LAYOUTS = frozenset(
 # between separate groups instead of being handed through the Dask scheduler.
 OUTPUT_GROUP_BLOCKS = (1, 3, 3)
 
-# Upper bound for a streaming patch batch when deriving it from an accelerator
-# budget. A batch is only an execution grouping; the spatial plan never changes.
-MAX_STREAMING_BATCH_SIZE = 64
+# Conservative multiplier from input/output tensor footprint to total
+# accelerator working set per patch. A U-Net forward also holds feature
+# activations, convolution workspace and the model's parameter buffers; those
+# are not captured by the input/output tensors alone. The factor is
+# uncalibrated per architecture, so it stays conservative and is paired with
+# the device-budget safety fraction in panseg.core.streaming.
+DEVICE_WORKING_SET_ACTIVATION_FACTOR = 4
+
+# Conservative cap on an explicitly calibrated patch batch. A batch is only an
+# execution grouping; the spatial plan never changes and retries halve it.
+# Kept small until per-architecture device footprints are calibrated.
+MAX_STREAMING_BATCH_SIZE = 4
+
+# Automatic CUDA free-memory budgets start at batch 1 until a setup is
+# calibrated with an explicit device budget (argument or environment override).
+UNCALIBRATED_CUDA_MAX_BATCH_SIZE = 1
 
 # Metadata-only refusal wrapper for malformed/unsupported metadata, geometry
 # and plan validation. StreamingUnsupportedError raised by our own validators
@@ -200,11 +217,12 @@ class _WorkingUnitGate:
 class _ProgressCoordinator:
     """Thread-safe progress reporting for completed lazy output groups.
 
-    Graph construction never reports progress. A group increments progress only
-    after its complete bounded result has been produced, so failed retry
-    attempts and unpublished partial work never count. In time-series mode a
-    frame's progress ticks once when all of its output groups completed; in
-    single-frame mode each completed output group ticks once.
+    Graph construction never reports progress. A distinct group increments
+    progress only once after its complete bounded result has been produced, so
+    failed retry attempts, unpublished partial work and Dask recomputation of an
+    already completed group never count. In time-series mode a frame's progress
+    ticks once when all of its distinct output groups completed; in single-frame
+    mode each distinct completed output group ticks once.
     """
 
     def __init__(
@@ -222,7 +240,7 @@ class _ProgressCoordinator:
         self.groups_per_frame = int(groups_per_frame)
         self.frame_count = int(frame_count)
         self._lock = threading.Lock()
-        self._completed = [0] * self.frame_count
+        self._completed: list[set[object]] = [set() for _ in range(self.frame_count)]
 
     def __dask_tokenize__(self):
         return ("panseg-progress", id(self))
@@ -234,15 +252,20 @@ class _ProgressCoordinator:
             self.frame_count if self.mode == "timepoints" else self.groups_per_frame
         )
 
-    def group_completed(self, frame_index: int) -> None:
+    def group_completed(self, frame_index: int, group_id: object) -> None:
         if self.tracker is None:
             return
+        index = int(frame_index)
         with self._lock:
-            if self.mode == "groups":
-                self.tracker.progress += 1
+            completed = self._completed[index]
+            if group_id in completed:
                 return
-            self._completed[int(frame_index)] += 1
-            if self._completed[int(frame_index)] == self.groups_per_frame:
+            completed.add(group_id)
+            if self.mode == "groups":
+                if len(completed) <= self.groups_per_frame:
+                    self.tracker.progress += 1
+                return
+            if len(completed) == self.groups_per_frame:
                 self.tracker.progress += 1
 
 
@@ -347,10 +370,12 @@ def unet_streaming_working_set(
     source_chunk_bytes = source_chunk_voxels * (source_dtype_bytes + 4)
     stats_chunk_scratch = source_chunk_voxels * 8 * 3
 
-    # Additional host staging for a patch batch: each extra patch contributes
-    # its model-input buffer and its finalized result buffer; the default
-    # single-patch working unit keeps the exact same accounting as before.
-    extra_batch_input = (batch_size - 1) * model_input_voxels * input_bytes
+    # Host staging for a patch batch: each patch in the batch is held once as
+    # its standardized per-patch tensor and once more in the stacked batch
+    # tensor until the stack list is released (two model-input buffers per
+    # patch), plus its finalized result buffer. For a single-patch batch this
+    # keeps the established two-buffer task scratch accounting.
+    batch_input_staging = batch_size * 2 * model_input_voxels * input_bytes
     extra_batch_results = (batch_size - 1) * patch_result_bytes
 
     return WorkingSet(
@@ -359,11 +384,7 @@ def unet_streaming_working_set(
         # chunk when the source is chunked more coarsely than the patch
         decoded_input=patch_voxels * input_bytes + source_chunk_bytes,
         halos=halo_voxels * input_bytes,
-        task_scratch=(
-            2 * model_input_voxels * input_bytes
-            + stats_chunk_scratch
-            + extra_batch_input
-        ),
+        task_scratch=(batch_input_staging + stats_chunk_scratch),
         # group-local sums/counts/output and the bounded contributor patch
         # results cached by one output group task
         output_buffers=(
@@ -391,8 +412,11 @@ def _device_batch_working_set(
     model_input = tuple(p + 2 * h for p, h in zip(patch_shape, halo_shape))
     model_input_voxels = math.prod(model_input)
     # Conservative device working unit per patch forward batch: the input
-    # tensor, its standardized copy, and the raw/activated output tensors.
-    per_patch_bytes = model_input_voxels * (in_channels + out_channels) * 4 * 2
+    # tensor, its standardized copy, and the raw/activated output tensors,
+    # scaled by DEVICE_WORKING_SET_ACTIVATION_FACTOR for U-Net feature
+    # activations, convolution workspace and model parameter buffers.
+    tensor_bytes = model_input_voxels * (in_channels + out_channels) * 4 * 2
+    per_patch_bytes = tensor_bytes * DEVICE_WORKING_SET_ACTIVATION_FACTOR
     return DeviceWorkingSet(
         device=str(device),
         bytes=batch_size * per_patch_bytes,
@@ -499,20 +523,42 @@ def _validate_patch_parameters(patch: Any, patch_halo: Any) -> None:
             )
 
 
+def _is_cuda_device(device: str) -> bool:
+    try:
+        return torch.device(str(device)).type == "cuda"
+    except (RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _device_budget_is_calibrated(explicit: int | None) -> bool:
+    """True when an explicit argument or env override supplied the budget.
+
+    An automatic CUDA budget is derived from transient free memory and is not
+    a per-model calibration, so batching stays conservative for it.
+    """
+    if explicit is not None:
+        return True
+    override = os.environ.get(DEVICE_BUDGET_ENV_VAR)
+    return override is not None and override.strip() != ""
+
+
 def _initial_batch_size(
     plan: NativeUNetPlan,
     *,
     single_batch_mode: bool,
     device: str,
     device_budget: int | None,
+    calibrated_budget: bool = False,
     max_batches: int | None = None,
 ) -> int:
     """Choose the initial patch batch size without changing the spatial plan.
 
     ``single_batch_mode`` keeps the historical batch size of one. Otherwise a
-    known accelerator budget bounds the initial batch; on CPU without an
-    injected device budget (or when no budget is known) the safe default is
-    still one, matching the eager CPU batch size.
+    known calibrated accelerator budget bounds the initial batch; on CPU
+    without an injected device budget (or when no budget is known) the safe
+    default is still one, matching the eager CPU batch size. Automatic CUDA
+    free-memory budgets stay at batch 1 until calibrated, while the explicitly
+    calibrated cap remains conservative (``MAX_STREAMING_BATCH_SIZE``).
     """
     if single_batch_mode or device_budget is None:
         return 1
@@ -522,10 +568,47 @@ def _initial_batch_size(
     if per_patch <= 0:
         return 1
     batch_size = max(1, device_budget // per_patch)
-    batch_size = min(batch_size, MAX_STREAMING_BATCH_SIZE)
+    cap = MAX_STREAMING_BATCH_SIZE
+    if _is_cuda_device(device) and not calibrated_budget:
+        cap = min(cap, UNCALIBRATED_CUDA_MAX_BATCH_SIZE)
+    batch_size = min(batch_size, cap)
     if max_batches is not None:
         batch_size = min(batch_size, max(1, int(max_batches)))
     return max(1, batch_size)
+
+
+def _host_batch_limit(
+    plan: NativeUNetPlan,
+    source_chunk: tuple[int, int],
+    *,
+    upper: int,
+    task_name: str,
+) -> int:
+    """Largest batch whose host working unit fits the current host budget.
+
+    Host admission is established against the minimum (batch 1) working unit;
+    this derives the largest active batch up to the device limit that also
+    fits the same host budget. The working-set total is monotonic in batch
+    size, so stopping at the first over-budget batch is exact.
+    """
+    if not is_streaming():
+        return upper
+    try:
+        budget = host_memory_budget()
+    except ValueError as error:
+        raise StreamingUnsupportedError(
+            task_name, f"host budget validation failed: {error}"
+        ) from error
+    fit = 0
+    for candidate in range(1, max(1, int(upper)) + 1):
+        working_set = unet_streaming_working_set(
+            plan, source_chunk=source_chunk, batch_size=candidate
+        )
+        if working_set.total_bytes <= budget:
+            fit = candidate
+        else:
+            break
+    return max(1, fit)
 
 
 _CORE_CHECK_DEVICE_WORKING_SET = check_device_working_set
@@ -564,10 +647,35 @@ def _check_device_minimum(
 
 def _resolve_device_budget(device: str, explicit: int | None = None) -> int | None:
     if explicit is not None:
-        if isinstance(explicit, bool) or int(explicit) < 0:
+        if isinstance(explicit, bool):
             raise ValueError("device_budget_bytes must be a non-negative integer")
-        return int(explicit)
+        try:
+            value = operator.index(explicit)
+        except TypeError as error:
+            raise ValueError(
+                "device_budget_bytes must be a non-negative integer"
+            ) from error
+        if value < 0:
+            raise ValueError("device_budget_bytes must be a non-negative integer")
+        return int(value)
     return _current_device_budget(device)
+
+
+def _resolve_task_device_budget(
+    task_name: str, device: str, explicit: int | None
+) -> int | None:
+    """Resolve a device budget at execution/admission as a structured refusal.
+
+    An explicit argument always wins over the environment; a malformed
+    environment override becomes a structured streaming refusal instead of a
+    raw ``ValueError`` leaking out of a Dask task.
+    """
+    try:
+        return _resolve_device_budget(device, explicit)
+    except ValueError as error:
+        raise StreamingUnsupportedError(
+            task_name, f"device budget validation failed: {error}"
+        ) from error
 
 
 def check_unet_prediction_streaming(kwargs: Mapping[str, Any]) -> WorkingSet | None:
@@ -630,15 +738,10 @@ def check_unet_prediction_streaming(kwargs: Mapping[str, Any]) -> WorkingSet | N
         _check_device_minimum(
             TASK_NAME, plan, device=device, device_budget_bytes=device_budget
         )
-        batch_size = _initial_batch_size(
-            plan,
-            single_batch_mode=bool(kwargs.get("single_batch_mode", True)),
-            device=device,
-            device_budget=device_budget,
-        )
-        return unet_streaming_working_set(
-            plan, source_chunk=source_chunk, batch_size=batch_size
-        )
+        # Host dispatch admission is against the minimum batch working unit;
+        # the active batch is derived from both host and device limits at
+        # execution, so a larger device batch never inflates host admission.
+        return unet_streaming_working_set(plan, source_chunk=source_chunk, batch_size=1)
 
 
 def _reflect_indices(coords: np.ndarray, length: int) -> np.ndarray:
@@ -925,15 +1028,22 @@ def _check_device_batch(
     out_channels: int,
     device: str,
     batch_size: int,
+    *,
+    device_budget_bytes: int | None = None,
 ) -> None:
     """Check the active patch batch against the accelerator budget.
+
+    ``device_budget_bytes`` is the explicit budget supplied to the run (or
+    ``None`` to resolve the current environment/device budget). Passing it
+    through from graph construction prevents the environment from overriding
+    an explicit argument during execution/retry.
 
     A too-large batch raises the internal retryable signal so the caller can
     retry the same spatial plan with a smaller batch; the shared
     :func:`check_device_working_set` remains the source of the structured
     refusal when even batch size 1 cannot fit.
     """
-    budget = _resolve_device_budget(device)
+    budget = _resolve_task_device_budget(task_name, device, device_budget_bytes)
     working_set = _device_batch_working_set(
         patch_shape,
         halo_shape,
@@ -976,6 +1086,8 @@ def _evaluate_output_group_attempt(
     channels_last_3d: bool,
     task_name: str,
     batch_size: int,
+    *,
+    device_budget_bytes: int | None = None,
 ) -> np.ndarray:
     contributor_specs: list[tuple[tuple[slice, ...], tuple[slice, ...]]] = []
     patch_results: list[np.ndarray] = []
@@ -997,6 +1109,7 @@ def _evaluate_output_group_attempt(
                 out_channels,
                 device,
                 actual_batch,
+                device_budget_bytes=device_budget_bytes,
             )
             if actual_batch == 1:
                 try:
@@ -1097,6 +1210,8 @@ def _evaluate_output_group_body(
     channels_last_3d: bool,
     task_name: str,
     batch_size: int,
+    *,
+    device_budget_bytes: int | None = None,
 ) -> np.ndarray:
     """Compute one bounded output group's own contributors and reduce them.
 
@@ -1129,6 +1244,7 @@ def _evaluate_output_group_body(
                 channels_last_3d,
                 task_name,
                 current_batch_size,
+                device_budget_bytes=device_budget_bytes,
             )
         except _RetryableDeviceLimit as error:
             if current_batch_size <= 1 or error.batch_size <= 1:
@@ -1198,6 +1314,8 @@ def _evaluate_output_group_task(
     gate: _WorkingUnitGate,
     progress: _ProgressCoordinator | None,
     frame_index: int,
+    group_id: object,
+    device_budget_bytes: int | None = None,
 ) -> np.ndarray:
     with gate.hold("before output group allocation and patch computation"):
         result = _evaluate_output_group_body(
@@ -1220,9 +1338,10 @@ def _evaluate_output_group_task(
             channels_last_3d,
             task_name,
             batch_size,
+            device_budget_bytes=device_budget_bytes,
         )
     if progress is not None:
-        progress.group_completed(frame_index)
+        progress.group_completed(frame_index, group_id)
     return result
 
 
@@ -1344,6 +1463,7 @@ class _StreamingRun:
         task_name: str,
         initial_batch_size: int,
         progress: _ProgressCoordinator,
+        explicit_device_budget_bytes: int | None = None,
     ):
         self.plan = plan
         self.frame_layout = frame_layout
@@ -1357,6 +1477,7 @@ class _StreamingRun:
         self.task_name = task_name
         self.initial_batch_size = initial_batch_size
         self.progress = progress
+        self.explicit_device_budget_bytes = explicit_device_budget_bytes
         self.partitions = _output_group_partitions(plan)
         starts = patch_starts(plan.domain_shape, plan.patch, plan.stride)
         self.axis_starts = [
@@ -1445,20 +1566,40 @@ def _prepare_streaming_run(
         _check_device_minimum(
             task_name, plan, device=device, device_budget_bytes=device_budget
         )
-        initial_batch_size = _initial_batch_size(
+        # Host admission is against the minimum (batch 1) working unit; the
+        # active batch is then the smaller of the device and host batch limits
+        # so host staging can never silently exceed the host budget.
+        minimum_working_set = unet_streaming_working_set(
+            plan, source_chunk=source_chunk, batch_size=1
+        )
+        check_working_set(
+            task_name,
+            minimum_working_set,
+            context="before streaming U-Net prediction graph/allocation",
+        )
+        device_batch_limit = _initial_batch_size(
             plan,
             single_batch_mode=single_batch_mode,
             device=device,
             device_budget=device_budget,
+            calibrated_budget=_device_budget_is_calibrated(device_budget_bytes),
         )
+        host_batch_limit = _host_batch_limit(
+            plan,
+            source_chunk,
+            upper=device_batch_limit,
+            task_name=task_name,
+        )
+        initial_batch_size = max(1, min(device_batch_limit, host_batch_limit))
         working_set = unet_streaming_working_set(
             plan, source_chunk=source_chunk, batch_size=initial_batch_size
         )
-        check_working_set(
-            task_name,
-            working_set,
-            context="before streaming U-Net prediction graph/allocation",
-        )
+        if initial_batch_size > 1:
+            check_working_set(
+                task_name,
+                working_set,
+                context="active streaming patch batch",
+            )
 
     with _streaming_refusal_context(
         task_name,
@@ -1501,6 +1642,7 @@ def _prepare_streaming_run(
         task_name=task_name,
         initial_batch_size=initial_batch_size,
         progress=progress,
+        explicit_device_budget_bytes=device_budget_bytes,
     )
 
 
@@ -1572,6 +1714,8 @@ def _build_frame_graph(
                     run.gate,
                     run.progress,
                     frame_index,
+                    (iz, iy, ix),
+                    run.explicit_device_budget_bytes,
                 )
                 row.append(
                     da.from_delayed(
@@ -1586,130 +1730,46 @@ def _build_frame_graph(
     return _assemble_block_grid(block_grid)
 
 
-def _take_timepoint(raw_lazy: da.Array, layout: str, index: int) -> da.Array:
-    time_axis = layout.index("T")
-    key: list[slice | int] = [slice(None)] * raw_lazy.ndim
-    key[time_axis] = index
-    return raw_lazy[tuple(key)]
+class _DirectInputImage(PanSegImage):
+    """Exact-layout metadata view for direct raw-array time-series streaming.
 
-
-class _LazyTimepointRestacker:
-    """Incrementally collect lazy per-timepoint images into time series.
-
-    Only metadata templates and lazy array pieces are retained; each frame's
-    PanSegImage result is released after it is absorbed.
+    ``panseg.core.image.PanSegImage`` applies singleton-axis squeezing for
+    convenience metadata handling, which would erase a singleton T, C or Z axis
+    of a raw input layout. Direct streaming has only the raw array and layout,
+    so this metadata-only view preserves the exact axes for executor planning
+    and ``timepoint_view``; it never carries pixels outside its lazy array.
     """
 
-    def __init__(
-        self,
-        *,
-        task_name: str,
-        parent_name: str,
-        shared_t_spacing: float | None,
-    ):
-        self.task_name = task_name
-        self.parent_name = parent_name
-        self.shared_t_spacing = shared_t_spacing
-        self._templates: list[dict[str, Any]] | None = None
-        self._pieces: list[list[Any]] = []
+    def _check_shape(self, data, properties):
+        return data, properties
 
-    def _normalize_outputs(self, result: Any) -> list[PanSegImage] | None:
-        if isinstance(result, PanSegImage):
-            return [result]
-        if isinstance(result, (list, tuple)):
-            if not all(isinstance(image, PanSegImage) for image in result):
-                raise ValueError(
-                    "unet_prediction_task streaming timepoint output must be images"
-                )
-            return list(result)
-        if result is None:
-            return None
-        raise ValueError(
-            f"unet_prediction_task streaming timepoint output must be images, got {type(result)}"
+    def timepoint_view(self, t_index: int) -> "_DirectInputImage":
+        if not self.is_timeseries:
+            return self
+        assert self.time_axis is not None, "No time axis known!"
+        n_timepoints = self.shape[self.time_axis]
+        if not -n_timepoints <= t_index < n_timepoints:
+            raise IndexError(
+                f"Timepoint index {t_index} is out of range for a timeseries "
+                f"with {n_timepoints} timepoints"
+            )
+        if t_index < 0:
+            t_index += n_timepoints
+        key: list[slice | int] = [slice(None)] * self._data.ndim
+        key[self.time_axis] = t_index
+        sliced = self._data[tuple(key)]
+        frame_layout = ImageLayout(self.image_layout.value.replace("T", ""))
+        properties = ImageProperties(
+            name=f"{self.name}_t{t_index}",
+            semantic_type=self._properties.semantic_type,
+            voxel_size=self._properties.voxel_size,
+            image_layout=frame_layout,
+            original_voxel_size=self._properties.original_voxel_size,
+            source_file_name=self._properties.source_file_name,
+            t_spacing=None,
+            t_unit=self._properties.t_unit,
         )
-
-    def add(self, _index: int, result: Any) -> None:
-        outputs = self._normalize_outputs(result)
-        if outputs is None:
-            raise ValueError(
-                "unet_prediction_task streaming returned None for a timepoint"
-            )
-        for output in outputs:
-            if output.is_timeseries:
-                raise ValueError(
-                    f"Image {output.name} to restack is not a single timepoint"
-                )
-        if self._templates is None:
-            self._templates = [
-                {
-                    "name": output.name,
-                    "semantic_type": output.semantic_type,
-                    "voxel_size": output.voxel_size,
-                    "original_voxel_size": output.original_voxel_size,
-                    "dimensionality": output.dimensionality,
-                    "image_layout": output.image_layout,
-                    "shape": output.shape,
-                    "t_spacing": output.properties.t_spacing,
-                    "t_unit": output.properties.t_unit,
-                    "source_file_name": output.source_file_name,
-                }
-                for output in outputs
-            ]
-            self._pieces = [[output.lazy_data] for output in outputs]
-            return
-        if len(outputs) != len(self._templates):
-            raise ValueError(
-                "unet_prediction_task streaming returned a different number of "
-                f"outputs per timepoint: {sorted({len(outputs), len(self._templates)})}"
-            )
-        for slot, (template, output) in enumerate(
-            zip(self._templates, outputs, strict=True)
-        ):
-            if not all(
-                (
-                    output.semantic_type == template["semantic_type"],
-                    output.voxel_size == template["voxel_size"],
-                    output.dimensionality == template["dimensionality"],
-                    output.image_layout == template["image_layout"],
-                    output.shape == template["shape"],
-                    output.properties.t_spacing == template["t_spacing"],
-                )
-            ):
-                raise ValueError(
-                    f"Timepoints {template['name']} and {output.name} can't be "
-                    "restacked, not compatible!"
-                )
-            self._pieces[slot].append(output.lazy_data)
-
-    def finish(self) -> list[PanSegImage] | None:
-        if self._templates is None:
-            return None
-        restacked = []
-        for template, pieces in zip(self._templates, self._pieces, strict=True):
-            t_spacing = template["t_spacing"]
-            if t_spacing is None and self.shared_t_spacing is not None:
-                logger.warning(
-                    "Task %s: per-timepoint outputs carry no t_spacing, "
-                    "falling back to the inputs' shared t_spacing (%g s).",
-                    self.task_name,
-                    self.shared_t_spacing,
-                )
-                t_spacing = self.shared_t_spacing
-            marker = f"{self.parent_name}_t0"
-            name = template["name"].replace(marker, self.parent_name)
-            properties = ImageProperties(
-                name=name,
-                semantic_type=template["semantic_type"],
-                voxel_size=template["voxel_size"],
-                image_layout=ImageLayout("T" + template["image_layout"].value),
-                original_voxel_size=template["original_voxel_size"],
-                source_file_name=template["source_file_name"],
-                t_spacing=t_spacing,
-                t_unit=template["t_unit"],
-            )
-            data = _stack_arrays(pieces, axis=0)
-            restacked.append(PanSegImage(data, properties))
-        return restacked
+        return _DirectInputImage(sliced, properties)
 
 
 def unet_prediction_streaming(
@@ -1739,14 +1799,17 @@ def unet_prediction_streaming(
     For a layout carrying ``T`` returns a stacked Dask array shaped ``(T,
     out_channels, Z, Y, X)``; each timepoint has independent bounded-pass
     statistics and patch work, sharing one loaded model and one bounded
-    working-unit gate.
+    working-unit gate. Direct ``T`` layouts route frame admission and lazy
+    graph construction through :class:`BoundedTimepointExecutor` just like the
+    time-series task path, using an exact-layout metadata view (no pixel reads
+    and no singleton-axis squeezing).
 
     ``single_batch_mode`` and a known accelerator budget bound the active patch
     batch; a device-budget or GPU OOM retry keeps the fixed spatial plan and
     discards partial group work. Progress ticks only for completed output
-    groups (or completed timepoints for only the PanSegImage task path). The
-    spatial plan and host/device admission are resolved before weights or
-    input pixels are read.
+    groups (or completed timepoints for the PanSegImage task path). The
+    spatial plan, host minimum admission and active host/device batch limits
+    are resolved before weights or input pixels are read.
     """
     del disable_tqdm  # accepted for eager API parity; streaming uses no tqdm
     layout = _layout_value(input_layout)
@@ -1785,14 +1848,66 @@ def unet_prediction_streaming(
             raw_array,
             chunks=_numpy_input_chunks(layout, raw_array.shape, run.plan.patch),
         )
-    frame_graphs = [
-        _build_frame_graph(
-            run,
-            _take_timepoint(raw_lazy, layout, index),
-            frame_index=index,
+
+    # A lightweight exact-layout metadata view exposes the lazy timepoint
+    # slices to the shared bounded executor without allocating pixels or
+    # squeezing singleton T/C/Z axes.
+    input_image = _DirectInputImage(
+        raw_lazy,
+        ImageProperties(
+            name="streaming_input",
+            semantic_type=SemanticType.RAW,
+            voxel_size=VoxelSize(),
+            image_layout=ImageLayout(layout),
+            original_voxel_size=VoxelSize(),
+        ),
+    )
+
+    frame_graphs: list[da.Array] = []
+
+    def _admit_frame(index: int, frame_kwargs: Mapping[str, Any]) -> None:
+        frame_kwargs["_frame_index"] = index
+        check_working_set(
+            task_name,
+            run.working_set,
+            context=f"admitted timepoint {index} before frame graph/allocation",
         )
-        for index in range(frame_count)
-    ]
+        device_budget = _resolve_task_device_budget(
+            task_name, device, run.explicit_device_budget_bytes
+        )
+        _check_device_minimum(
+            task_name,
+            run.plan,
+            device=device,
+            device_budget_bytes=device_budget,
+        )
+
+    def _frame_fn(**frame_kwargs: Any) -> list[da.Array]:
+        frame_image = frame_kwargs["image"]
+        index = int(frame_kwargs.pop("_frame_index"))
+        return [_build_frame_graph(run, frame_image.lazy_data, frame_index=index)]
+
+    def _publish_frame(_index: int, result: list[da.Array]) -> None:
+        frame_graphs.append(result[0])
+
+    def _release_frame_result(result: Any) -> None:
+        if isinstance(result, list):
+            result.clear()
+
+    executor = BoundedTimepointExecutor(
+        task_name,
+        max_in_flight=1,
+        admission_check=_admit_frame,
+        release=_release_frame_result,
+    )
+    plan_t = executor.plan({"image": input_image})
+    if plan_t.n_timepoints != frame_count:
+        raise RuntimeError("timepoint plan count changed unexpectedly")
+    outcome = executor.run(_frame_fn, {"image": input_image}, publish=_publish_frame)
+    if outcome.stopped_result is not None:
+        raise RuntimeError("streaming U-Net direct execution returned a failure result")
+    if len(frame_graphs) != frame_count:
+        raise RuntimeError("streaming U-Net direct execution did not build all frames")
     return da.stack(frame_graphs, axis=0)
 
 
@@ -1815,16 +1930,18 @@ def unet_prediction_streaming_timeseries(
     channels_last_3d: bool = False,
     task_name: str = TASK_NAME,
     device_budget_bytes: int | None = None,
-) -> list[PanSegImage]:
+) -> PanSegImage | list[PanSegImage]:
     """Lazy bounded native U-Net prediction over a PanSegImage time series.
 
     Each admitted timepoint is processed through :class:`BoundedTimepointExecutor`
     with its own bounded-pass statistics and bounded output groups, while all
     timepoints share one loaded model and one serialized working-unit gate.
-    Completed frame results are absorbed into lazy per-channel pieces and
-    released before the next frame advances; the returned images are lazy time
-    series with one image per output channel sharing the input's selected T
-    length, layout metadata, spacing and calibration.
+    Completed frame results are absorbed into the shared lazy timepoint output
+    accumulator and released before the next frame advances; the returned
+    images are lazy time series sharing the input's selected T length, layout
+    metadata, spacing and calibration. Like eager ``@timepoint_map``, a
+    single-channel model collapses to one ``PanSegImage``; multiple output
+    channels return a list in channel order.
     """
     del disable_tqdm
     layout = _check_layout(image)
@@ -1857,16 +1974,19 @@ def unet_prediction_streaming_timeseries(
         device_budget_bytes=device_budget_bytes,
     )
 
-    frame_indices: dict[int, int] = {}
-
     def _admit_frame(index: int, frame_kwargs: Mapping[str, Any]) -> None:
-        frame_indices[id(frame_kwargs["image"])] = index
+        # Carry the frame index with the admitted frame explicitly; no id-keyed
+        # side table can go stale when an admission fails or in-flight frames
+        # overlap.
+        frame_kwargs["_frame_index"] = index
         check_working_set(
             task_name,
             run.working_set,
             context=f"admitted timepoint {index} before frame graph/allocation",
         )
-        device_budget = _resolve_device_budget(device, device_budget_bytes)
+        device_budget = _resolve_task_device_budget(
+            task_name, device, run.explicit_device_budget_bytes
+        )
         _check_device_minimum(
             task_name,
             run.plan,
@@ -1887,15 +2007,15 @@ def unet_prediction_streaming_timeseries(
     plan_t = executor.plan({"image": image})
     if plan_t.n_timepoints != frame_count:
         raise RuntimeError("timepoint plan count changed unexpectedly")
-    accumulator = _LazyTimepointRestacker(
-        task_name=task_name,
-        parent_name=image.name,
-        shared_t_spacing=plan_t.shared_t_spacing,
+    from panseg.tasks.workflow_handler import _StreamingTimepointOutputAccumulator
+
+    accumulator = _StreamingTimepointOutputAccumulator(
+        task_name, {"image": image}, plan_t.shared_t_spacing
     )
 
     def _frame_fn(**frame_kwargs: Any) -> list[PanSegImage]:
         frame_image = frame_kwargs["image"]
-        index = frame_indices.pop(id(frame_image))
+        index = int(frame_kwargs.pop("_frame_index"))
         pmaps = _build_frame_graph(
             run,
             frame_image.lazy_data,

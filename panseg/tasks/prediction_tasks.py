@@ -34,7 +34,7 @@ def unet_prediction_task(
     config_path: Path | None = None,
     model_weights_path: Path | None = None,
     _tracker: Optional["PBar_Tracker"] = None,
-) -> list[PanSegImage]:
+) -> PanSegImage | list[PanSegImage]:
     """
     Apply a trained U-Net model to a PanSegImage object.
 

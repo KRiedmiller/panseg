@@ -818,7 +818,7 @@ def test_streaming_ome_zarr_budget_refusal_before_reads_or_writes(
     assert list(tmp_path.iterdir()) == []
 
 
-def test_streaming_ome_zarr_refuses_scale_to_origin_and_label_float_before_reads(
+def test_streaming_ome_zarr_supports_scale_to_origin_and_refuses_label_float(
     tmp_path,
 ):
     data = np.linspace(0, 1, 4 * 6, dtype=np.float32).reshape(4, 6)
@@ -841,18 +841,15 @@ def test_streaming_ome_zarr_refuses_scale_to_origin_and_label_float_before_reads
     )
 
     with streaming_mode(True):
-        with pytest.raises(StreamingUnsupportedError) as scale_error:
-            export_image_task(
-                image=scaled_image,
-                export_directory=tmp_path / "refused",
-                name_pattern="out",
-                key="raw",
-                scale_to_origin=True,
-                export_format="ome.zarr",
-                data_type="uint16",
-            )
-        assert scale_error.value.task_name == "export_image_task"
-        assert "resampling" in scale_error.value.reason.lower()
+        export_image_task(
+            image=scaled_image,
+            export_directory=tmp_path / "scaled",
+            name_pattern="out",
+            key="raw",
+            scale_to_origin=True,
+            export_format="ome.zarr",
+            data_type="uint16",
+        )
 
         with pytest.raises(StreamingUnsupportedError) as label_error:
             export_image_task(
@@ -877,9 +874,10 @@ def test_streaming_ome_zarr_refuses_scale_to_origin_and_label_float_before_reads
             data_type="uint16",
         )
 
-    assert scaled_source.request_count == 0
+    assert scaled_source.request_count > 0
     assert label_source.request_count == 0
     assert not (tmp_path / "refused").exists()
+    assert (tmp_path / "scaled" / "out.ome.zarr").exists()
     assert (tmp_path / "identity" / "out.ome.zarr").exists()
     assert identity_source.request_count > 0
 

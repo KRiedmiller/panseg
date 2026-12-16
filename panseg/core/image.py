@@ -1,4 +1,5 @@
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ from panseg.core.streaming import (
     check_working_set,
     is_streaming,
 )
+from panseg.functionals.dataprocessing.spatial_resampling import SpatialResamplePlan
 from panseg.io.adapters import (
     DestinationMetadata,
     FormatReader,
@@ -2680,20 +2682,65 @@ def _convert_export_block(
     return block.astype(export_dtype)
 
 
+_EXPORT_SPATIAL_FACTOR_INDEX = {"Z": 0, "Y": 1, "X": 2}
+
+
+def _scale_to_origin_spatial_factors(image: PanSegImage) -> tuple[float, ...]:
+    """Spatial scale-to-origin factors matching the image's spatial axes.
+
+    Voxel sizes are always stored as (z, y, x); layouts without a Z axis use
+    only their present spatial factors, matching the shared resampling tasks.
+    """
+    scaling = dp.compute_scaling_factor(
+        image.voxel_size.as_tuple(),
+        image.original_voxel_size.as_tuple(),
+    )
+    return tuple(
+        scaling[_EXPORT_SPATIAL_FACTOR_INDEX[axis]]
+        for axis in image.image_layout.spatial_axes
+    )
+
+
+def _scale_export_array_to_origin(
+    data: np.ndarray, image: PanSegImage, spatial_factors: tuple[float, ...]
+) -> np.ndarray:
+    """Apply scale-to-origin independently per leading T/C plane (eager path).
+
+    Spatial axes are the trailing axes for every supported layout. Reshaping
+    leading axes into planes fixes the previous 4D failure where a 3D voxel
+    factor was passed to a 4D array and avoids interpolating across T or C.
+    """
+    if all(factor == 1.0 for factor in spatial_factors):
+        return data
+    spatial_ndim = len(spatial_factors)
+    expected_spatial_axes = tuple(range(data.ndim - spatial_ndim, data.ndim))
+    actual_spatial_axes = tuple(image.image_layout.spatial_axis_indices)
+    if actual_spatial_axes != expected_spatial_axes:
+        raise ValueError(
+            "scale-to-origin resampling requires spatial axes as the trailing "
+            f"axes, got {actual_spatial_axes} for shape {data.shape}"
+        )
+    leading_shape = tuple(data.shape[: data.ndim - spatial_ndim])
+    spatial_shape = tuple(data.shape[-spatial_ndim:])
+    planes = data.reshape((-1, *spatial_shape))
+    order = image.interpolation_order()
+    scaled_planes = [
+        dp.image_rescale(plane, spatial_factors, order=order) for plane in planes
+    ]
+    scaled = scaled_planes[0] if len(scaled_planes) == 1 else np.stack(scaled_planes)
+    return scaled.reshape(*leading_shape, *scaled.shape[-spatial_ndim:])
+
+
 def _image_postprocessing(
     image: PanSegImage, scale_to_origin: bool, export_dtype: str
 ) -> tuple[np.ndarray, VoxelSize]:
     assert isinstance(image, PanSegImage), f"type: {type(image)}"
+    data = image.get_data()
     if scale_to_origin and image.requires_scaling:
-        data = dp.scale_image_to_voxelsize(
-            image.get_data(),
-            input_voxel_size=image.voxel_size.as_tuple(),
-            output_voxel_size=image.original_voxel_size.as_tuple(),
-            order=image.interpolation_order(),
-        )
+        spatial_factors = _scale_to_origin_spatial_factors(image)
+        data = _scale_export_array_to_origin(data, image, spatial_factors)
         new_voxel_size = image.original_voxel_size
     else:
-        data = image.get_data()
         new_voxel_size = image.voxel_size
 
     data = _convert_export_data(data, image.image_type, export_dtype)
@@ -2761,6 +2808,75 @@ def _resolve_export_target_path(
     ]
 
 
+@dataclass(frozen=True)
+class _StreamingExportResampling:
+    """Metadata-only plan and declared working unit for export resampling."""
+
+    plan: SpatialResamplePlan
+    spatial_axes: tuple[int, ...]
+    working_set: WorkingSet
+
+
+@dataclass(frozen=True)
+class _PreparedStreamingExport:
+    """Validated metadata and writer for one streaming export."""
+
+    writer: FormatWriter
+    target: Path
+    voxel_size: VoxelSize
+    resampling: _StreamingExportResampling | None = None
+
+
+def _writer_axis_partition(extent: int, chunk: int) -> tuple[int, ...]:
+    """Lengths of writer blocks along one axis, including the trailing edge."""
+    extent = int(extent)
+    chunk = max(1, int(chunk))
+    return tuple(min(chunk, extent - start) for start in range(0, extent, chunk))
+
+
+def _source_spatial_chunks(
+    image: PanSegImage, spatial_axes: tuple[int, ...]
+) -> tuple[tuple[int, ...], ...] | None:
+    """Metadata-only source spatial chunks when the payload is Dask-backed."""
+    raw = image.lazy_data
+    chunk_metadata = getattr(raw, "chunks", None)
+    if not isinstance(chunk_metadata, tuple) or len(chunk_metadata) != len(image.shape):
+        return None
+    try:
+        return tuple(
+            tuple(int(chunk) for chunk in chunk_metadata[axis]) for axis in spatial_axes
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _resampling_export_working_set(
+    plan: SpatialResamplePlan,
+    writer: FormatWriter,
+    spatial_axes: tuple[int, ...],
+    dtype: np.dtype,
+) -> WorkingSet:
+    """Working unit for one resampled writer block: source crop plus output."""
+    spatial_set = set(spatial_axes)
+    leading_voxels = math.prod(
+        min(int(writer.shape[axis]), max(1, int(writer.chunk_shape[axis])))
+        for axis in range(len(writer.shape))
+        if axis not in spatial_set
+    )
+    largest_block = max(
+        plan.blocks,
+        key=lambda block: math.prod(block.crop_shape) + math.prod(block.output_shape),
+    )
+    itemsize = int(np.dtype(dtype).itemsize)
+    return WorkingSet(
+        unit_name="resampled export block",
+        decoded_input=leading_voxels * math.prod(largest_block.crop_shape) * itemsize,
+        output_buffers=leading_voxels
+        * math.prod(largest_block.output_shape)
+        * itemsize,
+    )
+
+
 def _prepare_streaming_export(
     image: PanSegImage,
     export_directory: Path | str,
@@ -2774,13 +2890,15 @@ def _prepare_streaming_export(
     close_mesh: bool = False,
     overwrite: bool = False,
     task_name: str = "export_image_task",
-) -> tuple[FormatWriter, Path, VoxelSize]:
+) -> _PreparedStreamingExport:
     """Metadata-only streaming export validation and writer creation.
 
     Enters the streaming path before whole-image preprocessing: no pixel is
     read and no destination file/staging is created here.  The returned
     writer has validated the fresh destination and planned its chunk/write
-    unit; the caller opens it only after dispatch admission succeeds.
+    unit; the caller opens it only after dispatch admission succeeds.  Spatial
+    scale-to-origin is planned metadata-only from the image voxel sizes and
+    the writer's physical chunk/tile unit.
     """
     assert isinstance(image, PanSegImage), f"type: {type(image)}"
 
@@ -2790,26 +2908,62 @@ def _prepare_streaming_export(
             "mesh export is not supported in streaming mode; export the image "
             "and mesh separately or use eager mode",
         )
-    if scale_to_origin and image.requires_scaling:
-        raise StreamingUnsupportedError(
-            task_name,
-            "scale-to-origin spatial resampling is not supported in streaming "
-            "export yet; disable scale_to_origin or use eager mode",
-        )
     try:
         _validate_export_dtype(image.image_type, data_type)
         np.dtype(data_type)
     except (ValueError, TypeError) as error:
         raise StreamingUnsupportedError(task_name, str(error)) from error
 
+    scaling_active = bool(scale_to_origin and image.requires_scaling)
+    spatial_axes = tuple(image.image_layout.spatial_axis_indices)
+    spatial_shape = tuple(image.shape[axis] for axis in spatial_axes)
+    scaling_factors: tuple[float, ...] | None = None
+    scaling_order: int | None = None
+    provisional_output_shape: tuple[int, ...] | None = None
+    new_voxel_size = image.voxel_size
+    if scaling_active:
+        try:
+            scaling_factors = _scale_to_origin_spatial_factors(image)
+            scaling_order = (
+                0
+                if image.image_type == ImageType.LABEL
+                else image.interpolation_order()
+            )
+            if scaling_order not in dp.SUPPORTED_STREAMING_RESAMPLE_ORDERS:
+                raise ValueError(
+                    "streaming export spatial resampling supports interpolation "
+                    f"orders 0 and 1 only, got order {scaling_order}"
+                )
+            if all(factor == 1.0 for factor in scaling_factors):
+                # All-ones scale-to-origin is metadata-only: no resampling plan
+                # or resampling working unit is needed.
+                new_voxel_size = image.original_voxel_size
+            else:
+                provisional_plan = dp.plan_spatial_resample(
+                    spatial_shape, scaling_factors, scaling_order
+                )
+                provisional_output_shape = provisional_plan.output_shape
+                new_voxel_size = image.original_voxel_size
+        except (TypeError, ValueError, OverflowError) as error:
+            raise StreamingUnsupportedError(
+                task_name,
+                f"invalid scale-to-origin spatial resampling: {error}",
+            ) from error
+
+    output_shape = tuple(image.shape)
+    if provisional_output_shape is not None:
+        output_shape_list = list(image.shape)
+        for axis, size in zip(spatial_axes, provisional_output_shape, strict=True):
+            output_shape_list[axis] = size
+        output_shape = tuple(output_shape_list)
+
     target, format_extras = _resolve_export_target(
         image, export_directory, name_pattern, export_format
     )
-    new_voxel_size = image.voxel_size
     destination = DestinationMetadata(
         path=target,
         key=key,
-        shape=image.shape,
+        shape=output_shape,
         dtype=data_type,
         voxel_size=new_voxel_size,
         axis_order=image.image_layout.value,
@@ -2825,7 +2979,51 @@ def _prepare_streaming_export(
         task_name=task_name,
         **destination.as_writer_kwargs(),
     )
-    return writer, target, new_voxel_size
+
+    resampling = None
+    if provisional_output_shape is not None:
+        assert scaling_factors is not None
+        assert scaling_order is not None
+        try:
+            output_block_chunks = tuple(
+                _writer_axis_partition(writer.shape[axis], writer.chunk_shape[axis])
+                for axis in spatial_axes
+            )
+            plan = dp.plan_spatial_resample(
+                spatial_shape,
+                scaling_factors,
+                scaling_order,
+                spatial_chunks=_source_spatial_chunks(image, spatial_axes),
+                output_block_chunks=output_block_chunks,
+            )
+        except (TypeError, ValueError, OverflowError) as error:
+            writer.abort()
+            raise StreamingUnsupportedError(
+                task_name,
+                f"invalid scale-to-origin spatial resampling with writer "
+                f"blocks: {error}",
+            ) from error
+        if tuple(plan.output_shape) != tuple(provisional_output_shape):
+            writer.abort()
+            raise StreamingUnsupportedError(
+                task_name,
+                "scale-to-origin resampling plan output shape changed between "
+                "metadata planning and writer block planning",
+            )
+        resampling = _StreamingExportResampling(
+            plan=plan,
+            spatial_axes=spatial_axes,
+            working_set=_resampling_export_working_set(
+                plan, writer, spatial_axes, np.dtype(image.dtype)
+            ),
+        )
+
+    return _PreparedStreamingExport(
+        writer=writer,
+        target=target,
+        voxel_size=new_voxel_size,
+        resampling=resampling,
+    )
 
 
 def plan_streaming_export(
@@ -2845,9 +3043,12 @@ def plan_streaming_export(
     """Validate a streaming export metadata-only and return working sets.
 
     Used by the shared task dispatch capability check for
-    ``export_image_task`` before any pixel read or staged write.
+    ``export_image_task`` before any pixel read or staged write.  Scaling
+    exports declare both the writer block and the largest resampled source
+    crop plus output block; identity/all-ones scale-to-origin declares only
+    the writer unit.
     """
-    writer, _target, _voxel_size = _prepare_streaming_export(
+    prepared = _prepare_streaming_export(
         image,
         export_directory,
         name_pattern,
@@ -2860,7 +3061,90 @@ def plan_streaming_export(
         overwrite=overwrite,
         task_name=task_name,
     )
-    return [writer.working_set()]
+    working_sets = [prepared.writer.working_set()]
+    if prepared.resampling is not None:
+        working_sets.append(prepared.resampling.working_set)
+    check_working_set(task_name, working_sets)
+    return working_sets
+
+
+def _iter_resampled_export_blocks(
+    raw: ArrayLike,
+    writer: FormatWriter,
+    resampling: _StreamingExportResampling,
+):
+    """Yield writer-aligned resampled output blocks without buffering them."""
+    plan = resampling.plan
+    spatial_axes = resampling.spatial_axes
+    trailing_spatial_axes = tuple(
+        range(len(writer.shape) - len(spatial_axes), len(writer.shape))
+    )
+    if tuple(spatial_axes) != trailing_spatial_axes:
+        raise ValueError(
+            "streaming export resampling requires spatial axes as trailing "
+            f"axes, got {spatial_axes}"
+        )
+    blocks_by_ranges = {tuple(block.output_ranges): block for block in plan.blocks}
+    input_dtype = np.dtype(raw.dtype)
+    for selection in iter_chunk_regions(writer.shape, writer.chunk_shape):
+        spatial_key = tuple(
+            (selection[axis].start, selection[axis].stop) for axis in spatial_axes
+        )
+        block = blocks_by_ranges.get(spatial_key)
+        if block is None:
+            raise ValueError(
+                f"writer region {selection!r} is not covered by the resampling plan"
+            )
+        source_selection = list(selection)
+        for spatial_offset, axis in enumerate(spatial_axes):
+            source_selection[axis] = block.input_crops[spatial_offset]
+        source_selection_tuple = tuple(source_selection)
+        if _is_lazy_array(raw):
+            source_block = np.asarray(
+                raw[source_selection_tuple].compute(scheduler="single-threaded")
+            )
+        else:
+            source_block = np.asarray(raw[source_selection_tuple])
+        resampled = dp.apply_resample_block(
+            source_block,
+            block,
+            plan,
+            output_dtype=input_dtype,
+        )
+        expected_shape = tuple(
+            int(len(range(*entry.indices(extent))))
+            for entry, extent in zip(selection, writer.shape)
+        )
+        if tuple(resampled.shape) != expected_shape:
+            raise ValueError(
+                f"resampled block shape {tuple(resampled.shape)} does not "
+                f"match writer region shape {expected_shape}"
+            )
+        yield selection, resampled
+
+
+def _resampled_normalization_bounds(
+    raw: ArrayLike,
+    writer: FormatWriter,
+    resampling: _StreamingExportResampling,
+) -> tuple[float, float]:
+    """Pass 1: reduce resampled output blocks to global min/max scalars only."""
+    minimum: Any = None
+    maximum: Any = None
+    for _selection, block in _iter_resampled_export_blocks(raw, writer, resampling):
+        block_min = np.min(block)
+        block_max = np.max(block)
+        if minimum is None:
+            minimum = block_min
+            maximum = block_max
+        else:
+            # np.minimum/np.maximum propagate NaN from any later block, matching
+            # NumPy's global min/max used by the eager normalization path.
+            minimum = np.minimum(minimum, block_min)
+            maximum = np.maximum(maximum, block_max)
+    if minimum is None or maximum is None:
+        raise ValueError("scale-to-origin export produced no resampled blocks")
+    return minimum, maximum
 
 
 def export_streaming_image(
@@ -2880,15 +3164,20 @@ def export_streaming_image(
     """Shared streaming export orchestration for every entry point.
 
     The writer owns chunking, metadata encoding, private staging and
-    publication.  Shared export code owns requested normalization and dtype
-    conversion and evaluates bounded, writer-chunk-aligned blocks directly
-    into the staged writer without gathering a full output array.  Image
-    normalization computes its global min/max scalars once over a bounded
-    reduction pass and reuses those scalars for every output block; labels
-    are cast directly.  On any failure or cancellation the staged writer is
-    aborted and nothing is published.
+    publication.  Shared export code owns requested resampling, normalization
+    and dtype conversion, preserving eager preprocessing order: spatial
+    scale-to-origin first, then global normalization over the resampled output
+    for images, then dtype conversion; labels cast order-0 blocks directly.
+
+    Scaling exports use two bounded passes over writer-unit resampled blocks:
+    the first retains only global min/max scalars over resampled output blocks,
+    and the second recomputes each block, normalizes/casts it, and writes it
+    into the staged writer.  No full resampled array or resampled float
+    intermediate is stored in memory or on disk.  Identity/all-ones scaling
+    skips the resampling path.  On any failure or cancellation the staged
+    writer is aborted and nothing is published.
     """
-    writer, _target, _voxel_size = _prepare_streaming_export(
+    prepared = _prepare_streaming_export(
         image,
         export_directory,
         name_pattern,
@@ -2901,9 +3190,38 @@ def export_streaming_image(
         overwrite=overwrite,
         task_name=task_name,
     )
+    writer = prepared.writer
+    resampling = prepared.resampling
     try:
-        check_working_set(task_name, writer.working_set())
+        working_sets = [writer.working_set()]
+        if resampling is not None:
+            working_sets.append(resampling.working_set)
+        check_working_set(task_name, working_sets)
         raw = image.lazy_data
+        if resampling is not None:
+            if tuple(raw.shape) != tuple(image.shape):
+                raise ValueError(
+                    f"Export payload shape {tuple(raw.shape)} does not match "
+                    f"image shape {tuple(image.shape)}"
+                )
+            normalization_bounds = None
+            if image.image_type == ImageType.IMAGE:
+                normalization_bounds = _resampled_normalization_bounds(
+                    raw, writer, resampling
+                )
+            writer.open()
+            for selection, block in _iter_resampled_export_blocks(
+                raw, writer, resampling
+            ):
+                block = _convert_export_block(
+                    block,
+                    image.image_type,
+                    data_type,
+                    normalization_bounds=normalization_bounds,
+                )
+                writer.write_region(selection, block)
+            writer.commit()
+            return
         if not _is_lazy_array(raw):
             # An eager array is already in memory; wrap it as bounded Dask
             # blocks so normalization/dtype conversion produces no additional
@@ -2914,8 +3232,6 @@ def export_streaming_image(
                 f"Export payload shape {tuple(raw.shape)} does not match "
                 f"writer shape {tuple(writer.shape)}"
             )
-        # Spatial resampling seam: later streaming resampling belongs here,
-        # before normalization and dtype conversion, matching eager order.
         normalization_bounds = None
         if image.image_type == ImageType.IMAGE:
             # One bounded min/max reduction pass; retain the scalars so each

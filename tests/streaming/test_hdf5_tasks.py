@@ -1019,12 +1019,6 @@ def test_streaming_export_unsupported_formats_and_params_refused_before_reads(
         layout=ImageLayout.YX,
         semantic_type=SemanticType.SEGMENTATION,
     )
-    scaled_image, scaled_source = _make_lazy_image(
-        data,
-        layout=ImageLayout.YX,
-        voxel_size=VoxelSize(voxels_size=(0.5, 0.5, 0.5)),
-        original_voxel_size=VoxelSize(voxels_size=(1.0, 1.0, 1.0)),
-    )
     cases = [
         (image, source, {"export_format": "png"}, "format"),
         (image, source, {"export_format": "jpeg"}, "format"),
@@ -1044,16 +1038,6 @@ def test_streaming_export_unsupported_formats_and_params_refused_before_reads(
                 "export_mesh": "glb",
             },
             "mesh",
-        ),
-        (
-            scaled_image,
-            scaled_source,
-            {
-                "export_format": "h5",
-                "key": "raw",
-                "scale_to_origin": True,
-            },
-            "resampling",
         ),
     ]
     for image_arg, source_arg, overrides, reason_fragment in cases:

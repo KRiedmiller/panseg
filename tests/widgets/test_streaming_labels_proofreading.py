@@ -8,8 +8,10 @@ reading pixels.  Eager Labels keep their existing editing and proofreading.
 
 from __future__ import annotations
 
+import copy
 import gc
 import threading
+import weakref
 
 import dask.array as da
 import napari
@@ -44,6 +46,7 @@ from panseg.viewer_napari.widgets.proofreading import (
     Proofreading_Tab,
     ProofreadingHandler,
     ProofreadingSessionInvalidatedError,
+    ProofreadingSessionToken,
 )
 from tests.streaming.lazy_source import SliceLoggedSource
 
@@ -392,6 +395,51 @@ def test_readonly_streaming_labels_remain_selectable_exportable_and_taskable(
     assert is_readonly_streaming_layer(layer)
 
 
+def test_readonly_streaming_labels_layer_type_tuple_and_copy(viewer, low_budget):
+    low_budget(400)
+    data = np.zeros((3, 4, 4), dtype=np.uint16)
+    data[1] = 3
+    image, source = make_lazy_labels(data, name="copyable_seg")
+    layer = publish_guarded_layer(viewer, image)
+    source.reset()
+    original_data = layer.data
+
+    # Layer-type dispatch sees an ordinary Labels layer, not the private
+    # subclass name.
+    tuple_data, tuple_meta, layer_type = layer.as_layer_data_tuple()
+    assert layer_type == "labels"
+    assert layer._type_string == "labels"
+    assert tuple_data is original_data
+    assert tuple_meta["name"] == "copyable_seg"
+
+    # copy.copy works and the copy stays read-only without reading pixels or
+    # disturbing the original guarded layer.
+    copied = copy.copy(layer)
+    assert copied is not layer
+    assert isinstance(copied, Labels)
+    assert copied.as_layer_data_tuple()[2] == "labels"
+    assert copied.editable is False
+    assert copied.visible is False
+    assert is_readonly_streaming_layer(copied)
+    assert source.request_count == 0
+    with pytest.raises(ReadOnlyStreamingLayerError, match="read-only"):
+        copied.data[1, 2, 2] = 5
+    with pytest.raises(ReadOnlyStreamingLayerError, match="read-only"):
+        copied.data = np.ones_like(data)
+    assert source.request_count == 0
+
+    assert layer in viewer.layers
+    assert layer.data is original_data
+    assert layer.editable is False
+    assert is_readonly_streaming_layer(layer)
+    assert display_guard(layer) is not None
+    viewer.layers.selection.active = layer
+    assert viewer.layers.selection.active is layer
+    with pytest.raises(ReadOnlyStreamingLayerError, match="read-only"):
+        layer.data[1, 2, 2] = 5
+    assert source.request_count == 0
+
+
 def test_async_streaming_labels_help_sync_on_main_thread_only(
     viewer, qtbot, low_budget
 ):
@@ -698,6 +746,325 @@ def test_pending_split_merge_worker_cannot_write_after_new_session_on_replacemen
         release.set()
         if worker.is_running:
             _pump_until(lambda: not worker.is_running, timeout=30)
+
+
+def test_update_after_proofreading_token_path_falls_back_to_valid_layer(viewer):
+    eager = make_eager_labels(
+        np.zeros((3, 4, 4), dtype=np.uint16), name="legacy_token_seg"
+    )
+    utils.add_ps_image_to_viewer(eager, replace=False, streaming=False)
+    layer = viewer.layers["legacy_token_seg"]
+
+    # Legacy/unbound session state: active with a layer name but no bound
+    # image id or layer reference, as left by older handler state/mocks.
+    handler = ProofreadingHandler()
+    handler._state.active = True
+    handler._state.current_seg_layer_name = "legacy_token_seg"
+    handler._state.bboxes = {}
+    token = handler.session_token()
+    assert token.layer_ref is None
+    assert token.image_id is None
+
+    edited = layer.data.copy()
+    edited[1] = 7
+    bbox = {5: [[0, 0, 0, 1, 1, 1]]}
+    handler.update_after_proofreading(
+        edited,
+        _full_region_slice(edited.shape),
+        bbox,
+        session_token=token,
+    )
+
+    np.testing.assert_array_equal(layer.data, edited)
+    assert 5 in handler.bboxes
+    assert handler.active
+
+
+def test_dead_weakref_session_token_rejected_without_state_mutation(viewer, low_budget):
+    low_budget(400)
+    old_eager = make_eager_labels(
+        np.zeros((3, 4, 4), dtype=np.uint16), name="dead_ref_shared"
+    )
+    utils.add_ps_image_to_viewer(old_eager, replace=False, streaming=False)
+    old_layer = viewer.layers["dead_ref_shared"]
+    handler = ProofreadingHandler()
+    handler.setup(PanSegImage.from_napari_layer(old_layer))
+    token = handler.session_token()
+
+    class _Target:
+        pass
+
+    target = _Target()
+    dead_ref = weakref.ref(target)
+    del target
+    gc.collect()
+    assert dead_ref() is None
+    stale_token = ProofreadingSessionToken(
+        generation=token.generation,
+        layer_name=token.layer_name,
+        image_id=token.image_id,
+        layer_ref=dead_ref,
+    )
+
+    stable_data = old_layer.data.copy()
+    stable_bboxes = {
+        key: [boxes[0].copy(), boxes[1].copy()] for key, boxes in handler.bboxes.items()
+    }
+    edited = np.full((4, 4), 8, dtype=np.uint16)
+    stale_bbox = {888: [[0, 0, 0, 1, 1, 1]]}
+    with pytest.raises(ProofreadingSessionInvalidatedError, match="layer object"):
+        handler.update_after_proofreading(
+            edited,
+            _full_region_slice(edited.shape),
+            stale_bbox,
+            session_token=stale_token,
+        )
+
+    assert handler.active
+    np.testing.assert_array_equal(old_layer.data, stable_data)
+    assert handler.bboxes.keys() == stable_bboxes.keys()
+    for key, boxes in stable_bboxes.items():
+        np.testing.assert_array_equal(handler.bboxes[key][0], boxes[0])
+        np.testing.assert_array_equal(handler.bboxes[key][1], boxes[1])
+    assert 888 not in handler.bboxes
+
+
+def test_stale_worker_cannot_mutate_new_session_bboxes_mid_operation(viewer, mocker):
+    old_eager = make_eager_labels(
+        np.zeros((3, 4, 4), dtype=np.uint16), name="bbox_race_shared"
+    )
+    utils.add_ps_image_to_viewer(old_eager, replace=False, streaming=False)
+    old_layer = viewer.layers["bbox_race_shared"]
+    handler = ProofreadingHandler()
+    handler.setup(PanSegImage.from_napari_layer(old_layer))
+    old_token = handler.session_token()
+
+    entered, release = threading.Event(), threading.Event()
+    real_validate = handler._require_matching_session_token
+    blocked_once = False
+
+    def blocking_validate(token):
+        nonlocal blocked_once
+        result = real_validate(token)
+        if not blocked_once:
+            blocked_once = True
+            entered.set()
+            assert release.wait(timeout=30)
+        return result
+
+    mocker.patch.object(
+        handler,
+        "_require_matching_session_token",
+        side_effect=blocking_validate,
+    )
+
+    stale_edited = old_layer.data.copy()
+    stale_edited[1] = 9
+    stale_bbox = {777: [[0, 0, 0, 1, 1, 1]]}
+    errors: list[BaseException] = []
+
+    def run_worker():
+        try:
+            handler.update_after_proofreading(
+                stale_edited,
+                _full_region_slice(stale_edited.shape[1:]),
+                stale_bbox,
+                session_token=old_token,
+            )
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+
+    worker_thread = threading.Thread(target=run_worker)
+    worker_thread.start()
+    try:
+        assert entered.wait(timeout=10)
+
+        # Replace the layer and start a new session while the old worker is
+        # paused after validating its now-stale token.
+        new_data = np.zeros((3, 4, 4), dtype=np.uint16)
+        new_data[1] = 6
+        new_eager = make_eager_labels(new_data, name="bbox_race_shared")
+        utils.add_ps_image_to_viewer(new_eager, replace=True, streaming=False)
+        new_layer = viewer.layers["bbox_race_shared"]
+        assert new_layer is not old_layer
+        handler.setup(PanSegImage.from_napari_layer(new_layer))
+        assert handler.active
+        stable_data = new_layer.data.copy()
+        stable_bboxes = {
+            key: [boxes[0].copy(), boxes[1].copy()]
+            for key, boxes in handler.bboxes.items()
+        }
+
+        release.set()
+        worker_thread.join(timeout=30)
+        assert not worker_thread.is_alive()
+    finally:
+        release.set()
+        worker_thread.join(timeout=30)
+
+    assert len(errors) == 1
+    assert isinstance(errors[0], ProofreadingSessionInvalidatedError)
+    assert handler.active
+    np.testing.assert_array_equal(new_layer.data, stable_data)
+    assert handler.bboxes.keys() == stable_bboxes.keys()
+    for key, boxes in stable_bboxes.items():
+        np.testing.assert_array_equal(handler.bboxes[key][0], boxes[0])
+        np.testing.assert_array_equal(handler.bboxes[key][1], boxes[1])
+    assert 777 not in handler.bboxes
+
+
+def test_stale_split_merge_worker_cannot_append_new_session_history(viewer, mocker):
+    old_eager = make_eager_labels(
+        np.zeros((3, 4, 4), dtype=np.uint16), name="history_race_shared"
+    )
+    utils.add_ps_image_to_viewer(old_eager, replace=False, streaming=False)
+    old_layer = viewer.layers["history_race_shared"]
+    tab = Proofreading_Tab()
+    tab._initialize_from_layer(old_layer)
+    assert tab.handler.active
+    viewer.layers[SCRIBBLES_LAYER_NAME].data[0, 0, 0] = 1
+
+    entered, release = threading.Event(), threading.Event()
+    real_validate = tab.handler._require_matching_session_token
+    blocked_once = False
+
+    def blocking_validate(token):
+        nonlocal blocked_once
+        result = real_validate(token)
+        if not blocked_once:
+            blocked_once = True
+            entered.set()
+            assert release.wait(timeout=30)
+        return result
+
+    mocker.patch.object(
+        tab.handler,
+        "_require_matching_session_token",
+        side_effect=blocking_validate,
+    )
+    stale_edited = old_layer.data.copy()
+    stale_edited[1] = 9
+    mocker.patch(
+        "panseg.viewer_napari.widgets.proofreading.split_merge_from_seeds",
+        return_value=(
+            stale_edited,
+            _full_region_slice(stale_edited.shape[1:]),
+            {777: [[0, 0, 0, 1, 1, 1]]},
+        ),
+    )
+
+    worker = tab.widget_split_and_merge_from_scribbles(viewer=viewer, image=old_layer)
+    assert worker is not None
+    assert tab.busy
+    try:
+        assert entered.wait(timeout=10)
+
+        # Replace the layer and start a new session while the old worker is
+        # paused after validating its now-stale token.
+        new_data = np.zeros((3, 4, 4), dtype=np.uint16)
+        new_data[1] = 6
+        new_eager = make_eager_labels(new_data, name="history_race_shared")
+        utils.add_ps_image_to_viewer(new_eager, replace=True, streaming=False)
+        new_layer = viewer.layers["history_race_shared"]
+        assert new_layer is not old_layer
+        tab._initialize_from_layer(new_layer)
+        assert tab.handler.active
+
+        # Seed the new session with a redo entry and a non-empty scribble so a
+        # stale save_to_history would both append and clear visible state.
+        tab.handler.save_to_history()
+        tab.handler.undo()
+        assert len(tab.handler._state.history_undo) == 0
+        redo_before = list(tab.handler._state.history_redo)
+        assert len(redo_before) == 1
+        viewer.layers[SCRIBBLES_LAYER_NAME].data[0, 0, 0] = 1
+
+        stable_data = new_layer.data.copy()
+        stable_bboxes = {
+            key: [boxes[0].copy(), boxes[1].copy()]
+            for key, boxes in tab.handler.bboxes.items()
+        }
+
+        release.set()
+        _pump_until(lambda: not tab.busy, timeout=30)
+    finally:
+        release.set()
+        try:
+            _pump_until(lambda: not worker.is_running, timeout=30)
+        except Exception:  # noqa: BLE001
+            pass
+
+    assert tab.handler.active
+    np.testing.assert_array_equal(new_layer.data, stable_data)
+    assert tab.handler.bboxes.keys() == stable_bboxes.keys()
+    for key, boxes in stable_bboxes.items():
+        np.testing.assert_array_equal(tab.handler.bboxes[key][0], boxes[0])
+        np.testing.assert_array_equal(tab.handler.bboxes[key][1], boxes[1])
+    assert 777 not in tab.handler.bboxes
+    assert len(tab.handler._state.history_undo) == 0
+    assert len(tab.handler._state.history_redo) == 1
+    assert tab.handler._state.history_redo[0] is redo_before[0]
+
+
+def test_pending_corrected_labels_worker_cannot_add_layer_after_new_session(
+    viewer, mocker
+):
+    old_eager = make_eager_labels(
+        np.zeros((3, 4, 4), dtype=np.uint16), name="filter_race_shared"
+    )
+    utils.add_ps_image_to_viewer(old_eager, replace=False, streaming=False)
+    old_layer = viewer.layers["filter_race_shared"]
+    tab = Proofreading_Tab()
+    tab._initialize_from_layer(old_layer)
+    assert tab.handler.active
+
+    reached, release = threading.Event(), threading.Event()
+    real_to_layer_tuple = PanSegImage.to_napari_layer_tuple
+    blocked_once = False
+
+    def blocked_to_layer_tuple(self):
+        nonlocal blocked_once
+        if not blocked_once:
+            blocked_once = True
+            reached.set()
+            assert release.wait(timeout=30)
+        return real_to_layer_tuple(self)
+
+    mocker.patch.object(
+        PanSegImage,
+        "to_napari_layer_tuple",
+        blocked_to_layer_tuple,
+    )
+
+    worker = tab.widget_filter_segmentation()
+    assert worker is not None
+    assert tab.busy
+    try:
+        assert reached.wait(timeout=10)
+
+        new_data = np.zeros((3, 4, 4), dtype=np.uint16)
+        new_data[1] = 6
+        new_eager = make_eager_labels(new_data, name="filter_race_shared")
+        utils.add_ps_image_to_viewer(new_eager, replace=True, streaming=False)
+        new_layer = viewer.layers["filter_race_shared"]
+        assert new_layer is not old_layer
+        tab._initialize_from_layer(new_layer)
+        assert tab.handler.active
+        stable_data = new_layer.data.copy()
+
+        release.set()
+        _pump_until(lambda: not tab.busy, timeout=30)
+    finally:
+        release.set()
+        try:
+            _pump_until(lambda: not worker.is_running, timeout=30)
+        except Exception:  # noqa: BLE001
+            pass
+
+    assert tab.handler.active
+    np.testing.assert_array_equal(new_layer.data, stable_data)
+    assert "filter_race_shared_corrected" not in viewer.layers
+    assert tab.busy is False
 
 
 def test_proofreading_session_invalidated_on_layer_removal(viewer):

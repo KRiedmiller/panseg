@@ -1,3 +1,4 @@
+import threading
 import weakref
 from collections import deque
 from dataclasses import dataclass
@@ -103,6 +104,12 @@ class ProofreadingHandler:
 
     def __init__(self):
         """Initializes the ProofreadingHandler with an inactive state."""
+        # Session state, layer bindings, bboxes and undo/redo history are
+        # shared between the main/UI thread and proofreading worker threads.
+        # Validation and every state mutation that depends on it are applied
+        # under this reentrant lock so a stale worker cannot race a reset or
+        # replacement session setup.
+        self._state_lock = threading.RLock()
         self._state = ProofreadingState()
         self._scale = None
         self._units = None
@@ -135,14 +142,16 @@ class ProofreadingHandler:
         return self._seg_image_id is not None or self._seg_layer_ref is not None
 
     def _invalidate_session(self, reason: str) -> None:
-        if self._state.active:
-            self._state.active = False
-        self._invalidation_reason = reason
+        with self._state_lock:
+            if self._state.active:
+                self._state.active = False
+            self._invalidation_reason = reason
 
     @property
     def invalidation_reason(self) -> str | None:
         """Why the active session was invalidated, if it was."""
-        return self._invalidation_reason
+        with self._state_lock:
+            return self._invalidation_reason
 
     @property
     def active(self) -> bool:
@@ -152,26 +161,28 @@ class ProofreadingHandler:
         layer, so removing or replacing the layer invalidates it even before
         the next explicit read or write.
         """
-        if not self._state.active:
-            return False
-        if self._has_identity_binding():
-            reason = self._session_stale_reason()
-            if reason is not None:
-                self._invalidate_session(reason)
+        with self._state_lock:
+            if not self._state.active:
                 return False
-        return True
+            if self._has_identity_binding():
+                reason = self._session_stale_reason()
+                if reason is not None:
+                    self._invalidate_session(reason)
+                    return False
+            return True
 
     def _layer_stale_reason(self, layer: Any) -> str | None:
-        name = self._state.current_seg_layer_name or getattr(layer, "name", "?")
-        expected_id = self._seg_image_id
-        actual_id = self._layer_identity(layer)
-        identity_mismatch = expected_id is not None and actual_id != expected_id
-        layer_mismatch = False
-        if self._seg_layer_ref is not None:
-            ref_layer = self._seg_layer_ref()
-            layer_mismatch = ref_layer is None or self._unwrap_layer(
-                layer
-            ) is not self._unwrap_layer(ref_layer)
+        with self._state_lock:
+            name = self._state.current_seg_layer_name or getattr(layer, "name", "?")
+            expected_id = self._seg_image_id
+            actual_id = self._layer_identity(layer)
+            identity_mismatch = expected_id is not None and actual_id != expected_id
+            layer_mismatch = False
+            if self._seg_layer_ref is not None:
+                ref_layer = self._seg_layer_ref()
+                layer_mismatch = ref_layer is None or self._unwrap_layer(
+                    layer
+                ) is not self._unwrap_layer(ref_layer)
         if _is_streaming_readonly_layer(layer):
             if identity_mismatch or layer_mismatch:
                 return (
@@ -199,151 +210,161 @@ class ProofreadingHandler:
         return None
 
     def _session_stale_reason(self) -> str | None:
-        name = self._state.current_seg_layer_name
-        if name is None:
-            return None
-        viewer = napari.current_viewer()
-        if viewer is None:
-            return None
-        if name not in viewer.layers:
-            return (
-                f"Proofreading session is stale: segmentation layer '{name}' "
-                "is no longer in the viewer"
-            )
-        return self._layer_stale_reason(viewer.layers[name])
+        with self._state_lock:
+            name = self._state.current_seg_layer_name
+            if name is None:
+                return None
+            viewer = napari.current_viewer()
+            if viewer is None:
+                return None
+            if name not in viewer.layers:
+                return (
+                    f"Proofreading session is stale: segmentation layer '{name}' "
+                    "is no longer in the viewer"
+                )
+            return self._layer_stale_reason(viewer.layers[name])
 
     def _bind_layer_reference(self, layer: Any) -> None:
-        unwrapped = self._unwrap_layer(layer)
-        try:
-            self._seg_layer_ref = weakref.ref(unwrapped)
-        except TypeError:
-            self._seg_layer_ref = None
+        with self._state_lock:
+            unwrapped = self._unwrap_layer(layer)
+            try:
+                self._seg_layer_ref = weakref.ref(unwrapped)
+            except TypeError:
+                self._seg_layer_ref = None
 
     def _on_layer_removed(self, event: Any) -> None:
-        removed = getattr(event, "value", None)
-        removed_layers = (
-            list(removed) if isinstance(removed, (list, tuple)) else [removed]
-        )
-        bound = None
-        if self._seg_layer_ref is not None:
-            bound = self._seg_layer_ref()
-        for removed_layer in removed_layers:
-            if removed_layer is None:
-                continue
-            if bound is not None:
-                matches = self._unwrap_layer(removed_layer) is self._unwrap_layer(bound)
-            else:
-                matches = (
-                    self._seg_image_id is not None
-                    and self._layer_identity(removed_layer) == self._seg_image_id
-                )
-            if matches and self._state.active:
-                name = self._state.current_seg_layer_name
-                self._invalidate_session(
-                    f"Proofreading session is stale: segmentation layer "
-                    f"'{name}' was removed or replaced"
-                )
-                return
+        with self._state_lock:
+            removed = getattr(event, "value", None)
+            removed_layers = (
+                list(removed) if isinstance(removed, (list, tuple)) else [removed]
+            )
+            bound = None
+            if self._seg_layer_ref is not None:
+                bound = self._seg_layer_ref()
+            for removed_layer in removed_layers:
+                if removed_layer is None:
+                    continue
+                if bound is not None:
+                    matches = self._unwrap_layer(removed_layer) is self._unwrap_layer(
+                        bound
+                    )
+                else:
+                    matches = (
+                        self._seg_image_id is not None
+                        and self._layer_identity(removed_layer) == self._seg_image_id
+                    )
+                if matches and self._state.active:
+                    name = self._state.current_seg_layer_name
+                    self._invalidate_session(
+                        f"Proofreading session is stale: segmentation layer "
+                        f"'{name}' was removed or replaced"
+                    )
+                    return
 
     def _connect_layer_listener(self, viewer: Any) -> None:
-        if self._viewer_ref is not None:
-            return
-        try:
-            events = viewer.layers.events
-            callback = self._on_layer_removed
-            events.removed.connect(callback)
+        with self._state_lock:
+            if self._viewer_ref is not None:
+                return
             try:
-                self._viewer_ref = weakref.ref(self._unwrap_layer(viewer))
-            except TypeError:
-                self._viewer_ref = lambda: viewer  # type: ignore[assignment]
-            self._listener_callback = callback
-        except Exception:  # noqa: BLE001
-            self._viewer_ref = None
-            self._listener_callback = None
+                events = viewer.layers.events
+                callback = self._on_layer_removed
+                events.removed.connect(callback)
+                try:
+                    self._viewer_ref = weakref.ref(self._unwrap_layer(viewer))
+                except TypeError:
+                    self._viewer_ref = lambda: viewer  # type: ignore[assignment]
+                self._listener_callback = callback
+            except Exception:  # noqa: BLE001
+                self._viewer_ref = None
+                self._listener_callback = None
 
     def _clear_session_binding(self) -> None:
-        viewer = self._viewer_ref() if self._viewer_ref is not None else None
-        callback = self._listener_callback
-        if viewer is not None and callback is not None:
-            try:
-                viewer.layers.events.removed.disconnect(callback)
-            except Exception:  # noqa: BLE001
-                pass
-        self._viewer_ref = None
-        self._listener_callback = None
-        self._seg_image_id = None
-        self._seg_layer_ref = None
+        with self._state_lock:
+            viewer = self._viewer_ref() if self._viewer_ref is not None else None
+            callback = self._listener_callback
+            if viewer is not None and callback is not None:
+                try:
+                    viewer.layers.events.removed.disconnect(callback)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._viewer_ref = None
+            self._listener_callback = None
+            self._seg_image_id = None
+            self._seg_layer_ref = None
 
     def _bind_session_layer(self, segmentation: PanSegImage) -> None:
-        self._seg_image_id = str(segmentation.id)
-        viewer = napari.current_viewer()
-        if viewer is None:
-            return
-        try:
-            layer = viewer.layers[segmentation.name]
-        except (KeyError, ValueError):
-            return
-        if self._layer_identity(layer) != self._seg_image_id:
-            return
-        self._bind_layer_reference(layer)
-        self._connect_layer_listener(viewer)
-
-    def _require_valid_seg_layer(self) -> Any:
-        viewer = napari.current_viewer()
-        if viewer is None:
-            raise RuntimeError("No viewer found")
-        name = self.seg_layer_name
-        if name not in viewer.layers:
-            if self._has_identity_binding():
-                reason = self._session_stale_reason() or (
-                    f"Proofreading session is stale: segmentation layer "
-                    f"'{name}' is no longer in the viewer"
-                )
-                self._invalidate_session(reason)
-                log(reason, thread="Proofreading tool", level="error")
-                raise ProofreadingSessionInvalidatedError(reason)
-            raise ValueError(f"Layer {name} not found in viewer")
-        layer = viewer.layers[name]
-        reason = self._layer_stale_reason(layer)
-        if reason is not None:
-            self._invalidate_session(reason)
-            log(reason, thread="Proofreading tool", level="error")
-            if _is_streaming_readonly_layer(layer):
-                from panseg.viewer_napari.streaming_display import display_guard
-
-                guard = display_guard(layer)
-                if guard is not None and not self._has_identity_binding():
-                    guard.note_readonly_attempt("Proofreading")
-            raise ProofreadingSessionInvalidatedError(reason)
-        if self._has_identity_binding() and self._seg_layer_ref is None:
+        with self._state_lock:
+            self._seg_image_id = str(segmentation.id)
+            viewer = napari.current_viewer()
+            if viewer is None:
+                return
+            try:
+                layer = viewer.layers[segmentation.name]
+            except (KeyError, ValueError):
+                return
+            if self._layer_identity(layer) != self._seg_image_id:
+                return
             self._bind_layer_reference(layer)
             self._connect_layer_listener(viewer)
-        return layer
+
+    def _require_valid_seg_layer(self) -> Any:
+        with self._state_lock:
+            viewer = napari.current_viewer()
+            if viewer is None:
+                raise RuntimeError("No viewer found")
+            name = self.seg_layer_name
+            if name not in viewer.layers:
+                if self._has_identity_binding():
+                    reason = self._session_stale_reason() or (
+                        f"Proofreading session is stale: segmentation layer "
+                        f"'{name}' is no longer in the viewer"
+                    )
+                    self._invalidate_session(reason)
+                    log(reason, thread="Proofreading tool", level="error")
+                    raise ProofreadingSessionInvalidatedError(reason)
+                raise ValueError(f"Layer {name} not found in viewer")
+            layer = viewer.layers[name]
+            reason = self._layer_stale_reason(layer)
+            if reason is not None:
+                self._invalidate_session(reason)
+                log(reason, thread="Proofreading tool", level="error")
+                if _is_streaming_readonly_layer(layer):
+                    from panseg.viewer_napari.streaming_display import display_guard
+
+                    guard = display_guard(layer)
+                    if guard is not None and not self._has_identity_binding():
+                        guard.note_readonly_attempt("Proofreading")
+                raise ProofreadingSessionInvalidatedError(reason)
+            if self._has_identity_binding() and self._seg_layer_ref is None:
+                self._bind_layer_reference(layer)
+                self._connect_layer_listener(viewer)
+            return layer
 
     def session_token(self) -> ProofreadingSessionToken:
         """Capture the current session's generation and exact layer binding."""
-        if not self._state.active:
-            reason = self._invalidation_reason or (
-                "Proofreading session is stale: proofreading is not active"
+        with self._state_lock:
+            if not self._state.active:
+                reason = self._invalidation_reason or (
+                    "Proofreading session is stale: proofreading is not active"
+                )
+                raise ProofreadingSessionInvalidatedError(reason)
+            name = self._state.current_seg_layer_name
+            # Fully bound sessions validate the live layer before launching work.
+            # Legacy/mock handler states without a viewer or identity binding keep
+            # the generation check as their token.
+            if self._has_identity_binding() and name is not None:
+                layer = self._require_valid_seg_layer()
+                if self._seg_layer_ref is None:
+                    self._bind_layer_reference(layer)
+            return ProofreadingSessionToken(
+                generation=self._session_generation,
+                layer_name=name,
+                image_id=self._seg_image_id,
+                layer_ref=self._seg_layer_ref,
             )
-            raise ProofreadingSessionInvalidatedError(reason)
-        name = self._state.current_seg_layer_name
-        # Fully bound sessions validate the live layer before launching work.
-        # Legacy/mock handler states without a viewer or identity binding keep
-        # the generation check as their token.
-        if self._has_identity_binding() and name is not None:
-            layer = self._require_valid_seg_layer()
-            if self._seg_layer_ref is None:
-                self._bind_layer_reference(layer)
-        return ProofreadingSessionToken(
-            generation=self._session_generation,
-            layer_name=name,
-            image_id=self._seg_image_id,
-            layer_ref=self._seg_layer_ref,
-        )
 
-    def _require_matching_session_token(self, token: ProofreadingSessionToken) -> Any:
-        """Validate that ``token`` still names the active bound session layer."""
+    def _check_token_binding_locked(self, token: ProofreadingSessionToken) -> Any:
+        """Check token generation/binding; caller holds the state lock."""
         if self._session_generation != token.generation:
             raise ProofreadingSessionInvalidatedError(
                 "Proofreading session is stale: the session that launched this "
@@ -386,6 +407,13 @@ class ProofreadingHandler:
                 "Proofreading session is stale: the segmentation layer object "
                 "changed while the operation was running"
             )
+        return token_layer
+
+    def _validate_session_token_locked(self, token: ProofreadingSessionToken) -> Any:
+        """Validate ``token`` against the bound session; caller holds the lock."""
+        token_layer = self._check_token_binding_locked(token)
+        if token_layer is None:
+            return None
         layer = self._require_valid_seg_layer()
         if self._unwrap_layer(layer) is not self._unwrap_layer(token_layer):
             raise ProofreadingSessionInvalidatedError(
@@ -394,26 +422,50 @@ class ProofreadingHandler:
             )
         return layer
 
+    def _require_matching_session_token(self, token: ProofreadingSessionToken) -> Any:
+        """Validate that ``token`` still names the active bound session layer."""
+        with self._state_lock:
+            token_layer = self._check_token_binding_locked(token)
+        if token_layer is None:
+            return None
+        # Resolve the live layer without holding the lock across the lookup;
+        # recheck the binding under the lock afterwards so a reset/replacement
+        # in between is still rejected.
+        layer = self._require_valid_seg_layer()
+        with self._state_lock:
+            token_layer = self._check_token_binding_locked(token)
+            if token_layer is not None and self._unwrap_layer(
+                layer
+            ) is not self._unwrap_layer(token_layer):
+                raise ProofreadingSessionInvalidatedError(
+                    "Proofreading session is stale: the live segmentation layer "
+                    "is not the one the operation was launched for"
+                )
+        return layer
+
     @property
     def is_timeseries(self) -> bool:
         """True if the session is bound to one timepoint of a timeseries."""
-        return self._state.timepoint is not None
+        with self._state_lock:
+            return self._state.timepoint is not None
 
     @property
     def timepoint(self) -> int:
         """Returns the timepoint the session is bound to."""
-        if self._state.timepoint is None:
-            raise ValueError(
-                "Session is not bound to a timepoint: not a timeseries segmentation"
-            )
-        return self._state.timepoint
+        with self._state_lock:
+            if self._state.timepoint is None:
+                raise ValueError(
+                    "Session is not bound to a timepoint: not a timeseries segmentation"
+                )
+            return self._state.timepoint
 
     @property
     def n_timepoints(self) -> int:
         """Returns the number of timepoints of the segmentation layer."""
-        if not self.is_timeseries:
-            raise ValueError("Not a timeseries segmentation")
-        return int(self._require_valid_seg_layer().data.shape[0])
+        with self._state_lock:
+            if not self.is_timeseries:
+                raise ValueError("Not a timeseries segmentation")
+            return int(self._require_valid_seg_layer().data.shape[0])
 
     @property
     def scribbles_layer_name(self) -> str:
@@ -441,9 +493,10 @@ class ProofreadingHandler:
     @property
     def scale(self) -> tuple[float, ...]:
         """Returns the current scale of the segmentation."""
-        if self._scale is None:
-            raise ValueError("Scale not found")
-        return self._scale
+        with self._state_lock:
+            if self._scale is None:
+                raise ValueError("Scale not found")
+            return self._scale
 
     @property
     def helper_units(self) -> tuple[str | None, ...]:
@@ -464,24 +517,27 @@ class ProofreadingHandler:
     @property
     def units(self) -> tuple[str | None, ...]:
         """Returns the units of the segmentation axes."""
-        if self._units is None:
-            raise ValueError("Units not found")
-        return self._units
+        with self._state_lock:
+            if self._units is None:
+                raise ValueError("Units not found")
+            return self._units
 
     @property
     def seg_layer_name(self) -> str:
         """Returns the current segmentation layer name."""
-        if self._state.current_seg_layer_name is None:
-            raise ValueError("Segmentation layer not found")
-        return self._state.current_seg_layer_name
+        with self._state_lock:
+            if self._state.current_seg_layer_name is None:
+                raise ValueError("Segmentation layer not found")
+            return self._state.current_seg_layer_name
 
     @property
     def seg_properties(self) -> ImageProperties:
         """Returns the properties of the current segmentation."""
 
-        if self._state.seg_properties is None:
-            raise ValueError("Segmentation properties not found")
-        return self._state.seg_properties
+        with self._state_lock:
+            if self._state.seg_properties is None:
+                raise ValueError("Segmentation properties not found")
+            return self._state.seg_properties
 
     @property
     def segmentation(self) -> np.ndarray:
@@ -490,13 +546,14 @@ class ProofreadingHandler:
         For timeseries segmentations the session world is the slice: this is
         the layer data at the session timepoint.
         """
-        if self._state.current_seg_layer_name is None:
-            # return None
-            raise ValueError("Segmentation layer not found")
-        data = self.get_layer_data(self._state.current_seg_layer_name)
-        if self.is_timeseries:
-            return data[self.timepoint]
-        return data
+        with self._state_lock:
+            if self._state.current_seg_layer_name is None:
+                # return None
+                raise ValueError("Segmentation layer not found")
+            data = self.get_layer_data(self._state.current_seg_layer_name)
+            if self._state.timepoint is not None:
+                return data[self._state.timepoint]
+            return data
 
     @property
     def scribbles(self) -> np.ndarray:
@@ -516,53 +573,60 @@ class ProofreadingHandler:
         Returns:
             np.ndarray: The data of the layer.
         """
-        viewer = napari.current_viewer()
-        if viewer is None:
-            raise RuntimeError("No viewer found")
-        if layer_name not in viewer.layers:
-            if (
-                layer_name == self._state.current_seg_layer_name
-                and self._has_identity_binding()
-            ):
-                reason = self._session_stale_reason() or (
-                    f"Proofreading session is stale: segmentation layer "
-                    f"'{layer_name}' is no longer in the viewer"
-                )
-                self._invalidate_session(reason)
-                log(reason, thread="Proofreading tool", level="error")
-                raise ProofreadingSessionInvalidatedError(reason)
-            raise ValueError(f"Layer {layer_name} not found in viewer")
-        layer = viewer.layers[layer_name]
-        if layer_name == self._state.current_seg_layer_name:
-            reason = self._layer_stale_reason(layer)
-            if reason is not None:
-                self._invalidate_session(reason)
-                log(reason, thread="Proofreading tool", level="error")
-                raise ProofreadingSessionInvalidatedError(reason)
-            if self._has_identity_binding() and self._seg_layer_ref is None:
-                self._bind_layer_reference(layer)
-                self._connect_layer_listener(viewer)
-        return layer.data
+        with self._state_lock:
+            viewer = napari.current_viewer()
+            if viewer is None:
+                raise RuntimeError("No viewer found")
+            if layer_name not in viewer.layers:
+                if (
+                    layer_name == self._state.current_seg_layer_name
+                    and self._has_identity_binding()
+                ):
+                    reason = self._session_stale_reason() or (
+                        f"Proofreading session is stale: segmentation layer "
+                        f"'{layer_name}' is no longer in the viewer"
+                    )
+                    self._invalidate_session(reason)
+                    log(reason, thread="Proofreading tool", level="error")
+                    raise ProofreadingSessionInvalidatedError(reason)
+                raise ValueError(f"Layer {layer_name} not found in viewer")
+            layer = viewer.layers[layer_name]
+            if layer_name == self._state.current_seg_layer_name:
+                reason = self._layer_stale_reason(layer)
+                if reason is not None:
+                    self._invalidate_session(reason)
+                    log(reason, thread="Proofreading tool", level="error")
+                    raise ProofreadingSessionInvalidatedError(reason)
+                if self._has_identity_binding() and self._seg_layer_ref is None:
+                    self._bind_layer_reference(layer)
+                    self._connect_layer_listener(viewer)
+            return layer.data
 
     def reset_scribbles(self) -> None:
         """Resets the scribble data to an empty state."""
-        if not self.active:
-            log(
-                "Proofreading widget not initialized. Run the proofreading widget tool once first",
-                thread="Reset Scribbles",
-            )
-            return
+        with self._state_lock:
+            if not self.active:
+                log(
+                    "Proofreading widget not initialized. Run the proofreading widget tool once first",
+                    thread="Reset Scribbles",
+                )
+                return
+            data = np.zeros_like(self.segmentation)
+            layer_name = self.scribbles_layer_name
+            scale = self.helper_scale
+            units = self.helper_units
         self.update_layer(
-            np.zeros_like(self.segmentation),
-            self.scribbles_layer_name,
-            scale=self.helper_scale,
-            units=self.helper_units,
+            data,
+            layer_name,
+            scale=scale,
+            units=units,
         )
 
     @property
     def corrected_cells(self) -> set:
         """Returns the set of corrected cells."""
-        return self._state.corrected_cells
+        with self._state_lock:
+            return self._state.corrected_cells
 
     @property
     def corrected_cells_mask(self) -> np.ndarray:
@@ -571,19 +635,23 @@ class ProofreadingHandler:
 
     def reset_corrected(self) -> None:
         """Resets the corrected cells mask to an empty state."""
-        if not self.active:
-            log(
-                "Proofreading widget not initialized. Run the proofreading widget tool once first",
-                thread="Reset Corrected Cells Mask",
-            )
-            return
-
-        self._state.corrected_cells = set()
+        with self._state_lock:
+            if not self.active:
+                log(
+                    "Proofreading widget not initialized. Run the proofreading widget tool once first",
+                    thread="Reset Corrected Cells Mask",
+                )
+                return
+            self._state.corrected_cells = set()
+            data = np.zeros_like(self.segmentation)
+            layer_name = self.corrected_layer_name
+            scale = self.helper_scale
+            units = self.helper_units
         self.update_layer(
-            np.zeros_like(self.segmentation),
-            self.corrected_layer_name,
-            scale=self.helper_scale,
-            units=self.helper_units,
+            data,
+            layer_name,
+            scale=scale,
+            units=units,
             colormap=correct_cells_cmap,
             opacity=1,
         )
@@ -591,37 +659,49 @@ class ProofreadingHandler:
     @property
     def bboxes(self) -> dict[int, list[list[int]]]:
         """Returns the bounding boxes (bboxes) for the segmentation."""
-        if self._state.bboxes is None:
-            self.reset_bboxes()
+        with self._state_lock:
+            if self._state.bboxes is not None:
+                return self._state.bboxes
+        self.reset_bboxes()
 
-        assert self._state.bboxes is not None
-        return self._state.bboxes
+        with self._state_lock:
+            assert self._state.bboxes is not None
+            return self._state.bboxes
 
     def reset_bboxes(self) -> None:
         """Resets the bounding boxes (bboxes) for the segmentation."""
-        if not self.active:
-            log(
-                "Proofreading widget not initialized. "
-                "Run the proofreading widget tool once first",
-                thread="Reset Bboxes",
-            )
-            raise ValueError(
-                "Proofreading widget not initialized. "
-                "Run the proofreading widget tool once first"
-            )
-        self._state.bboxes = get_bboxes(self.segmentation, slack=(0, 0, 0))
+        with self._state_lock:
+            if not self.active:
+                log(
+                    "Proofreading widget not initialized. "
+                    "Run the proofreading widget tool once first",
+                    thread="Reset Bboxes",
+                )
+                raise ValueError(
+                    "Proofreading widget not initialized. "
+                    "Run the proofreading widget tool once first"
+                )
+            state = self._state
+            generation = self._session_generation
+            segmentation = self.segmentation
+        bboxes = get_bboxes(segmentation, slack=(0, 0, 0))
+        with self._state_lock:
+            if self._state is state and self._session_generation == generation:
+                state.bboxes = bboxes
 
     @property
     def max_label(self) -> int:
         """Returns the maximum label value in the segmentation."""
-        return self.segmentation.max()
+        segmentation = self.segmentation
+        return segmentation.max()
 
     def reset(self) -> None:
         """Resets the proofreading handler to its initial state."""
-        self._session_generation += 1
-        self._clear_session_binding()
-        self._invalidation_reason = None
-        self._state = ProofreadingState()
+        with self._state_lock:
+            self._session_generation += 1
+            self._clear_session_binding()
+            self._invalidation_reason = None
+            self._state = ProofreadingState()
 
     def setup(self, segmentation: PanSegImage, timepoint: int | None = None):
         """Initializes the proofreading handler with a new segmentation.
@@ -649,15 +729,20 @@ class ProofreadingHandler:
                 "bound to a timepoint"
             )
         self.reset()
-        self._scale = segmentation.scale
-        self._units = segmentation.units
-        self._state = ProofreadingState(
-            active=True,
-            current_seg_layer_name=segmentation.name,
-            seg_properties=segmentation.properties,
-            timepoint=timepoint,
-        )
-        self._bind_session_layer(segmentation)
+        with self._state_lock:
+            self._scale = segmentation.scale
+            self._units = segmentation.units
+            self._state = ProofreadingState(
+                active=True,
+                current_seg_layer_name=segmentation.name,
+                seg_properties=segmentation.properties,
+                timepoint=timepoint,
+            )
+            self._bind_session_layer(segmentation)
+        # Derived state computation reads the eager segmentation; keep the
+        # session lock free while it runs.  The new generation already makes
+        # any old worker token stale, and no new worker starts before setup
+        # returns.
         self._remove_stale_helper_layers()
         self.reset_bboxes()
         self.reset_corrected()
@@ -695,58 +780,96 @@ class ProofreadingHandler:
         Args:
             timepoint (int): The timepoint to re-bind the session to.
         """
-        if not self.active:
-            raise ValueError(
-                "Proofreading widget not initialized. Run the proofreading widget tool once first"
-            )
-        if not self.is_timeseries:
-            raise ValueError("The session is not bound to a timeseries segmentation")
-        if not 0 <= timepoint < self.n_timepoints:
-            raise ValueError(
-                f"Timepoint {timepoint} is out of range: "
-                f"the segmentation has {self.n_timepoints} timepoints"
-            )
+        with self._state_lock:
+            if not self.active:
+                raise ValueError(
+                    "Proofreading widget not initialized. Run the proofreading widget tool once first"
+                )
+            if not self.is_timeseries:
+                raise ValueError(
+                    "The session is not bound to a timeseries segmentation"
+                )
+            if not 0 <= timepoint < self.n_timepoints:
+                raise ValueError(
+                    f"Timepoint {timepoint} is out of range: "
+                    f"the segmentation has {self.n_timepoints} timepoints"
+                )
 
-        old_scribbles_name = self.scribbles_layer_name
-        old_corrected_name = self.corrected_layer_name
-        self._state.timepoint = timepoint
+            old_scribbles_name = self.scribbles_layer_name
+            old_corrected_name = self.corrected_layer_name
+            self._state.timepoint = timepoint
+            state = self._state
+            generation = self._session_generation
+            new_scribbles_name = self.scribbles_layer_name
+            new_corrected_name = self.corrected_layer_name
 
         viewer = napari.current_viewer()
         if viewer is not None:
             # The canvases persist across timepoint changes: rename, don't clear.
             if old_scribbles_name in viewer.layers:
-                viewer.layers[old_scribbles_name].name = self.scribbles_layer_name
+                viewer.layers[old_scribbles_name].name = new_scribbles_name
             if old_corrected_name in viewer.layers:
-                viewer.layers[old_corrected_name].name = self.corrected_layer_name
+                viewer.layers[old_corrected_name].name = new_corrected_name
 
         self.reset_bboxes()
-        self._state.corrected_cells = self._corrected_cells_from_mask()
-        self._state.history_undo.clear()
-        self._state.history_redo.clear()
+        corrected_cells = self._corrected_cells_from_mask()
+        with self._state_lock:
+            if self._state is state and self._session_generation == generation:
+                state.corrected_cells = corrected_cells
+                state.history_undo.clear()
+                state.history_redo.clear()
 
     def _corrected_cells_from_mask(self) -> set:
         """Derives the corrected-cells set from the persisted corrected cells canvas."""
-        mask = self.corrected_cells_mask
+        with self._state_lock:
+            mask = self.corrected_cells_mask
+            segmentation = self.segmentation
         return {
             int(cell_id)
-            for cell_id in np.unique(self.segmentation[mask != 0])
+            for cell_id in np.unique(segmentation[mask != 0])
             if cell_id != 0
         }
 
     ## Undo/Redo actions
     def _capture_state(self) -> ProofreadingData:
         """Captures the current state of the handler."""
-        return ProofreadingData(
-            segmentation=self.segmentation.copy(),
-            corrected_cells=self.corrected_cells.copy(),
-            corrected_cells_mask=self.corrected_cells_mask.copy(),
-            bboxes=self.bboxes.copy(),
-        )
+        with self._state_lock:
+            return ProofreadingData(
+                segmentation=self.segmentation.copy(),
+                corrected_cells=self.corrected_cells.copy(),
+                corrected_cells_mask=self.corrected_cells_mask.copy(),
+                bboxes=self.bboxes.copy(),
+            )
 
     def save_to_history(self) -> None:
         """Saves the current state to the undo history and clears the redo history."""
-        self._state.history_undo.append(self._capture_state())
-        self._state.history_redo.clear()  # Clear the redo stack when new actions are made
+        with self._state_lock:
+            self._state.history_undo.append(self._capture_state())
+            self._state.history_redo.clear()  # Clear the redo stack when new actions are made
+
+    def begin_proofreading_action(
+        self, session_token: ProofreadingSessionToken | None = None
+    ) -> bool:
+        """Validate the session and push the undo snapshot atomically.
+
+        Returns ``False`` when no scribbles are marked, otherwise records the
+        undo snapshot and clears the redo history under the session lock.  A
+        worker whose session was replaced or reset cannot append to the new
+        session's history or clear its redo stack.
+        """
+        if session_token is not None:
+            # Early validation outside the outer critical section also lets a
+            # paused worker be interleaved with main-thread replacement in
+            # tests.  The token is validated again under the lock before any
+            # state mutation below.
+            self._require_matching_session_token(session_token)
+        with self._state_lock:
+            if session_token is not None:
+                self._validate_session_token_locked(session_token)
+            if self.scribbles.sum() == 0:
+                return False
+            self.save_to_history()
+            return True
 
     def _restore_state(self, state: ProofreadingData) -> None:
         """Restores a given state."""
@@ -759,8 +882,9 @@ class ProofreadingHandler:
         )
 
         self.reset_scribbles()
-        self._state.corrected_cells = state.corrected_cells
-        self._state.bboxes = state.bboxes
+        with self._state_lock:
+            self._state.corrected_cells = state.corrected_cells
+            self._state.bboxes = state.bboxes
 
     def _write_segmentation(self, data: np.ndarray) -> None:
         """Writes segmentation data back to the segmentation layer.
@@ -775,11 +899,14 @@ class ProofreadingHandler:
         Args:
             data (np.ndarray): The segmentation data to write.
         """
-        layer = self._require_valid_seg_layer()
-        if self.is_timeseries:
-            layer.data[self.timepoint] = data
-        else:
-            layer.data = data
+        with self._state_lock:
+            layer = self._require_valid_seg_layer()
+            if self._state.timepoint is not None:
+                layer.data[self._state.timepoint] = data
+            else:
+                layer.data = data
+        # Presentation refresh/synchronization belongs outside the session
+        # state lock.
         layer.scale = self.scale  # type: ignore
         layer.refresh()
 
@@ -790,32 +917,38 @@ class ProofreadingHandler:
         action_name: str,
     ):
         """Generalized function to handle undo and redo actions."""
-        if not history_pop:
-            log(f"No more actions to {action_name}.", thread=action_name.capitalize())
-            return
+        with self._state_lock:
+            if not history_pop:
+                log(
+                    f"No more actions to {action_name}.",
+                    thread=action_name.capitalize(),
+                )
+                return
 
-        current_state = self._capture_state()
-        last_state = history_pop.pop()
+            current_state = self._capture_state()
+            last_state = history_pop.pop()
 
-        history_append.append(current_state)
-        self._restore_state(last_state)
+            history_append.append(current_state)
+            self._restore_state(last_state)
         log(f"{action_name.capitalize()} completed", thread=action_name.capitalize())
 
     def undo(self):
         """Restores the previous state from the history stack."""
-        self._perform_undo_redo(
-            history_pop=self._state.history_undo,
-            history_append=self._state.history_redo,
-            action_name="undo",
-        )
+        with self._state_lock:
+            self._perform_undo_redo(
+                history_pop=self._state.history_undo,
+                history_append=self._state.history_redo,
+                action_name="undo",
+            )
 
     def redo(self):
         """Restores the next state from the redo history."""
-        self._perform_undo_redo(
-            history_pop=self._state.history_redo,
-            history_append=self._state.history_undo,
-            action_name="redo",
-        )
+        with self._state_lock:
+            self._perform_undo_redo(
+                history_pop=self._state.history_redo,
+                history_append=self._state.history_undo,
+                action_name="redo",
+            )
 
     def save_state_to_disk(
         self, filepath: Path, raw: Image | None, pmap: Image | None = None
@@ -912,7 +1045,8 @@ class ProofreadingHandler:
             colormap=correct_cells_cmap,
             opacity=1,
         )
-        self._state.corrected_cells = corrected_cells
+        with self._state_lock:
+            self._state.corrected_cells = corrected_cells
         log(f"State loaded from {filepath}", thread="Load State")
 
     def _toggle_corrected_cell(self, cell_id: int):
@@ -921,10 +1055,11 @@ class ProofreadingHandler:
         Args:
             cell_id (int): The ID of the cell to toggle.
         """
-        if cell_id in self._state.corrected_cells:
-            self._state.corrected_cells.remove(cell_id)
-        else:
-            self._state.corrected_cells.add(cell_id)
+        with self._state_lock:
+            if cell_id in self._state.corrected_cells:
+                self._state.corrected_cells.remove(cell_id)
+            else:
+                self._state.corrected_cells.add(cell_id)
 
     def _update_masks(self, cell_id: int):
         """Updates the corrected cells mask with the toggled cell.
@@ -1013,19 +1148,36 @@ class ProofreadingHandler:
                 captured when the worker was launched.
         """
         if session_token is not None:
-            layer = self._require_matching_session_token(session_token)
-            self.bboxes.update(bbox)
-        elif self._has_identity_binding():
-            # Reject a stale pending write before even updating session state.
-            layer = self._require_valid_seg_layer()
-            self.bboxes.update(bbox)
-        else:
-            # Legacy/uninitialized handler state (kept compatible with tests
-            # that mock the handler state without a bound image identity).
-            self.bboxes.update(bbox)
-            layer = self._require_valid_seg_layer()
-        index = (self.timepoint, *region_slice) if self.is_timeseries else region_slice
-        layer.data[index] = seg_slice
+            # Early validation outside the outer critical section.  It is
+            # repeated under the session lock below so replacement/reset
+            # interleaving between this check and the state/pixel mutation is
+            # still rejected atomically.
+            self._require_matching_session_token(session_token)
+        with self._state_lock:
+            if session_token is not None:
+                layer = self._validate_session_token_locked(session_token)
+                if layer is None:
+                    # Legacy/mock handler state with no bound layer identity:
+                    # resolve the live layer through the normal no-token check
+                    # so the write-back still has a concrete layer.
+                    layer = self._require_valid_seg_layer()
+                self.bboxes.update(bbox)
+            elif self._has_identity_binding():
+                # Reject a stale pending write before even updating session
+                # state.
+                layer = self._require_valid_seg_layer()
+                self.bboxes.update(bbox)
+            else:
+                # Legacy/uninitialized handler state (kept compatible with
+                # tests that mock the handler state without a bound image
+                # identity).
+                self.bboxes.update(bbox)
+                layer = self._require_valid_seg_layer()
+            if self._state.timepoint is not None:
+                index = (self._state.timepoint, *region_slice)
+            else:
+                index = region_slice
+            layer.data[index] = seg_slice
         layer.refresh()
 
 
@@ -1505,10 +1657,8 @@ class Proofreading_Tab:
         @thread_worker(progress=True)
         def func():
             try:
-                self.handler._require_matching_session_token(session_token)
-                if self.handler.scribbles.sum() == 0:
+                if not self.handler.begin_proofreading_action(session_token):
                     return 2
-                self.handler.save_to_history()
 
                 new_seg, region_slice, bboxes = split_merge_from_seeds(
                     self.handler.scribbles,

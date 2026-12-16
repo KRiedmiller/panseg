@@ -26,6 +26,7 @@ contract and are intentionally not intercepted or disabled.
 
 from __future__ import annotations
 
+import copy
 import logging
 import threading
 from contextlib import contextmanager
@@ -34,6 +35,7 @@ from typing import TYPE_CHECKING, Any
 
 import dask.array as da
 import numpy as np
+from napari.layers import Labels
 
 from panseg.core.image import PanSegImage
 from panseg.core.runtime_resources import RuntimeResources
@@ -98,11 +100,8 @@ def _make_readonly_labels_data(data: Any) -> Any:
     return readonly
 
 
-_READONLY_LABELS_CLASS: type | None = None
-
-
-def _readonly_labels_class() -> type:
-    """Return the napari ``Labels`` subclass that rejects data replacement.
+class _ReadOnlyStreamingLabels(Labels):
+    """Napari ``Labels`` subclass that rejects data replacement.
 
     Napari's stock ``Labels.data`` property and ``ScalarFieldBase`` data setter
     replace ``layer._data`` wholesale and call ``_reset_editable``, which would
@@ -110,45 +109,63 @@ def _readonly_labels_class() -> type:
     subclass keeps stock ``Labels`` behavior (selection, export, tasks,
     isinstance checks) while intercepting whole-array replacement on the
     layer itself, including direct ``layer._data = ...`` assignment.
+
+    The class is defined at module scope so its qualified name is importable
+    (for example by layer dispatch/clone consumers) and reports ``"labels"``
+    as its layer type instead of the private subclass name.
     """
-    global _READONLY_LABELS_CLASS
-    if _READONLY_LABELS_CLASS is not None:
-        return _READONLY_LABELS_CLASS
 
-    from napari.layers import Labels
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.__dict__["_panseg_streaming_readonly"] = True
+        self.editable = False
 
-    class _ReadOnlyStreamingLabels(Labels):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.__dict__["_panseg_streaming_readonly"] = True
+    @property
+    def _type_string(self) -> str:
+        return "labels"
 
-        @property
-        def data(self):
-            return self._data
+    @property
+    def data(self):
+        return self._data
 
-        @data.setter
-        def data(self, value) -> None:
-            if self.__dict__.get("_panseg_streaming_readonly", False):
-                raise ReadOnlyStreamingLayerError(READ_ONLY_LABELS_REASON)
-            Labels.data.fset(self, value)
+    @data.setter
+    def data(self, value) -> None:
+        if self.__dict__.get("_panseg_streaming_readonly", False):
+            raise ReadOnlyStreamingLayerError(READ_ONLY_LABELS_REASON)
+        Labels.data.fset(self, value)
 
-        def _ensure_int_labels(self, data):
-            ensured = Labels._ensure_int_labels(self, data)
-            if isinstance(ensured, da.Array):
-                return _make_readonly_labels_data(ensured)
-            if isinstance(ensured, list):
-                return [_make_readonly_labels_data(level) for level in ensured]
-            return ensured
+    def _ensure_int_labels(self, data):
+        ensured = Labels._ensure_int_labels(self, data)
+        if isinstance(ensured, da.Array):
+            return _make_readonly_labels_data(ensured)
+        if isinstance(ensured, list):
+            return [_make_readonly_labels_data(level) for level in ensured]
+        return ensured
 
-        def __setattr__(self, name, value) -> None:
-            if name in ("_data", "_data_raw") and self.__dict__.get(
-                "_panseg_streaming_readonly", False
-            ):
-                raise ReadOnlyStreamingLayerError(READ_ONLY_LABELS_REASON)
-            super().__setattr__(name, value)
+    def __setattr__(self, name, value) -> None:
+        if name in ("_data", "_data_raw") and self.__dict__.get(
+            "_panseg_streaming_readonly", False
+        ):
+            raise ReadOnlyStreamingLayerError(READ_ONLY_LABELS_REASON)
+        super().__setattr__(name, value)
 
-    _READONLY_LABELS_CLASS = _ReadOnlyStreamingLabels
-    return _READONLY_LABELS_CLASS
+    def __copy__(self):
+        data, meta, _layer_type = self.as_layer_data_tuple()
+        copy_meta = dict(meta)
+        # Construct hidden: Labels initialization refreshes the layer, and a
+        # visible Dask-backed copy would eagerly request/read pixels.  The
+        # original layer reports its visibility through ``meta``; the copy is
+        # a detached read-only clone and stays hidden until explicitly shown.
+        copy_meta["visible"] = False
+        clone = type(self)(copy.copy(data), **copy_meta)
+        clone.__dict__["_panseg_streaming_readonly"] = True
+        clone.editable = False
+        return clone
+
+
+def _readonly_labels_class() -> type:
+    """Return the napari ``Labels`` subclass that rejects data replacement."""
+    return _ReadOnlyStreamingLabels
 
 
 @dataclass(frozen=True)

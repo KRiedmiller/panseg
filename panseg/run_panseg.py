@@ -145,7 +145,14 @@ def main():
     elif args.napari:
         launch_napari(loglevel=args.loglevel or "INFO")
     elif args.config:
-        launch_workflow_headless(args.config)
+        from panseg.core.streaming import StreamingUnsupportedError
+        from panseg.headless.headless import format_streaming_refusal
+
+        try:
+            launch_workflow_headless(args.config)
+        except StreamingUnsupportedError as error:
+            print(format_streaming_refusal(error), file=sys.stderr)
+            sys.exit(1)
     elif args.train:
         launch_training(args.train)
     elif args.edit or args.edit is None:

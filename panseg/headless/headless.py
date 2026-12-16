@@ -4,6 +4,7 @@ from typing import Any, Literal
 
 import yaml
 
+from panseg.core.streaming import StreamingUnsupportedError
 from panseg.headless.basic_runner import SerialRunner
 from panseg.io import ZARR_EXTENSIONS, allowed_data_format
 from panseg.io.io import natural_sort_key
@@ -14,6 +15,11 @@ logger = logging.getLogger(__name__)
 Runners = Literal["serial"]
 
 _implemented_runners = {"serial": SerialRunner}
+
+
+def format_streaming_refusal(error: StreamingUnsupportedError) -> str:
+    """Format a streaming refusal for the headless/CLI surface."""
+    return f"Streaming mode refused task '{error.task_name}': {error.reason}"
 
 
 def validate_config(config: dict):

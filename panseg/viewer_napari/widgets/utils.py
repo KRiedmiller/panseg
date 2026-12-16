@@ -16,6 +16,11 @@ from rich.console import Console
 
 from panseg import logger
 from panseg.core.image import PanSegImage, SemanticType
+from panseg.core.streaming import (
+    StreamingUnsupportedError,
+    current_mode,
+    execution_mode,
+)
 from panseg.tasks.workflow_handler import Task_message
 from panseg.viewer_napari import log
 
@@ -138,6 +143,20 @@ def update_progressbar(pbar: ProgressBar, tracker: PBar_Tracker):
     return lambda: (setattr(pbar, "max", tracker.total), pbar.increment(1))
 
 
+def format_streaming_refusal(error: StreamingUnsupportedError) -> str:
+    """Format a streaming refusal for the napari GUI surface."""
+    return f"Streaming mode refused task '{error.task_name}': {error.reason}"
+
+
+def present_streaming_refusal(error: StreamingUnsupportedError) -> None:
+    """Present a structured streaming refusal through napari's notification log."""
+    log(
+        format_streaming_refusal(error),
+        thread=error.task_name,
+        level="error",
+    )
+
+
 def schedule_task(
     task: Callable,
     task_kwargs: dict,
@@ -202,8 +221,28 @@ def schedule_task(
         for to_hide in hide_list:
             to_hide.hide()
 
+    # Carry the workflow-level execution mode into the worker thread so the
+    # registered task callable sees the same streaming setting as the UI.
+    active_mode = current_mode()
+
+    def run_task(**kwargs):
+        with execution_mode(active_mode):
+            return task(**kwargs)
+
+    def on_error(error):
+        if isinstance(error, StreamingUnsupportedError):
+            present_streaming_refusal(error)
+            return
+        raise error
+
     # _progress displays spinner for all tasks, not necessary for magicgui progress bar.
-    worker = create_worker(task, **task_kwargs, _progress=True)
+    worker = create_worker(
+        run_task,
+        **task_kwargs,
+        _progress=True,
+        _start_thread=False,
+        _connect={"errored": on_error},
+    )
     worker.returned.connect(on_done)
 
     # Hide progress bar after task

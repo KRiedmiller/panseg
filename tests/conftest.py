@@ -19,6 +19,7 @@ from napari.layers import Image, Labels, Shapes
 from skimage.segmentation import find_boundaries
 
 from panseg.core.image import SemanticType
+from panseg.core.streaming import reset_streaming_mode
 from panseg.io.io import smart_load
 from panseg.io.tiff import create_tiff
 from panseg.io.voxelsize import VoxelSize
@@ -31,6 +32,25 @@ IS_CUDA_AVAILABLE = torch.cuda.is_available()
 requires_cuda = pytest.mark.skipif(
     not IS_CUDA_AVAILABLE, reason="CUDA required for this test"
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_streaming_execution_mode():
+    """Keep context-local streaming mode from leaking between tests."""
+    reset_streaming_mode()
+    yield
+    reset_streaming_mode()
+
+
+@pytest.fixture
+def low_budget(monkeypatch):
+    """Return a helper that sets PANSEG_STREAMING_BUDGET_BYTES for a test."""
+    from tests.streaming.harness import low_budget_override
+
+    def _set_budget(budget_bytes: int) -> int:
+        return low_budget_override(monkeypatch, budget_bytes)
+
+    return _set_budget
 
 
 def layer_unit_names(layer) -> list[str]:

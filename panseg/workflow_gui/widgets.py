@@ -196,6 +196,15 @@ class Workflow_widgets:
         cont.append(header_c)
         field_tracker = self.changing_fields["inputs"] = {}
 
+        self._streaming_field_present = "streaming" in self.config
+        self.widget_streaming = CheckBox(
+            label="Streaming",
+            value=bool(self.config.get("streaming", False)),
+            tooltip="Run this workflow in bounded-memory streaming mode. "
+            "Workflows without the setting run eagerly.",
+        )
+        cont.append(self.widget_streaming)
+
         names_d = list(filter(lambda item: item[0].startswith("name"), inputs.items()))
         inputs_d = list(
             filter(lambda item: item[0].startswith("input"), inputs.items())
@@ -337,6 +346,13 @@ class Workflow_widgets:
         output = self.config.copy()
         for field, w in self.changing_fields["inputs"].items():
             output["inputs"][field] = w()
+        streaming_value = bool(self.widget_streaming.value)
+        if streaming_value or self._streaming_field_present:
+            output["streaming"] = streaming_value
+        else:
+            # Keep legacy workflow YAML unchanged when the new setting is
+            # neither present nor enabled; absence means eager mode.
+            output.pop("streaming", None)
         logger.debug(f"IO part: {output['inputs']}")
 
         for id, w in self.changing_fields["tasks"].items():

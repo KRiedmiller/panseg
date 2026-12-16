@@ -432,6 +432,7 @@ def test_direct_gui_export_and_merge_refused_before_reads(tmp_path):
                 image=left,
                 export_directory=tmp_path,
                 name_pattern="{image_name}_export",
+                export_format="png",
                 scale_to_origin=False,
             )
         assert export_exc.value.task_name == "export_image_task"

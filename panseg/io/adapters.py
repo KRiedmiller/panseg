@@ -198,6 +198,18 @@ class FormatReader(ABC):
         """Resolve the input layout from explicit layout or metadata."""
         return resolve_axis_layout(self.metadata, explicit_layout, task_name=task_name)
 
+    def validate_import_slicing(
+        self, resolved_layout: str, slicing: str | None
+    ) -> None:
+        """Validate a stack-layout slice against format operation constraints.
+
+        Most readers accept any metadata-valid slicing.  Readers whose decode
+        geometry only qualifies for certain operations (for example a
+        whole-plane compressed TIFF strip) override this metadata-only hook to
+        refuse ineligible operations before graph construction or pixel reads.
+        """
+        return None
+
     def close(self) -> None:
         """Release any reader-owned handles/resources. Idempotent."""
 
@@ -293,6 +305,7 @@ _WRITER_SPECS: dict[str, WriterSpec] = {}
 _BUILTIN_MODULES = (
     "panseg.io.h5",
     "panseg.io.ome_zarr_writer",
+    "panseg.io.tiff_streaming",
     "panseg.io.zarr_streaming",
 )
 _BUILTINS_LOADED = False

@@ -112,6 +112,7 @@ def test_output_export_streaming_refusal_is_presented_without_writing(
             image=napari_raw,
             directory=tmp_path,
             export_format="tiff",
+            export_mesh="glb",
             scale_to_origin=False,
         )
 
@@ -146,6 +147,41 @@ def test_output_export_hdf5_streaming_success_writes_fresh_file(
         assert dataset.shape == napari_raw.data.shape
         assert dataset.chunks is not None
         assert dataset.attrs["axis_order"] == "ZYX"
+
+
+def test_output_export_tiff_streaming_success_writes_tiled_ome(
+    output_tab, mocker, napari_raw, tmp_path
+):
+    import tifffile
+
+    presenter = mocker.patch(
+        "panseg.viewer_napari.widgets.output.present_streaming_refusal"
+    )
+    question = mocker.patch("panseg.viewer_napari.widgets.output.QMessageBox.question")
+    output_tab.widget_export_image.n_channels.value = 1
+
+    with streaming_mode(True):
+        output_tab.widget_export_image(
+            image=napari_raw,
+            directory=tmp_path,
+            name_pattern="gui_tiff",
+            export_format="tiff",
+            key="raw",
+            scale_to_origin=False,
+            data_type="uint16",
+        )
+
+    presenter.assert_not_called()
+    question.assert_not_called()
+    destination = tmp_path / "gui_tiff.ome.tiff"
+    assert destination.exists()
+    assert list(tmp_path.iterdir()) == [destination]
+    with tifffile.TiffFile(destination) as tiff:
+        assert tiff.series[0].axes == "ZYX"
+        assert tiff.series[0].shape == napari_raw.data.shape
+        assert tiff.series[0].keyframe.is_tiled is True
+        assert tiff.ome_metadata is not None
+        assert tiff.imagej_metadata is None
 
 
 def test_output_export_zarr_streaming_refuses_existing_without_overwrite_prompt(

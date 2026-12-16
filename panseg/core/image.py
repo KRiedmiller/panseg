@@ -1946,6 +1946,7 @@ def _prepare_streaming_single_import(
                 )
             except ValueError as error:
                 raise StreamingUnsupportedError(task_name, str(error)) from error
+        reader.validate_import_slicing(resolved_layout, slicing)
         return reader, resolved_layout, slicing
     except BaseException:
         reader.close()
@@ -2402,7 +2403,8 @@ def _resolve_export_target(
     if export_format == "h5":
         return directory / f"{resolved_name}.h5", {}
     if export_format == "tiff":
-        return directory / f"{resolved_name}.tiff", {}
+        suffix = ".tiff" if resolved_name.lower().endswith(".ome") else ".ome.tiff"
+        return directory / f"{resolved_name}{suffix}", {}
     if export_format == "ome.zarr":
         target, label_name = zarr_export_target(image, directory, resolved_name)
         return target, {"label_name": label_name}

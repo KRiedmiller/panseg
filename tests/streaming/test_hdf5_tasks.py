@@ -396,8 +396,10 @@ def test_streaming_import_shared_axis_slicing_inversion_and_channels(
 def test_streaming_import_refusals_before_pixel_reads(
     tmp_path, monkeypatch, h5_read_spy
 ):
-    tiff_path = tmp_path / "image.tiff"
-    create_tiff(tiff_path, np.zeros((4, 4), dtype=np.float32), VoxelSize(), layout="YX")
+    from PIL import Image as PILImage
+
+    png_path = tmp_path / "image.png"
+    PILImage.fromarray(np.zeros((4, 4), dtype=np.uint8)).save(png_path)
 
     def _fail_eager_load(*args, **kwargs):
         raise AssertionError("unsupported streaming import fell back to eager")
@@ -407,9 +409,9 @@ def test_streaming_import_refusals_before_pixel_reads(
     with streaming_mode(True):
         with pytest.raises(StreamingUnsupportedError) as direct_error:
             import_image_task(
-                input_path=tiff_path,
+                input_path=png_path,
                 key=None,
-                image_name="tiff",
+                image_name="png",
                 semantic_type="raw",
                 stack_layout="YX",
             )
@@ -418,9 +420,9 @@ def test_streaming_import_refusals_before_pixel_reads(
         registered = workflow_handler.func_registry.get_func("import_image_task")
         with pytest.raises(StreamingUnsupportedError) as headless_error:
             registered(
-                input_path=tiff_path,
+                input_path=png_path,
                 key=None,
-                image_name="tiff",
+                image_name="png",
                 semantic_type="raw",
                 stack_layout="YX",
             )
@@ -1024,8 +1026,8 @@ def test_streaming_export_unsupported_formats_and_params_refused_before_reads(
         original_voxel_size=VoxelSize(voxels_size=(1.0, 1.0, 1.0)),
     )
     cases = [
-        (image, source, {"export_format": "tiff"}, "format"),
         (image, source, {"export_format": "png"}, "format"),
+        (image, source, {"export_format": "jpeg"}, "format"),
         (image, source, {"export_format": "h5", "key": None}, "Key"),
         (
             label_image,
@@ -1158,13 +1160,10 @@ def test_headless_streaming_hdf5_workflow_roundtrip(tmp_path, monkeypatch):
 
 
 def test_headless_streaming_import_refusal_is_structured_before_writes(tmp_path):
-    input_path = tmp_path / "input.tiff"
-    create_tiff(
-        input_path,
-        np.zeros((4, 4), dtype=np.float32),
-        VoxelSize(),
-        layout="YX",
-    )
+    from PIL import Image as PILImage
+
+    input_path = tmp_path / "input.png"
+    PILImage.fromarray(np.zeros((4, 4), dtype=np.uint8)).save(input_path)
     workflow_handler.clean_dag()
     with streaming_mode(False):
         imported = import_image_task(

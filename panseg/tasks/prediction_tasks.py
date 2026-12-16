@@ -2,12 +2,22 @@ from pathlib import Path
 from typing import Optional
 
 from panseg.core.image import ImageLayout, PanSegImage, SemanticType
+from panseg.core.streaming import StreamingCapability, is_streaming
 from panseg.functionals.dataprocessing import fix_layout
 from panseg.functionals.prediction import biio_prediction, unet_prediction
+from panseg.functionals.prediction.streaming import (
+    check_unet_prediction_streaming,
+    unet_prediction_streaming,
+)
 from panseg.tasks import task_tracker, timepoint_map
 
 
-@task_tracker
+@task_tracker(
+    streaming=StreamingCapability(
+        axes={"YX", "ZYX"},
+        check=check_unet_prediction_streaming,
+    )
+)
 @timepoint_map
 def unet_prediction_task(
     image: PanSegImage,
@@ -36,31 +46,53 @@ def unet_prediction_task(
         single_batch_mode (bool): whether to use a single batch for prediction
         device (str): the computation device ('cpu', 'cuda', etc.)
         model_update (bool): whether to update the model to the latest version
-        _tracker: Tracker of progress bar. Not used in workflow as it starts with `_`
+        _tracker: Tracker of progress bar. Not used in workflow as it starts with `_`.
+            In streaming mode accelerator batching, compile, retry and progress
+            reporting are deferred to ticket 31: the streaming path ignores
+            this tracker and reports no task progress yet.
     """
-    data = image.get_data()
     input_layout = image.image_layout
 
-    pmaps = unet_prediction(
-        raw=data,
-        input_layout=input_layout.value,
-        model_name=model_name,
-        model_id=model_id,
-        patch=patch,
-        patch_halo=patch_halo,
-        single_batch_mode=single_batch_mode,
-        device=device,
-        model_update=model_update,
-        disable_tqdm=disable_tqdm,
-        config_path=config_path,
-        model_weights_path=model_weights_path,
-        tracker=_tracker,
-    )
+    if is_streaming():
+        pmaps = unet_prediction_streaming(
+            raw=image.lazy_data,
+            input_layout=input_layout.value,
+            model_name=model_name,
+            model_id=model_id,
+            patch=patch,
+            patch_halo=patch_halo,
+            single_batch_mode=single_batch_mode,
+            device=device,
+            model_update=model_update,
+            disable_tqdm=disable_tqdm,
+            config_path=config_path,
+            model_weights_path=model_weights_path,
+            tracker=_tracker,
+            task_name="unet_prediction_task",
+        )
+    else:
+        data = image.get_data()
+        pmaps = unet_prediction(
+            raw=data,
+            input_layout=input_layout.value,
+            model_name=model_name,
+            model_id=model_id,
+            patch=patch,
+            patch_halo=patch_halo,
+            single_batch_mode=single_batch_mode,
+            device=device,
+            model_update=model_update,
+            disable_tqdm=disable_tqdm,
+            config_path=config_path,
+            model_weights_path=model_weights_path,
+            tracker=_tracker,
+        )
     assert pmaps.ndim == 4, f"Expected 4D CZXY prediction, got {pmaps.ndim}D"
 
     new_images = []
 
-    for i, pmap in enumerate(pmaps):
+    for i in range(pmaps.shape[0]):
+        pmap = pmaps[i]
         # Input layout is always ZYX this loop
         pmap = fix_layout(
             pmap, input_layout=ImageLayout.ZYX.value, output_layout=input_layout.value

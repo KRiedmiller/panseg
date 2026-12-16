@@ -306,6 +306,36 @@ def _int_tuple3(shape) -> tuple[int, int, int]:
     return (int(shape[0]), int(shape[1]), int(shape[2]))
 
 
+def cpu_probe_max_patch_shape(is_2d: bool) -> tuple[int, int, int]:
+    """The fixed CPU model-input budget used by ``probe_max_patch_shape``.
+
+    Returned without allocating a model or touching a device; metadata-only
+    admission uses the same constants to derive the same CPU auto-patch plan.
+    """
+    return (1, 1024, 1024) if is_2d else (256, 256, 256)
+
+
+def derive_cpu_patch_and_halo_shapes(
+    geometry: ModelGeometry,
+    full_volume_shape: tuple[int, int, int],
+    min_halo_shape: tuple[int, int, int],
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Derive the CPU auto patch/halo from metadata alone.
+
+    Mirrors the CPU branch of :func:`find_feasible_patch_and_halo_shapes`
+    without a model instance, device probe or forward pass.
+    """
+    patch, halo = derive_patch_and_halo_shapes(
+        full_volume_shape,
+        cpu_probe_max_patch_shape(geometry.is_2d),
+        min_halo_shape,
+        geometry.is_2d,
+        geometry.increment,
+    )
+    geometry.check_patch(patch, halo)
+    return patch, halo
+
+
 def probe_max_patch_shape(
     model: nn.Module,
     in_channels: int,
@@ -333,10 +363,11 @@ def probe_max_patch_shape(
     headroom, which keeps the prediction below the large-patch slowdown.
     """
 
-    nn_dim = 2 if is_2d_model(model) else 3
+    is_2d = is_2d_model(model)
+    nn_dim = 2 if is_2d else 3
 
     if device == "cpu":
-        return (1, 1024, 1024) if nn_dim == 2 else (256, 256, 256)
+        return cpu_probe_max_patch_shape(is_2d)
 
     with _quiet_oom_probing(device):
         model, cl3d = _to_probe_device(model, device, channels_last_3d)

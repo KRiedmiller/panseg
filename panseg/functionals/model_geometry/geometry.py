@@ -11,6 +11,7 @@ from panseg.functionals.model_geometry.layers import (
     is_2d_model,
     ordered_ops,
     touches_axis,
+    unet_ops_from_config,
 )
 from panseg.functionals.model_geometry.replay import exact_halo, reach_table
 from panseg.functionals.model_geometry.shapes import (
@@ -70,8 +71,27 @@ class ModelGeometry:
             - For further details on halos in the context of neural networks,
               see: https://doi.org/10.6028/jres.126.009
         """
-        ops = ordered_ops(model)
+        return cls._from_ops(
+            ordered_ops(model),
+            # The modules, not the model class, decide this: wrappers such as
+            # nn.DataParallel and torch.compile are transparent to the traversal.
+            is_2d=is_2d_model(model),
+        )
 
+    @classmethod
+    def from_unet_config(cls, model_config) -> "ModelGeometry":
+        """Derive the geometry of a native U-Net config without instantiating it.
+
+        Used by metadata-only streaming admission to resolve the exact plan and
+        working unit without allocating parameters or running device probes.
+        The operation replay is shared with :meth:`from_model`, so the
+        metadata geometry matches an instantiated model's geometry exactly.
+        """
+        ops, is_2d = unet_ops_from_config(model_config)
+        return cls._from_ops(ops, is_2d=is_2d)
+
+    @classmethod
+    def _from_ops(cls, ops, *, is_2d: bool) -> "ModelGeometry":
         min_input = [1, 1, 1]
         increment = [1, 1, 1]
         for op in ops:
@@ -94,9 +114,7 @@ class ModelGeometry:
             min_input=(min_input[0], min_input[1], min_input[2]),
             increment=(increment[0], increment[1], increment[2]),
             halo=(halo[0], halo[1], halo[2]),
-            # The modules, not the model class, decide this: wrappers such as
-            # nn.DataParallel and torch.compile are transparent to the traversal.
-            is_2d=is_2d_model(model),
+            is_2d=is_2d,
         )
         logger.info(
             "Derived model geometry: exact halo %s (increment %s, minimum input %s).",

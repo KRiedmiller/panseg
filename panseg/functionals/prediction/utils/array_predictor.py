@@ -35,6 +35,47 @@ logger = logging.getLogger(__name__)
 COMPILE_MIN_BATCHES = 200
 
 
+def resolve_output_activation(
+    model: nn.Module,
+) -> Callable[[torch.Tensor], torch.Tensor]:
+    """Return the activation to apply after `forward`, avoiding double activation."""
+    output_activation = getattr(model, "output_activation", None)
+    if output_activation is not None:
+        return output_activation()
+    return nn.Identity()
+
+
+def run_model_forward(
+    forward: Callable[[torch.Tensor], torch.Tensor],
+    input_: torch.Tensor,
+    *,
+    model_is_2d: bool,
+    channels_last_3d: bool = False,
+) -> torch.Tensor:
+    """Run one model forward, keeping the 2D singleton-Z convention."""
+    if channels_last_3d:
+        input_ = input_.to(memory_format=torch.channels_last_3d)
+    if model_is_2d:
+        # remove the singleton z-dimension from the input
+        input_ = torch.squeeze(input_, dim=-3)
+        prediction = forward(input_)
+        # add the singleton z-dimension to the output
+        return torch.unsqueeze(prediction, dim=-3)
+    return forward(input_)
+
+
+def finalize_patch_predictions(
+    prediction: torch.Tensor,
+    patch_halo,
+    activate: Callable[[torch.Tensor], torch.Tensor],
+) -> np.ndarray:
+    """Crop the halo, cast to float32, activate and move predictions to NumPy."""
+    prediction = remove_padding(prediction, patch_halo)
+    prediction = prediction.float()
+    prediction = activate(prediction)
+    return prediction.contiguous().cpu().numpy()
+
+
 class ArrayPredictor:
     """Predictor class for applying a model to a dataset and returning the results as numpy arrays.
 
@@ -119,9 +160,8 @@ class ArrayPredictor:
         # `UNet*Probabilities` export classes, whose `forward` already activates,
         # and the identity for models without the entry (e.g. SpocoNet): a
         # double activation is impossible by construction.
-        output_activation = getattr(model, "output_activation", None)
         self._activate: Callable[[torch.Tensor], torch.Tensor] = (
-            output_activation() if output_activation is not None else nn.Identity()
+            resolve_output_activation(model)
         )
 
         # the probes must size for the memory format of the prediction loop
@@ -370,17 +410,13 @@ class ArrayPredictor:
                     # the GPU asynchronously (`to_device`); the copy is ordered
                     # before the forward pass on the same stream
                     input_ = to_device(input_, self.device)  # padded with halo
-                    if self.channels_last_3d:
-                        input_ = input_.to(memory_format=torch.channels_last_3d)
                     # forward pass
-                    if model_is_2d:
-                        # remove the singleton z-dimension from the input
-                        input_ = torch.squeeze(input_, dim=-3)
-                        prediction = self._forward(input_)
-                        # add the singleton z-dimension to the output
-                        prediction = torch.unsqueeze(prediction, dim=-3)
-                    else:
-                        prediction = self._forward(input_)
+                    prediction = run_model_forward(
+                        self._forward,
+                        input_,
+                        model_is_2d=model_is_2d,
+                        channels_last_3d=self.channels_last_3d,
+                    )
 
                     if self.is_embedding:
                         if model_is_2d:
@@ -398,18 +434,21 @@ class ArrayPredictor:
                         )
                         # average across channels and invert (i.e. 1-affinities)
                         prediction = 1 - prediction.mean(dim=1)
-                    # removing halo from the prediction
-                    prediction = remove_padding(prediction, self.patch_halo)
-                    # convert to numpy array; the accumulated maps are float32
-                    # whatever the compute precision (bf16 cannot convert to numpy),
-                    # and contiguous whatever the channels_last_3d input layout
-                    prediction = prediction.float()
-                    if not self.is_embedding:
+                        # removing halo from the prediction
+                        prediction = remove_padding(prediction, self.patch_halo)
+                        # convert to numpy array; the accumulated maps are float32
+                        # whatever the compute precision (bf16 cannot convert to
+                        # numpy), and contiguous whatever the channels_last_3d
+                        # input layout
+                        prediction = prediction.float()
+                        prediction = prediction.contiguous().cpu().numpy()
+                    else:
                         # logits -> probabilities per patch, before the
                         # overlap-averaging below, in fp32 after the cast above (the
                         # torch.compile forward graph stays activation-free)
-                        prediction = self._activate(prediction)
-                    prediction = prediction.contiguous().cpu().numpy()
+                        prediction = finalize_patch_predictions(
+                            prediction, self.patch_halo, self._activate
+                        )
 
                     channel_slice = slice(0, out_channels)
                     # for each batch sample

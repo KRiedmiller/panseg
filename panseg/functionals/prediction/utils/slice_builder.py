@@ -1,6 +1,28 @@
 import numpy as np
 
 
+def patch_starts(
+    spatial_shape: tuple[int, int, int],
+    patch_shape: tuple[int, int, int],
+    stride_shape: tuple[int, int, int],
+) -> list[tuple[int, int, int]]:
+    """Patch starts in native (Z, Y, X) tile order, with a flush tail.
+
+    The pure shape-only part of :class:`SliceBuilder`, shared with streaming
+    prediction so that tile order and flush-to-edge placement stay identical
+    without materializing a padded volume.
+    """
+    i_z, i_y, i_x = spatial_shape
+    k_z, k_y, k_x = patch_shape
+    s_z, s_y, s_x = stride_shape
+    starts = []
+    for z in SliceBuilder._gen_indices(i_z, k_z, s_z):
+        for y in SliceBuilder._gen_indices(i_y, k_y, s_y):
+            for x in SliceBuilder._gen_indices(i_x, k_x, s_x):
+                starts.append((z, y, x))
+    return starts
+
+
 class SliceBuilder:
     """
     Builds the position of the patches in a given raw/label/weight ndarray based on the patch and stride shape.
@@ -58,21 +80,16 @@ class SliceBuilder:
             i_z, i_y, i_x = dataset.shape
 
         k_z, k_y, k_x = patch_shape
-        s_z, s_y, s_x = stride_shape
-        z_steps = SliceBuilder._gen_indices(i_z, k_z, s_z)
-        for z in z_steps:
-            y_steps = SliceBuilder._gen_indices(i_y, k_y, s_y)
-            for y in y_steps:
-                x_steps = SliceBuilder._gen_indices(i_x, k_x, s_x)
-                for x in x_steps:
-                    slice_idx = (
-                        slice(z, z + k_z),
-                        slice(y, y + k_y),
-                        slice(x, x + k_x),
-                    )
-                    if dataset.ndim == 4:
-                        slice_idx = (slice(0, in_channels),) + slice_idx
-                    slices.append(slice_idx)
+        starts = patch_starts((i_z, i_y, i_x), patch_shape, stride_shape)
+        for z, y, x in starts:
+            slice_idx = (
+                slice(z, z + k_z),
+                slice(y, y + k_y),
+                slice(x, x + k_x),
+            )
+            if dataset.ndim == 4:
+                slice_idx = (slice(0, in_channels),) + slice_idx
+            slices.append(slice_idx)
         return slices
 
     @staticmethod

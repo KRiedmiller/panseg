@@ -25,6 +25,7 @@ from __future__ import annotations
 import importlib
 import itertools
 import math
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
     from panseg.core.streaming import WorkingSet
 
 DEFAULT_CHUNK_TARGET_BYTES = 8 * 1024 * 1024
+_URI_SCHEME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 
 @dataclass(frozen=True)
@@ -391,6 +393,25 @@ def get_streaming_writer_spec(export_format: str) -> WriterSpec | None:
     return _WRITER_SPECS.get(str(export_format).lower())
 
 
+def validate_local_streaming_path(path: Path | str, task_name: str) -> None:
+    """Refuse remote URI-like streaming paths before ``Path`` normalizes them.
+
+    ``Path('https://example.com/input.zarr')`` collapses the double slash to
+    ``https:/...``; checking the raw argument keeps the original URL in the
+    refusal reason.
+    """
+    from panseg.core.streaming import StreamingUnsupportedError
+
+    raw = str(path)
+    if _URI_SCHEME_PATTERN.match(raw):
+        raise StreamingUnsupportedError(
+            task_name,
+            f"path '{raw}' is not a local path; streaming input supports local "
+            "files and directory stores only (remote URLs such as http://, "
+            "https:// and s3:// are not supported)",
+        )
+
+
 def open_streaming_reader(
     path: Path | str,
     key: str | None = None,
@@ -403,6 +424,7 @@ def open_streaming_reader(
     Unsupported formats and metadata/layout refusals are reported through the
     shared :class:`StreamingUnsupportedError` before any pixel read.
     """
+    validate_local_streaming_path(path, task_name)
     path = Path(path)
     from panseg.core.streaming import StreamingUnsupportedError
 
@@ -663,4 +685,5 @@ __all__ = [
     "resolve_axis_layout",
     "streaming_export_formats",
     "streaming_reader_extensions",
+    "validate_local_streaming_path",
 ]

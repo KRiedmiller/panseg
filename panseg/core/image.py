@@ -29,6 +29,7 @@ from panseg.io.adapters import (
     iter_chunk_regions,
     open_streaming_reader,
     resolve_axis_layout,
+    validate_local_streaming_path,
 )
 from panseg.io.h5 import H5_EXTENSIONS, create_h5, read_h5_time_spacing
 from panseg.io.io import natural_sort_key, smart_load_with_vs
@@ -1595,6 +1596,7 @@ def _prepare_streaming_single_import(
     *,
     task_name: str,
 ) -> tuple[FormatReader, str, str | None]:
+    validate_local_streaming_path(path, task_name)
     path = Path(path)
     try:
         layout_letters, slicing = split_stack_layout(stack_layout.upper())
@@ -1640,6 +1642,8 @@ def plan_streaming_import(
     layout/filter/chunk admission, and validates selected sequence members
     before any pixel is read.
     """
+    if isinstance(input_path, (str, Path)):
+        validate_local_streaming_path(input_path, task_name)
     if isinstance(input_path, str):
         input_path = Path(input_path)
     if not isinstance(input_path, Path):
@@ -1662,6 +1666,7 @@ def plan_streaming_import(
         members = []
         working_sets: list[WorkingSet] = []
         for entry in paths:
+            validate_local_streaming_path(entry, task_name)
             entry_path = Path(entry) if isinstance(entry, str) else entry
             if not entry_path.exists():
                 raise StreamingUnsupportedError(
@@ -1732,6 +1737,9 @@ def _import_streaming_sequence(
     The lazy per-file images then go through the existing sequence stacking
     path.
     """
+    paths = list(paths)
+    for entry in paths:
+        validate_local_streaming_path(entry, task_name)
     paths = [Path(entry) if isinstance(entry, str) else entry for entry in paths]
     working_sets = plan_streaming_import(
         paths, key=key, stack_layout=stack_layout, task_name=task_name
@@ -1814,6 +1822,8 @@ def import_image(
             A slice can follow the letters, e.g. "txyz[:3,:,:]", to slice the
             data before the axes are reordered.
     """
+    if is_streaming() and isinstance(path, (str, Path)):
+        validate_local_streaming_path(path, "import_image")
     if isinstance(path, str):
         path = Path(path)
     if not isinstance(path, Path):

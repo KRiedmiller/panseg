@@ -60,12 +60,15 @@ def _create_array(
     *,
     chunks=None,
     shards=None,
+    dimension_names=None,
 ):
     kwargs = {"data": np.asarray(data)}
     if chunks is not None:
         kwargs["chunks"] = tuple(int(size) for size in chunks)
     if shards is not None:
         kwargs["shards"] = tuple(int(size) for size in shards)
+    if dimension_names is not None:
+        kwargs["dimension_names"] = tuple(dimension_names)
     return group.create_array(name=name, **kwargs)
 
 
@@ -83,12 +86,20 @@ def write_ome_zarr_image(
     metadata: dict | None = None,
     name: str | None = None,
     mode: str = "w",
+    dimension_names=None,
 ):
     """Write a single-scale OME-Zarr image group."""
     data = np.asarray(data)
     root = _open_root(path, version, mode)
     image_group = _require_group(root, key)
-    _create_array(image_group, "s0", data, chunks=chunks, shards=shards)
+    _create_array(
+        image_group,
+        "s0",
+        data,
+        chunks=chunks,
+        shards=shards,
+        dimension_names=dimension_names,
+    )
     scale = _scale(layout, data, pixel_size, unit)
     properties = MultiscaleProperties(
         name=name or "",
@@ -225,10 +236,11 @@ def write_native_zarr(
     voxel_size=(0.5, 0.25, 0.25),
     t_spacing: float | None = None,
     t_spacing_unit: str = "s",
+    zarr_format: int = 3,
 ):
     """Write a legacy PanSeg-native Zarr dataset with dataset attributes."""
     data = np.asarray(data)
-    root = zarr.open_group(store=str(path), mode="w", zarr_format=3)
+    root = zarr.open_group(store=str(path), mode="w", zarr_format=zarr_format)
     group = _require_group(root, key.rsplit("/", 1)[0] if "/" in key else "")
     name = key.rsplit("/", 1)[-1]
     array = _create_array(group, name, data, chunks=chunks)

@@ -409,6 +409,38 @@ def test_streaming_ome_zarr_refusals_on_both_dispatch_paths_before_reads(
             )
         assert url_error.value.task_name == "import_image"
         assert "local" in url_error.value.reason
+        assert "https://example.com/input.ome.zarr" in url_error.value.reason
+    assert zarr_read_spy == []
+
+    malformed_zarr = tmp_path / "malformed-ngff.zarr"
+    zarr_group = __import__("zarr").open_group(
+        store=str(malformed_zarr), mode="w", zarr_format=3
+    )
+    zarr_group.create_array("s0", data=np.zeros((4, 5), dtype=np.uint16))
+    zarr_group.attrs["multiscales"] = [{"version": "0.5"}]
+    del zarr_group
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as malformed_error:
+            import_image_task(
+                input_path=malformed_zarr,
+                key=None,
+                image_name="malformed",
+                semantic_type="raw",
+                stack_layout="ZYX",
+            )
+        assert malformed_error.value.task_name == "import_image_task"
+        assert "OME-Zarr" in malformed_error.value.reason
+        registered = workflow_handler.func_registry.get_func("import_image_task")
+        with pytest.raises(StreamingUnsupportedError) as malformed_headless_error:
+            registered(
+                input_path=malformed_zarr,
+                key=None,
+                image_name="malformed",
+                semantic_type="raw",
+                stack_layout="ZYX",
+            )
+        assert malformed_headless_error.value.task_name == "import_image_task"
+        assert "OME-Zarr" in malformed_headless_error.value.reason
     assert zarr_read_spy == []
 
     chunked = write_ome_zarr_image(

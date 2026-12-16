@@ -9,14 +9,23 @@ memory budget before any read.
 
 OME-Zarr streaming resolves the selected image or label group and always reads
 its base resolution (level 0); additional pyramid levels do not prevent import
-and are not streamed themselves.  Legacy native Zarr streaming is included
-because the existing key resolver and shared Zarr array reader cover it with
-little extra code; there is no native Zarr streaming export.
+and are not streamed themselves.  NGFF 0.5 arrays that declare Zarr
+``dimension_names`` must agree with the multiscales axes in length and order;
+mismatches are refused before reads (the eager OME-Zarr readers do not validate
+``dimension_names``).  Legacy native Zarr streaming is included because the
+existing key resolver and shared Zarr array reader cover it with little extra
+code; there is no native Zarr streaming export.
+
+Budget admission for lazy reads is fixed when :meth:`lazy_array` validates the
+block plan (and is rechecked on every direct :meth:`read_region` call against
+the current host budget).  The module-level delayed block task reopens the
+store by path and does not re-run budget admission at compute time, so lowered
+budgets after graph construction do not retroactively refuse already-admitted
+lazy graphs.
 """
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -33,10 +42,11 @@ from panseg.io.adapters import (
     chunk_shape_bytes,
     delayed_region_reader,
     register_streaming_reader,
+    validate_local_streaming_path,
 )
 from panseg.io.ome_zarr import (
     _resolve_image_group_path,
-    is_ome_zarr,
+    has_ngff_metadata,
     read_ome_zarr_axis_order,
     read_ome_zarr_time_spacing,
     read_ome_zarr_voxel_size,
@@ -51,7 +61,6 @@ from panseg.io.zarr import (
 if TYPE_CHECKING:
     from panseg.core.streaming import WorkingSet
 
-_URI_SCHEME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _SUPPORTED_NGFF_VERSIONS = ("0.4", "0.5")
 
 
@@ -61,21 +70,15 @@ def _streaming_unsupported(task_name: str, reason: str):
     return StreamingUnsupportedError(task_name, reason)
 
 
-def _validate_local_zarr_store(path: Path, task_name: str) -> None:
-    raw = str(path)
-    if _URI_SCHEME_PATTERN.match(raw):
+def _validate_local_zarr_store(path: Path | str, task_name: str) -> None:
+    validate_local_streaming_path(path, task_name)
+    local_path = Path(path)
+    if not local_path.exists():
+        raise _streaming_unsupported(task_name, f"Zarr store not found: {local_path}")
+    if not local_path.is_dir():
         raise _streaming_unsupported(
             task_name,
-            f"store '{raw}' is not a local path; streaming Zarr/OME-Zarr input "
-            "supports local directory stores only (remote URLs such as http:// "
-            "and s3:// are not supported)",
-        )
-    if not path.exists():
-        raise _streaming_unsupported(task_name, f"Zarr store not found: {path}")
-    if not path.is_dir():
-        raise _streaming_unsupported(
-            task_name,
-            f"'{path}' is not a local Zarr directory store",
+            f"'{local_path}' is not a local Zarr directory store",
         )
 
 
@@ -102,6 +105,32 @@ def _validate_array_metadata(
         )
 
 
+def _validate_dimension_names(
+    base_array: zarr.Array,
+    multiscale: Any,
+    *,
+    path: Path,
+    group_path: str,
+    base_level: str,
+    task_name: str,
+) -> None:
+    """Refuse an NGFF array whose ``dimension_names`` disagree with its axes."""
+    metadata = getattr(base_array, "metadata", None)
+    dimension_names = getattr(metadata, "dimension_names", None)
+    if dimension_names is None:
+        return
+    declared = tuple(str(name) for name in dimension_names)
+    expected = tuple(str(axis) for axis in multiscale.axes)
+    if declared == expected:
+        return
+    raise _streaming_unsupported(
+        task_name,
+        f"NGFF dimension_names {declared} on base level '{base_level}' of "
+        f"'{group_path or '(store root)'}' in '{path.name}' do not match the "
+        f"multiscales axes {expected} (length and order must agree)",
+    )
+
+
 def read_zarr_region(
     path: str, array_path: str, selection: tuple[slice | int, ...]
 ) -> np.ndarray:
@@ -110,7 +139,10 @@ def read_zarr_region(
     This module-level function is the Dask delayed read task.  It takes only
     plain picklable arguments (path, array path, selection) and opens a fresh
     read-only array view per block, so lazy graphs never capture a live store
-    handle and delayed reads stay safe across scheduling and processes.
+    handle and delayed reads stay safe across scheduling and processes.  Budget
+    admission is fixed when :meth:`_ZarrStreamingReader.lazy_array` validates
+    the block plan; this task intentionally does not recheck the budget at
+    compute time.
     """
     array = zarr.open_array(store=path, mode="r", path=array_path)
     if not isinstance(array, zarr.Array):
@@ -251,6 +283,14 @@ class _ZarrStreamingReader(FormatReader):
         from panseg.core.streaming import host_memory_budget
 
         budget = host_memory_budget()
+        working_set_bytes = self._working_set.total_bytes
+        if working_set_bytes > budget:
+            raise _streaming_unsupported(
+                self.task_name,
+                f"{self._working_set.unit_name} of '{self.path.name}' needs "
+                f"{working_set_bytes} bytes, which exceeds the host memory "
+                f"budget of {budget} bytes",
+            )
         required = max(self._selection_bytes(selection), 1)
         if required > budget:
             raise _streaming_unsupported(
@@ -318,6 +358,11 @@ class _ZarrStreamingReader(FormatReader):
     def lazy_array(
         self, *, chunks: tuple[int, ...] | Sequence[int] | None = None
     ) -> da.Array:
+        """Build the lazy block graph after validating the current budget.
+
+        Budget admission is fixed here: the delayed read tasks do not recheck
+        the host budget when the graph is later computed.
+        """
         chosen_chunks = self._read_chunk_shape if chunks is None else chunks
         self._validate_lazy_chunks(chosen_chunks)
         return build_lazy_blocks(
@@ -348,8 +393,8 @@ class OMEZarrStreamingReader(_ZarrStreamingReader):
         task_name: str = "OME-Zarr streaming reader",
         layout: str | None = None,
     ):
-        path = Path(path)
         _validate_local_zarr_store(path, task_name)
+        path = Path(path)
         try:
             root, group_path = _resolve_image_group_path(path, key)
         except Exception as error:
@@ -404,6 +449,14 @@ class OMEZarrStreamingReader(_ZarrStreamingReader):
                 f"OME-Zarr base level '{base_level}' in '{path.name}' is not a "
                 "Zarr array",
             )
+        _validate_dimension_names(
+            base_array,
+            multiscale,
+            path=path,
+            group_path=group_path,
+            base_level=str(base_level),
+            task_name=task_name,
+        )
 
         resolved_key = group_path or None
         try:
@@ -499,8 +552,8 @@ class NativeZarrStreamingReader(_ZarrStreamingReader):
         task_name: str = "Zarr streaming reader",
         layout: str | None = None,
     ):
-        path = Path(path)
         _validate_local_zarr_store(path, task_name)
+        path = Path(path)
         if not key:
             key = None
         try:
@@ -594,9 +647,15 @@ def _open_zarr_streaming_reader(
     task_name: str = "Zarr streaming reader",
     layout: str | None = None,
 ) -> FormatReader:
-    """Route ``.zarr`` stores to the OME-Zarr reader when NGFF metadata exists."""
+    """Route ``.zarr`` stores to the OME-Zarr reader when NGFF metadata exists.
+
+    Detection uses :func:`has_ngff_metadata`, which also recognises malformed
+    NGFF metadata markers so invalid OME-Zarr stores are refused by the
+    OME-Zarr reader instead of falling through to the native Zarr reader.
+    """
+    validate_local_streaming_path(path, task_name)
     path = Path(path)
-    if is_ome_zarr(path):
+    if has_ngff_metadata(path):
         return OMEZarrStreamingReader(path, key, task_name=task_name, layout=layout)
     return NativeZarrStreamingReader(path, key, task_name=task_name, layout=layout)
 

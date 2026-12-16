@@ -463,6 +463,15 @@ def test_ome_zarr_sharded_budget_uses_decoded_shard(
         for _path, _array_path, selection in zarr_read_spy
     )
 
+    # An override whose block crosses a shard boundary is refused before reads.
+    zarr_read_spy.clear()
+    with pytest.raises(StreamingUnsupportedError) as span_exc:
+        reader.lazy_array(chunks=(5, 2, 2))
+    assert span_exc.value.task_name == "import_image_task"
+    assert "storage shard" in span_exc.value.reason
+    assert "spans multiple storage shards" in span_exc.value.reason
+    assert zarr_read_spy == []
+
 
 def test_ome_zarr_read_region_over_budget_refused_before_reads(
     tmp_path, zarr_read_spy, low_budget
@@ -492,6 +501,50 @@ def test_ome_zarr_read_region_over_budget_refused_before_reads(
     region = reader.read_region((slice(0, 2), slice(0, 2)))
     np.testing.assert_array_equal(region, data[0:2, 0:2])
     assert len(zarr_read_spy) == 1
+
+
+@pytest.mark.parametrize(
+    "chunks,shards,unit_label,unit_shape",
+    [
+        ((2, 2), None, "chunk", (2, 2)),
+        ((2, 2), (4, 4), "shard", (4, 4)),
+    ],
+)
+def test_ome_zarr_read_region_rechecks_current_storage_budget_before_reads(
+    tmp_path, zarr_read_spy, low_budget, chunks, shards, unit_label, unit_shape
+):
+    shape = (8, 8)
+    data = np.arange(int(np.prod(shape)), dtype=np.uint16).reshape(shape)
+    path = write_ome_zarr_image(
+        tmp_path / f"region-storage-{unit_label}.ome.zarr",
+        data,
+        layout="yx",
+        version="0.5",
+        pixel_size=[0.25, 0.25],
+        unit=["micrometer", "micrometer"],
+        chunks=chunks,
+        shards=shards,
+    )
+    storage_bytes = int(np.prod(unit_shape)) * np.dtype("uint16").itemsize
+    low_budget(storage_bytes)
+    reader = open_streaming_reader(path, task_name="import_image_task")
+    assert zarr_read_spy == []
+
+    # A tiny selection still needs the whole decoded storage unit, so lowering
+    # the budget below that unit must refuse before any read.
+    low_budget(storage_bytes - 1)
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        reader.read_region((slice(0, 1), slice(0, 1)))
+    assert exc_info.value.task_name == "import_image_task"
+    assert unit_label in exc_info.value.reason
+    assert "budget" in exc_info.value.reason
+    assert zarr_read_spy == []
+
+    with pytest.raises(StreamingUnsupportedError) as lazy_exc:
+        reader.lazy_array()
+    assert unit_label in lazy_exc.value.reason
+    assert "budget" in lazy_exc.value.reason
+    assert zarr_read_spy == []
 
 
 def test_ome_zarr_chunk_override_validation_like_hdf5(
@@ -557,6 +610,7 @@ def test_non_local_zarr_stores_refused_before_reads(url, zarr_read_spy):
         open_streaming_reader(url, task_name="import_image_task")
     assert exc_info.value.task_name == "import_image_task"
     assert "local" in exc_info.value.reason
+    assert url in exc_info.value.reason
     assert zarr_read_spy == []
 
 
@@ -633,6 +687,88 @@ def test_unsupported_ngff_version_and_bad_key_refused_before_reads(
     assert zarr_read_spy == []
 
 
+@pytest.mark.parametrize("location", ["root", "nested"])
+def test_malformed_ngff_store_named_dot_zarr_refused_before_reads(
+    tmp_path, zarr_read_spy, location
+):
+    path = tmp_path / f"malformed-ngff-{location}.zarr"
+    root = zarr.open_group(store=str(path), mode="w", zarr_format=3)
+    target = root if location == "root" else root.require_group("raw")
+    target.create_array("s0", data=np.zeros((4, 5), dtype=np.uint16))
+    target.attrs["multiscales"] = [{"version": "0.5"}]
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        open_streaming_reader(path, task_name="import_image_task")
+    assert exc_info.value.task_name == "import_image_task"
+    assert "OME-Zarr" in exc_info.value.reason
+    assert zarr_read_spy == []
+
+
+def test_labels_marker_store_named_dot_zarr_refused_before_reads(
+    tmp_path, zarr_read_spy
+):
+    path = tmp_path / "labels-marker.zarr"
+    root = zarr.open_group(store=str(path), mode="w", zarr_format=3)
+    root.require_group("raw").require_group("labels").attrs["labels"] = ["segmentation"]
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        open_streaming_reader(path, task_name="import_image_task")
+    assert exc_info.value.task_name == "import_image_task"
+    assert "OME-Zarr" in exc_info.value.reason
+    assert zarr_read_spy == []
+
+
+def test_ome_zarr_dimension_names_matching_axes_accepted(tmp_path, zarr_read_spy):
+    shape = (4, 5, 6)
+    data = np.arange(int(np.prod(shape)), dtype=np.uint16).reshape(shape)
+    path = write_ome_zarr_image(
+        tmp_path / "dimension-names-ok.ome.zarr",
+        data,
+        layout="zyx",
+        version="0.5",
+        pixel_size=[0.5, 0.25, 0.25],
+        unit=["micrometer"] * 3,
+        chunks=(2, 2, 3),
+        dimension_names=("z", "y", "x"),
+    )
+    reader = open_streaming_reader(path, task_name="import_image_task")
+    assert reader.metadata.axis_order == "ZYX"
+    assert zarr_read_spy == []
+    np.testing.assert_array_equal(reader.lazy_array().compute(), data)
+
+
+@pytest.mark.parametrize("mismatch", ["order", "length"])
+def test_ome_zarr_dimension_names_mismatch_refused_before_reads(
+    tmp_path, zarr_read_spy, mismatch
+):
+    shape = (4, 5, 6)
+    data = np.arange(int(np.prod(shape)), dtype=np.uint16).reshape(shape)
+    path = write_ome_zarr_image(
+        tmp_path / f"dimension-names-{mismatch}.ome.zarr",
+        data,
+        layout="zyx",
+        version="0.5",
+        pixel_size=[0.5, 0.25, 0.25],
+        unit=["micrometer"] * 3,
+        chunks=(2, 2, 3),
+        dimension_names=("z", "x", "y") if mismatch == "order" else ("z", "y", "x"),
+    )
+    if mismatch == "length":
+        root = zarr.open_group(store=str(path), mode="a")
+        attrs = dict(root.attrs)
+        ome = dict(attrs["ome"])
+        multiscales = [dict(ms) for ms in ome["multiscales"]]
+        multiscales[0]["axes"] = multiscales[0]["axes"][:-1]
+        ome["multiscales"] = multiscales
+        attrs["ome"] = ome
+        root.attrs.clear()
+        root.attrs.update(attrs)
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        open_streaming_reader(path, task_name="import_image_task")
+    assert exc_info.value.task_name == "import_image_task"
+    assert "dimension_names" in exc_info.value.reason
+    assert "axes" in exc_info.value.reason
+    assert zarr_read_spy == []
+
+
 def test_ome_metadata_store_named_dot_zarr_routes_to_ome_reader(
     tmp_path, zarr_read_spy
 ):
@@ -651,6 +787,87 @@ def test_ome_metadata_store_named_dot_zarr_routes_to_ome_reader(
     assert reader.metadata.axis_order == "ZYX"
     assert zarr_read_spy == []
     np.testing.assert_array_equal(reader.lazy_array().compute(), data)
+
+
+def test_ome_zarr_time_axis_without_unit_reports_unknown_spacing(
+    tmp_path, zarr_read_spy
+):
+    shape = (3, 4, 5)
+    data = np.arange(int(np.prod(shape)), dtype=np.uint16).reshape(shape)
+    path = write_ome_zarr_image(
+        tmp_path / "unknown-t-spacing.ome.zarr",
+        data,
+        layout="tyx",
+        version="0.5",
+        pixel_size=[1.0, 0.5, 0.25],
+        unit=["", "micrometer", "micrometer"],
+        chunks=(1, 2, 2),
+    )
+    reader = open_streaming_reader(path, task_name="import_image_task")
+    assert reader.metadata.axis_order == "TYX"
+    assert reader.metadata.t_spacing is None
+    assert reader.metadata.t_unit == "s"
+    assert zarr_read_spy == []
+    np.testing.assert_array_equal(reader.lazy_array().compute(), data)
+
+
+def test_native_zarr_v2_streaming_reader_metadata_and_bounded_reads(
+    tmp_path, zarr_read_spy
+):
+    data = np.arange(3 * 4 * 5 * 6, dtype=np.uint16).reshape(3, 4, 5, 6)
+    path = write_native_zarr(
+        tmp_path / "native-v2.zarr",
+        data,
+        key="nested/raw",
+        chunks=(1, 2, 2, 3),
+        axis_order="TZYX",
+        voxel_size=(0.5, 0.25, 0.25),
+        t_spacing=1.5,
+        zarr_format=2,
+    )
+    reader = open_streaming_reader(path, task_name="import_image_task")
+    assert isinstance(reader, zarr_streaming.NativeZarrStreamingReader)
+    assert reader.key == "nested/raw"
+    assert reader.metadata.shape == data.shape
+    assert reader.metadata.dtype == np.dtype("uint16")
+    assert reader.metadata.axis_order == "TZYX"
+    assert reader.metadata.voxel_size == VoxelSize(voxels_size=(0.5, 0.25, 0.25))
+    assert reader.metadata.t_spacing == 1.5
+    assert reader.storage_chunk_shape == (1, 2, 2, 3)
+    assert zarr_read_spy == []
+    lazy = reader.lazy_array()
+    np.testing.assert_array_equal(lazy.compute(), data)
+    assert zarr_read_spy
+    assert all(
+        not _is_full_region(selection, data.shape)
+        and _slice_length(selection, data.shape) <= (1, 2, 2, 3)
+        for _path, _array_path, selection in zarr_read_spy
+    )
+
+
+def test_native_zarr_invalid_array_metadata_refused_before_reads(
+    tmp_path, zarr_read_spy
+):
+    scalar_path = tmp_path / "scalar.zarr"
+    scalar_root = zarr.open_group(store=str(scalar_path), mode="w", zarr_format=3)
+    scalar_root.require_group("raw").create_array("s0", shape=(), dtype="uint16")
+    with pytest.raises(StreamingUnsupportedError) as scalar_exc:
+        open_streaming_reader(scalar_path, task_name="import_image_task")
+    assert scalar_exc.value.task_name == "import_image_task"
+    assert "scalar" in scalar_exc.value.reason
+    assert zarr_read_spy == []
+
+    text_path = tmp_path / "text.zarr"
+    text_root = zarr.open_group(store=str(text_path), mode="w", zarr_format=2)
+    text_root.require_group("raw").create_array(
+        "s0", data=np.full((2, 2), "x", dtype="U4")
+    )
+    with pytest.raises(StreamingUnsupportedError) as dtype_exc:
+        open_streaming_reader(text_path, task_name="import_image_task")
+    assert dtype_exc.value.task_name == "import_image_task"
+    assert "dtype" in dtype_exc.value.reason
+    assert "numeric" in dtype_exc.value.reason
+    assert zarr_read_spy == []
 
 
 def test_native_zarr_streaming_reader_metadata_and_bounded_reads(

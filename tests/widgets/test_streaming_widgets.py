@@ -14,6 +14,7 @@ from panseg.core.streaming import (
     is_streaming,
     streaming_mode,
 )
+from panseg.io.ome_zarr import list_ome_zarr_keys, load_ome_zarr
 from panseg.io.tiff import create_tiff
 from panseg.io.voxelsize import VoxelSize
 from panseg.tasks import task_tracker
@@ -145,6 +146,69 @@ def test_output_export_hdf5_streaming_success_writes_fresh_file(
         assert dataset.shape == napari_raw.data.shape
         assert dataset.chunks is not None
         assert dataset.attrs["axis_order"] == "ZYX"
+
+
+def test_output_export_zarr_streaming_refuses_existing_without_overwrite_prompt(
+    output_tab, mocker, napari_raw, tmp_path
+):
+    presenter = mocker.patch(
+        "panseg.viewer_napari.widgets.output.present_streaming_refusal"
+    )
+    question = mocker.patch("panseg.viewer_napari.widgets.output.QMessageBox.question")
+    destination = tmp_path / "gui_existing.ome.zarr"
+    destination.mkdir()
+    marker = destination / "marker.txt"
+    marker.write_bytes(b"existing")
+    output_tab.widget_export_image.n_channels.value = 1
+
+    with streaming_mode(True):
+        output_tab.widget_export_image(
+            image=napari_raw,
+            directory=tmp_path,
+            name_pattern="gui_existing",
+            export_format="ome.zarr",
+            key="raw",
+            scale_to_origin=False,
+            data_type="uint16",
+        )
+
+    question.assert_not_called()
+    presenter.assert_called_once()
+    error = presenter.call_args.args[0]
+    assert isinstance(error, StreamingUnsupportedError)
+    assert error.task_name == "export_image_task"
+    assert "fresh destination" in error.reason
+    assert marker.read_bytes() == b"existing"
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_output_export_zarr_streaming_fresh_destination_succeeds(
+    output_tab, mocker, napari_raw, tmp_path
+):
+    presenter = mocker.patch(
+        "panseg.viewer_napari.widgets.output.present_streaming_refusal"
+    )
+    question = mocker.patch("panseg.viewer_napari.widgets.output.QMessageBox.question")
+    output_tab.widget_export_image.n_channels.value = 1
+
+    with streaming_mode(True):
+        output_tab.widget_export_image(
+            image=napari_raw,
+            directory=tmp_path,
+            name_pattern="gui_fresh",
+            export_format="ome.zarr",
+            key="raw",
+            scale_to_origin=False,
+            data_type="uint16",
+        )
+
+    question.assert_not_called()
+    presenter.assert_not_called()
+    destination = tmp_path / "gui_fresh.ome.zarr"
+    assert destination.exists()
+    assert list(tmp_path.iterdir()) == [destination]
+    assert list_ome_zarr_keys(destination) == ["raw"]
+    assert load_ome_zarr(destination, "raw").shape == napari_raw.data.shape
 
 
 def test_output_merge_streaming_refusal_is_presented(

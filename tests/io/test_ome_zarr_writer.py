@@ -1,5 +1,8 @@
 """Adapter-level tests for the streaming OME-Zarr 0.5 writer."""
 
+import errno
+import os
+
 import numpy as np
 import pytest
 import zarr
@@ -247,9 +250,120 @@ def test_writer_commit_refuses_destination_that_appears_after_open(tmp_path):
     with pytest.raises(StreamingUnsupportedError) as exc_info:
         writer.commit()
     assert "fresh destination" in exc_info.value.reason
+    assert not staging.exists()
     writer.abort()
     assert marker.read_bytes() == b"appeared"
     assert list(tmp_path.iterdir()) == [destination]
+
+
+@pytest.mark.parametrize("existing_kind", ["empty-dir", "file", "symlink"])
+def test_writer_commit_atomic_publish_refuses_raced_destination_without_replacement(
+    tmp_path, monkeypatch, existing_kind
+):
+    destination = tmp_path / "atomic_race.ome.zarr"
+    writer = OmeZarrStreamingWriter(**_writer_kwargs(destination))
+    writer.open()
+    staging = writer.staging_path
+    assert staging is not None
+    writer.write_region((slice(0, 2), slice(0, 3)), np.zeros((2, 3), dtype=np.uint16))
+    real_rename = writer_module._rename_noreplace
+    symlink_target = tmp_path / "symlink_target.ome.zarr"
+
+    def racing_publish(source, target):
+        # Appear after commit's fast-path precheck, right at publication.
+        if existing_kind == "empty-dir":
+            target.mkdir()
+        elif existing_kind == "file":
+            target.write_bytes(b"raced-file")
+        else:
+            symlink_target.mkdir()
+            target.symlink_to(symlink_target, target_is_directory=True)
+        real_rename(source, target)
+
+    monkeypatch.setattr(writer_module, "_rename_noreplace", racing_publish)
+
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        writer.commit()
+    assert "fresh destination" in exc_info.value.reason
+    assert not writer.is_published
+    assert not staging.exists()
+
+    if existing_kind == "empty-dir":
+        assert destination.is_dir()
+        assert not destination.is_symlink()
+        assert list(destination.iterdir()) == []
+        assert list(tmp_path.iterdir()) == [destination]
+    elif existing_kind == "file":
+        assert destination.read_bytes() == b"raced-file"
+        assert list(tmp_path.iterdir()) == [destination]
+    else:
+        assert destination.is_symlink()
+        assert os.readlink(destination) == str(symlink_target)
+        assert list(symlink_target.iterdir()) == []
+        assert sorted(tmp_path.iterdir()) == [destination, symlink_target]
+
+
+@pytest.mark.parametrize("error_number", [errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR])
+def test_writer_commit_maps_publish_errno_to_fresh_destination_refusal(
+    tmp_path, monkeypatch, error_number
+):
+    destination = tmp_path / "errno.ome.zarr"
+    writer = OmeZarrStreamingWriter(**_writer_kwargs(destination))
+    writer.open()
+    staging = writer.staging_path
+    assert staging is not None
+
+    def fail_publish(source, target):
+        raise OSError(error_number, os.strerror(error_number), str(target))
+
+    monkeypatch.setattr(writer_module, "_rename_noreplace", fail_publish)
+
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        writer.commit()
+    assert "fresh destination" in exc_info.value.reason
+    assert not writer.is_published
+    assert not staging.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("existing_kind", ["empty-dir", "symlink"])
+def test_writer_context_manager_commit_refusal_cleans_staging(
+    tmp_path, monkeypatch, existing_kind
+):
+    destination = tmp_path / "context_commit_race.ome.zarr"
+    writer = OmeZarrStreamingWriter(**_writer_kwargs(destination))
+    real_rename = writer_module._rename_noreplace
+    symlink_target = tmp_path / "context_symlink_target.ome.zarr"
+    staging = []
+
+    def racing_publish(source, target):
+        if existing_kind == "empty-dir":
+            target.mkdir()
+        else:
+            symlink_target.mkdir()
+            target.symlink_to(symlink_target, target_is_directory=True)
+        real_rename(source, target)
+
+    monkeypatch.setattr(writer_module, "_rename_noreplace", racing_publish)
+
+    with pytest.raises(StreamingUnsupportedError, match="fresh destination"):
+        with writer:
+            staging.append(writer.staging_path)
+            writer.write_region(
+                (slice(0, 2), slice(0, 3)), np.zeros((2, 3), dtype=np.uint16)
+            )
+
+    assert staging and staging[0] is not None
+    assert not staging[0].exists()
+    assert not writer.is_published
+    if existing_kind == "empty-dir":
+        assert destination.is_dir()
+        assert list(destination.iterdir()) == []
+        assert list(tmp_path.iterdir()) == [destination]
+    else:
+        assert destination.is_symlink()
+        assert list(symlink_target.iterdir()) == []
+        assert sorted(tmp_path.iterdir()) == [destination, symlink_target]
 
 
 def test_writer_context_manager_aborts_on_exception(tmp_path):
@@ -329,6 +443,11 @@ def test_writer_write_region_validates_shape_and_chunk_alignment(tmp_path):
         with pytest.raises(ValueError, match="does not match region"):
             writer.write_region(
                 (slice(0, 2), slice(0, 3)), np.zeros((1, 3), dtype=np.uint16)
+            )
+        # caller must convert to the writer dtype; do not cast silently
+        with pytest.raises(ValueError, match="dtype"):
+            writer.write_region(
+                (slice(0, 2), slice(0, 3)), np.zeros((2, 3), dtype=np.float32)
             )
     finally:
         writer.abort()

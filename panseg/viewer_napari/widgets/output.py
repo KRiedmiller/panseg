@@ -14,7 +14,7 @@ from panseg.core.image import (
     resolve_export_name_pattern,
     zarr_export_target,
 )
-from panseg.core.streaming import StreamingUnsupportedError
+from panseg.core.streaming import StreamingUnsupportedError, is_streaming
 from panseg.io.ome_zarr import ome_zarr_slot_occupied
 from panseg.tasks.io_tasks import export_image_task, merge_channels_task
 from panseg.tasks.workflow_handler import Task_message, workflow_handler
@@ -258,7 +258,9 @@ class Output_Tab:
             export_mesh = None
 
         overwrite = False
-        if export_format == "ome.zarr":
+        # Streaming OME-Zarr exports require a fresh destination and always
+        # refuse an existing store, so never advertise an overwrite option.
+        if export_format == "ome.zarr" and not is_streaming():
             stem = resolve_export_name_pattern(ps_image, name_pattern)
             target, label_name = zarr_export_target(ps_image, directory, stem)
             if ome_zarr_slot_occupied(target, key, label_name):

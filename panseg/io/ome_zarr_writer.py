@@ -13,6 +13,8 @@ unused.  Failures and cancellation discard the staged tree with :meth:`abort`.
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import os
 import secrets
 import shutil
@@ -44,6 +46,46 @@ from panseg.io.voxelsize import VoxelSize
 
 if TYPE_CHECKING:
     from panseg.core.streaming import WorkingSet
+
+_RENAME_NOREPLACE = 1
+_AT_FDCWD = -100
+
+
+def _rename_noreplace(source: Path, destination: Path) -> None:
+    """Atomically rename ``source`` to ``destination`` without replacement.
+
+    Linux ``renameat2(2)`` with ``RENAME_NOREPLACE`` fails when the
+    destination exists in any form (file, directory, or symlink), closing the
+    precheck/rename race of ``os.rename`` which would replace an empty
+    directory or a symlink.  Platforms without this primitive fail closed
+    instead of falling back to a replacing rename.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is None:
+        raise OSError(
+            errno.ENOSYS,
+            "atomic no-replace rename requires renameat2(2)",
+        )
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    result = renameat2(
+        _AT_FDCWD,
+        os.fsencode(source),
+        _AT_FDCWD,
+        os.fsencode(destination),
+        _RENAME_NOREPLACE,
+    )
+    if result != 0:
+        error_number = ctypes.get_errno()
+        raise OSError(error_number, os.strerror(error_number), str(destination))
 
 
 def _create_staging_directory(directory: Path, target_name: str) -> Path:
@@ -312,7 +354,12 @@ class OmeZarrStreamingWriter(FormatWriter):
                 f"Write block shape {block.shape} does not match region "
                 f"{selection} ({expected})"
             )
-        self._array[selection] = block.astype(self.dtype, copy=False)
+        if block.dtype != self.dtype:
+            raise ValueError(
+                f"Write block dtype {block.dtype} does not match writer dtype "
+                f"{self.dtype}"
+            )
+        self._array[selection] = block
 
     def commit(self) -> None:
         if self._published:
@@ -320,15 +367,17 @@ class OmeZarrStreamingWriter(FormatWriter):
         if self._root_group is None or self._staging_path is None:
             raise RuntimeError("Streaming writer has not been opened")
         if self.path.exists() or self.path.is_symlink():
+            self.abort()
             raise _fresh_destination_error(self.task_name, self.path)
 
         staging_path = self._staging_path
         self._array = None
         self._root_group = None
         try:
-            os.rename(staging_path, self.path)
+            _rename_noreplace(staging_path, self.path)
         except OSError as error:
-            if self.path.exists() or self.path.is_symlink():
+            self.abort()
+            if error.errno in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR):
                 raise _fresh_destination_error(self.task_name, self.path) from error
             raise
         self._published = True

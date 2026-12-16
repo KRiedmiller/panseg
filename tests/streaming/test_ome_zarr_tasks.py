@@ -13,6 +13,7 @@ import pytest
 import yaml
 import zarr
 
+import panseg.io.ome_zarr_writer as writer_module
 from panseg.core.image import (
     ImageLayout,
     ImageProperties,
@@ -460,6 +461,81 @@ def test_streaming_export_refuses_existing_store_before_reads_on_all_paths(tmp_p
     assert source.request_count == 0
     assert _store_bytes(destination) == before
     assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_streaming_export_refuses_existing_destination_even_with_overwrite_true(
+    tmp_path,
+):
+    image, source = _make_lazy_image(
+        np.zeros((4, 6), dtype=np.float32), layout=ImageLayout.YX
+    )
+    destination = tmp_path / "existing_overwrite.ome.zarr"
+    destination.mkdir()
+    marker = destination / "marker.txt"
+    marker.write_bytes(b"existing")
+
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError, match="fresh destination"):
+            save_image(
+                image,
+                tmp_path,
+                "existing_overwrite",
+                key="raw",
+                scale_to_origin=False,
+                export_format="ome.zarr",
+                data_type="uint16",
+                overwrite=True,
+            )
+
+    assert source.request_count == 0
+    assert marker.read_bytes() == b"existing"
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+@pytest.mark.parametrize("existing_kind", ["empty-dir", "symlink"])
+def test_streaming_export_commit_refusal_cleans_staging_and_preserves_destination(
+    tmp_path, monkeypatch, existing_kind
+):
+    image, _source = _make_lazy_image(
+        np.zeros((4, 6), dtype=np.float32),
+        layout=ImageLayout.YX,
+        chunks=(2, 3),
+    )
+    export_dir = tmp_path / "export"
+    destination = export_dir / "out.ome.zarr"
+    symlink_target = tmp_path / "symlink_target.ome.zarr"
+    real_rename = writer_module._rename_noreplace
+
+    def racing_publish(source, target):
+        if existing_kind == "empty-dir":
+            target.mkdir()
+        else:
+            symlink_target.mkdir()
+            target.symlink_to(symlink_target, target_is_directory=True)
+        real_rename(source, target)
+
+    monkeypatch.setattr(writer_module, "_rename_noreplace", racing_publish)
+
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError, match="fresh destination"):
+            save_image(
+                image,
+                export_dir,
+                "out",
+                key="raw",
+                scale_to_origin=False,
+                export_format="ome.zarr",
+                data_type="uint16",
+            )
+
+    assert list(export_dir.iterdir()) == [destination]
+    if existing_kind == "empty-dir":
+        assert destination.is_dir()
+        assert not destination.is_symlink()
+        assert list(destination.iterdir()) == []
+    else:
+        assert destination.is_symlink()
+        assert list(symlink_target.iterdir()) == []
 
 
 @pytest.mark.parametrize(

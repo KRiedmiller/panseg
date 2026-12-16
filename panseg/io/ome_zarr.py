@@ -165,6 +165,49 @@ def is_ome_zarr(path: Path) -> bool:
     return len(_find_image_groups(group)) > 0
 
 
+# Attribute markers that declare NGFF intent even when the metadata is
+# malformed and rejected by clearscale.
+_NGFF_GROUP_METADATA_KEYS = (
+    "ome",
+    "multiscales",
+    "labels",
+    "image-label",
+    "plate",
+    "well",
+    "scene",
+    "bioformats2raw.layout",
+)
+
+
+def _group_has_ngff_metadata(group: zarr.Group) -> bool:
+    attrs = dict(group.attrs)
+    if any(key in attrs for key in _NGFF_GROUP_METADATA_KEYS):
+        return True
+    return any(
+        isinstance(node, zarr.Group) and _group_has_ngff_metadata(node)
+        for _name, node in group.members()
+    )
+
+
+def has_ngff_metadata(path: Path) -> bool:
+    """Whether a Zarr store carries any NGFF metadata marker, valid or invalid.
+
+    Unlike :func:`is_ome_zarr`, this does not require the metadata to parse
+    into a valid image group. It checks the store root and every nested group
+    for NGFF markers (``ome``, ``multiscales``, ``labels``, ``image-label``,
+    etc.), so streaming can route malformed OME-Zarr stores to the OME-Zarr
+    reader, which refuses them, rather than silently treating them as native
+    Zarr stores.
+    """
+    if not path.exists():
+        return False
+    try:
+        group = zarr.open_group(store=str(path), mode="r")
+    except Exception:  # not a (readable) zarr store at all
+        return False
+    return _group_has_ngff_metadata(group)
+
+
 def _display_group_path(group_path: str) -> str:
     return group_path if group_path else "(store root)"
 

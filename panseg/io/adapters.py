@@ -25,6 +25,7 @@ from __future__ import annotations
 import importlib
 import itertools
 import math
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
     from panseg.core.streaming import WorkingSet
 
 DEFAULT_CHUNK_TARGET_BYTES = 8 * 1024 * 1024
+_URI_SCHEME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 
 @dataclass(frozen=True)
@@ -64,12 +66,29 @@ class DatasetMetadata:
     axis_order: str | None = None
     t_spacing: float | None = None
     t_unit: str = "s"
+    is_label: bool = False
+    label_metadata: Mapping[str, Any] | None = None
+    acquisition_metadata: Mapping[str, Any] | None = None
+    ngff_version: str | None = None
+    multiscale_levels: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "shape", tuple(int(size) for size in self.shape))
         object.__setattr__(self, "dtype", np.dtype(self.dtype))
         if self.axis_order is not None:
             object.__setattr__(self, "axis_order", str(self.axis_order))
+        object.__setattr__(self, "is_label", bool(self.is_label))
+        if self.label_metadata is not None:
+            object.__setattr__(self, "label_metadata", dict(self.label_metadata))
+        if self.acquisition_metadata is not None:
+            object.__setattr__(
+                self, "acquisition_metadata", dict(self.acquisition_metadata)
+            )
+        object.__setattr__(
+            self,
+            "multiscale_levels",
+            tuple(str(level) for level in self.multiscale_levels or ()),
+        )
 
     @property
     def ndim(self) -> int:
@@ -271,7 +290,11 @@ class WriterSpec:
 _READER_EXTENSIONS: dict[str, ReaderSpec] = {}
 _READER_SPECS: dict[str, ReaderSpec] = {}
 _WRITER_SPECS: dict[str, WriterSpec] = {}
-_BUILTIN_MODULES = ("panseg.io.h5", "panseg.io.ome_zarr_writer")
+_BUILTIN_MODULES = (
+    "panseg.io.h5",
+    "panseg.io.ome_zarr_writer",
+    "panseg.io.zarr_streaming",
+)
 _BUILTINS_LOADED = False
 
 
@@ -374,6 +397,25 @@ def get_streaming_writer_spec(export_format: str) -> WriterSpec | None:
     return _WRITER_SPECS.get(str(export_format).lower())
 
 
+def validate_local_streaming_path(path: Path | str, task_name: str) -> None:
+    """Refuse remote URI-like streaming paths before ``Path`` normalizes them.
+
+    ``Path('https://example.com/input.zarr')`` collapses the double slash to
+    ``https:/...``; checking the raw argument keeps the original URL in the
+    refusal reason.
+    """
+    from panseg.core.streaming import StreamingUnsupportedError
+
+    raw = str(path)
+    if _URI_SCHEME_PATTERN.match(raw):
+        raise StreamingUnsupportedError(
+            task_name,
+            f"path '{raw}' is not a local path; streaming input supports local "
+            "files and directory stores only (remote URLs such as http://, "
+            "https:// and s3:// are not supported)",
+        )
+
+
 def open_streaming_reader(
     path: Path | str,
     key: str | None = None,
@@ -386,6 +428,7 @@ def open_streaming_reader(
     Unsupported formats and metadata/layout refusals are reported through the
     shared :class:`StreamingUnsupportedError` before any pixel read.
     """
+    validate_local_streaming_path(path, task_name)
     path = Path(path)
     from panseg.core.streaming import StreamingUnsupportedError
 
@@ -646,4 +689,5 @@ __all__ = [
     "resolve_axis_layout",
     "streaming_export_formats",
     "streaming_reader_extensions",
+    "validate_local_streaming_path",
 ]

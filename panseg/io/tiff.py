@@ -364,6 +364,7 @@ SUPPORTED_OME_TIFF_LAYOUTS = (
     "CYX",
     "ZYX",
     "CZYX",
+    "ZCYX",
     "TYX",
     "TCYX",
     "TZYX",

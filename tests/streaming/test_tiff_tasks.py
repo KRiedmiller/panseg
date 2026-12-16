@@ -549,6 +549,47 @@ def test_streaming_tiff_export_refuses_existing_and_unsupported_params_before_re
         assert list(tmp_path.iterdir()) == [destination]
 
 
+def test_streaming_tiff_export_budget_refusal_reads_no_source_pixels(
+    tmp_path, low_budget
+):
+    image, source = _make_lazy_image(
+        np.zeros((2, 20, 20), dtype=np.float32),
+        layout=ImageLayout.TYX,
+        chunks=(1, 10, 10),
+    )
+    export_dir = tmp_path / "refused"
+    low_budget(2 * 16 * 16 * np.dtype("uint16").itemsize - 1)
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            export_image_task(
+                image=image,
+                export_directory=export_dir,
+                name_pattern="out",
+                key=None,
+                scale_to_origin=False,
+                export_format="tiff",
+                data_type="uint16",
+            )
+        assert exc_info.value.task_name == "export_image_task"
+        assert "budget" in exc_info.value.reason
+        assert "tile" in exc_info.value.reason
+        assert source.request_count == 0
+        assert not export_dir.exists()
+        with pytest.raises(StreamingUnsupportedError) as direct_exc:
+            save_image(
+                image,
+                export_dir,
+                "out",
+                key=None,
+                scale_to_origin=False,
+                export_format="tiff",
+                data_type="uint16",
+            )
+        assert "budget" in direct_exc.value.reason
+    assert source.request_count == 0
+    assert not export_dir.exists()
+
+
 @pytest.mark.parametrize("error_kind", ["failure", "cancellation"])
 def test_streaming_tiff_export_failure_and_cancellation_cleanup(
     tmp_path, monkeypatch, error_kind

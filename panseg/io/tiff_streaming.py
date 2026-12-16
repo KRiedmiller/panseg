@@ -13,11 +13,12 @@ Delayed block tasks reopen the file by path and series index and never capture
 a live TiffFile, memory map, or Zarr store, so graphs are picklable and safe
 after the reader closes.
 
-The writer exports a fresh tiled single-file OME-TIFF (BigTIFF when the size
-bound requires it).  It preallocates the tiled file in a private sibling
-staging file, accepts sequential tile writes in ordered tile order, and
-publishes only after a successful complete commit.  There is no ImageJ
-streaming output, append, or in-place update.
+The writer exports a fresh tiled single-file OME-TIFF (BigTIFF when the
+padded tiled storage plus metadata estimate requires it).  It preallocates the
+tiled file in a private sibling staging file, accepts sequential tile writes in
+ordered tile order, and publishes only after a successful complete commit.
+Staging creation failures clean up any parent directories created for the
+destination.  There is no ImageJ streaming output, append, or in-place update.
 """
 
 from __future__ import annotations
@@ -87,9 +88,18 @@ _SUPPORTED_TIFF_PHOTOMETRICS = frozenset({0, 1})
 # Upper bound on decoded storage bytes per requested selection byte.
 MAX_READ_AMPLIFICATION = 16
 
-# Classic TIFF cannot address more than 4 GiB; exports above this data-size
-# bound use BigTIFF.  Kept as a module constant so tests can lower it.
-BIGTIFF_THRESHOLD_BYTES = 4 * 1024 * 1024 * 1024 - 1
+# Classic TIFF cannot address more than 4 GiB; exports whose conservative
+# on-disk estimate reaches this bound use BigTIFF.  Kept as module constants so
+# tests can lower the threshold or exercise the classic limit directly.
+CLASSIC_TIFF_MAX_BYTES = 4 * 1024 * 1024 * 1024 - 1
+BIGTIFF_THRESHOLD_BYTES = CLASSIC_TIFF_MAX_BYTES
+
+# Conservative classic-TIFF metadata reserve included in the BigTIFF estimate:
+# fixed header/OME-XML/IFD reserve, per-page IFD reserve, and per-tile offset /
+# byte-count table reserve.
+_BIGTIFF_FIXED_OVERHEAD_BYTES = 64 * 1024
+_BIGTIFF_PER_PAGE_OVERHEAD_BYTES = 16 * 1024
+_BIGTIFF_PER_TILE_OVERHEAD_BYTES = 64
 
 # Tiled TIFF tile dimensions must be multiples of 16.
 _MIN_TILE = 16
@@ -136,6 +146,15 @@ def _expand_selection(
     return tuple(expanded)
 
 
+def _copy_native_byte_order(values: Any) -> np.ndarray:
+    """Copy values into an owned array with native byte order."""
+    result = np.array(values, copy=True)
+    native_dtype = result.dtype.newbyteorder("=")
+    if result.dtype != native_dtype:
+        result = result.astype(native_dtype, copy=False)
+    return result
+
+
 def read_tiff_memmap_region(
     path: str, series_index: int, selection: tuple[slice | int, ...]
 ) -> np.ndarray:
@@ -143,11 +162,12 @@ def read_tiff_memmap_region(
 
     Module-level so the Dask delayed task is picklable and contains no live
     handle.  The memory map is opened read-only per call, the requested region
-    is copied into an owned array, and the mapping is closed before return.
+    is copied into an owned native-byte-order array matching the declared
+    metadata dtype, and the mapping is closed before return.
     """
     array: Any = tifffile.memmap(path, series=series_index, level=0, mode="r")
     try:
-        result = np.array(array[selection], copy=True)
+        result = _copy_native_byte_order(array[selection])
     finally:
         mapping = getattr(array, "_mmap", None)
         if mapping is not None:
@@ -168,7 +188,7 @@ def read_tiff_zarr_region(
             array = zarr.open(store, mode="r")
             if not isinstance(array, zarr.Array):
                 raise ValueError("TIFF Zarr view did not produce a Zarr array")
-            return np.array(array[selection], copy=True)
+            return _copy_native_byte_order(array[selection])
         finally:
             close = getattr(store, "close", None)
             if close is not None:
@@ -328,6 +348,12 @@ class TiffStreamingReader(FormatReader):
     in a short-lived ``TiffFile`` context that is closed before construction
     returns.  Region reads and delayed blocks reopen the file by path and
     series index.
+
+    A compressed strip that covers a whole plane accepts whole-plane and
+    timepoint operations; ``read_region`` refuses sub-plane selections before
+    any read and ``lazy_array`` refuses read chunks that split a plane.  Dask
+    slicing of an already-built lazy array decodes the intersecting whole
+    planes and applies the slice to the decoded block.
     """
 
     def __init__(
@@ -978,6 +1004,18 @@ def _plan_tile_shape(
     return tile_h, tile_w
 
 
+def _estimate_tiff_file_bytes(
+    page_count: int, tiles_per_page: int, tile_bytes: int
+) -> int:
+    """Conservative on-disk byte estimate including padding and metadata."""
+    padded_storage_bytes = page_count * tiles_per_page * tile_bytes
+    metadata_bytes = _BIGTIFF_FIXED_OVERHEAD_BYTES + page_count * (
+        _BIGTIFF_PER_PAGE_OVERHEAD_BYTES
+        + tiles_per_page * _BIGTIFF_PER_TILE_OVERHEAD_BYTES
+    )
+    return padded_storage_bytes + metadata_bytes
+
+
 def _region_key(
     selection: Sequence[slice | int], shape: Sequence[int]
 ) -> tuple[tuple[int, int], ...]:
@@ -1130,16 +1168,18 @@ class TiffStreamingWriter(FormatWriter):
             )
         if self.format_extras.get("force_bigtiff"):
             force_bigtiff = True
-        estimated_bytes = math.prod(self.shape) * self.dtype.itemsize
-        self.use_bigtiff = bool(
-            force_bigtiff or estimated_bytes > BIGTIFF_THRESHOLD_BYTES
-        )
-
         n_tiles_y = math.ceil(self.shape[-2] / tiles[0])
         n_tiles_x = math.ceil(self.shape[-1] / tiles[1])
         self._tiles_per_page = n_tiles_y * n_tiles_x
         self._page_count = math.prod(self.shape[:-2]) if len(self.shape) > 2 else 1
         self._total_tiles = self._page_count * self._tiles_per_page
+        self.estimated_file_bytes = _estimate_tiff_file_bytes(
+            self._page_count, self._tiles_per_page, tile_bytes
+        )
+        classic_size_limit = min(BIGTIFF_THRESHOLD_BYTES, CLASSIC_TIFF_MAX_BYTES)
+        self.use_bigtiff = bool(
+            force_bigtiff or self.estimated_file_bytes > classic_size_limit
+        )
 
         self._file: Any = None
         self._staging_path: Path | None = None
@@ -1176,10 +1216,10 @@ class TiffStreamingWriter(FormatWriter):
         while not current.exists() and current != current.parent:
             missing_dirs.append(current)
             current = current.parent
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._created_dirs = missing_dirs
-        self._staging_path = _create_staging_file(self.path.parent, self.path.name)
         try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._staging_path = _create_staging_file(self.path.parent, self.path.name)
             voxel_size = self.voxel_size if self.voxel_size is not None else VoxelSize()
             metadata, resolution = build_ome_tiff_metadata(
                 self.axis_order,

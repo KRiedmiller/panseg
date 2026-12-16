@@ -1,6 +1,7 @@
 """Adapter-level tests for layout-qualified streaming TIFF read/write."""
 
 import gc
+import math
 import os
 import pickle
 
@@ -24,6 +25,7 @@ from panseg.io.adapters import (
 from panseg.io.tiff import (
     TIFFStreamingReader,
     TIFFStreamingWriter,
+    load_tiff,
     read_ome_time_spacing,
     read_tiff_voxel_size,
 )
@@ -92,6 +94,7 @@ def _write_ome_tiff(
     compression=None,
     rowsperstrip=None,
     resolution=None,
+    bigtiff=None,
     **metadata,
 ):
     ome_metadata = {"axes": axes}
@@ -109,6 +112,8 @@ def _write_ome_tiff(
         kwargs["rowsperstrip"] = rowsperstrip
     if resolution is not None:
         kwargs["resolution"] = resolution
+    if bigtiff is not None:
+        kwargs["bigtiff"] = bigtiff
     tifffile.imwrite(path, data, **kwargs)
     return path
 
@@ -368,6 +373,18 @@ def test_tiff_compressed_whole_plane_strip_plane_vs_subplane_amplification(
         for _backend, _path, _series, selection in tiff_read_spy
     )
 
+    # Dask slicing of an already-admitted lazy array decodes whole planes and
+    # slices the decoded block; it never asks the strip reader for a sub-plane
+    # storage read.
+    tiff_read_spy.clear()
+    sliced = reader.lazy_array()[0, 2:5, 3:7].compute()
+    np.testing.assert_array_equal(sliced, data[0, 2:5, 3:7])
+    assert tiff_read_spy
+    assert all(
+        _selection_length(selection, data.shape) == (1, 8, 10)
+        for _backend, _path, _series, selection in tiff_read_spy
+    )
+
 
 @pytest.mark.parametrize(
     "kind,shape,kwargs,unit_name,decode_bytes",
@@ -574,6 +591,179 @@ def test_tiff_zarr_view_delayed_reads_have_no_live_handles(tmp_path, tiff_read_s
     np.testing.assert_array_equal(restored[selection].compute(), data[selection])
 
 
+def test_tiff_bigtiff_input_contiguous_and_tiled_streaming(tmp_path, tiff_read_spy):
+    raw_data = np.arange(2 * 5 * 6, dtype=np.uint16).reshape(2, 5, 6)
+    raw_path = _write_raw_tiff(tmp_path / "big-raw.tiff", raw_data, bigtiff=True)
+    with tifffile.TiffFile(raw_path) as tiff:
+        assert tiff.is_bigtiff is True
+    raw_reader = open_streaming_reader(
+        raw_path, task_name="import_image_task", layout="ZYX"
+    )
+    assert raw_reader.backend == "memmap"
+    assert raw_reader.metadata.shape == raw_data.shape
+    np.testing.assert_array_equal(raw_reader.lazy_array().compute(), raw_data)
+    assert tiff_read_spy
+
+    tiled_data = np.arange(2 * 20 * 23, dtype=np.uint16).reshape(2, 20, 23)
+    tiled_path = _write_ome_tiff(
+        tmp_path / "big-tiled.ome.tiff",
+        tiled_data,
+        axes="TYX",
+        tile=(16, 16),
+        compression="zlib",
+        bigtiff=True,
+    )
+    with tifffile.TiffFile(tiled_path) as tiff:
+        assert tiff.is_bigtiff is True
+    tiled_reader = open_streaming_reader(tiled_path, task_name="import_image_task")
+    assert tiled_reader.backend == "zarr"
+    assert tiled_reader.storage_layout == "tiled"
+    assert tiled_reader.metadata.shape == tiled_data.shape
+    assert tiled_reader.metadata.axis_order == "TYX"
+    np.testing.assert_array_equal(tiled_reader.lazy_array().compute(), tiled_data)
+
+
+@pytest.mark.parametrize(
+    "compression,expected_backend,plane_only",
+    [(None, "memmap", False), ("zlib", "zarr", True)],
+)
+def test_tiff_imagej_input_streams_contiguous_and_compressed(
+    tmp_path, tiff_read_spy, compression, expected_backend, plane_only
+):
+    data = np.arange(3 * 5 * 6, dtype=np.uint16).reshape(3, 5, 6)
+    path = tmp_path / f"imagej-{compression or 'raw'}.tif"
+    kwargs = {
+        "imagej": True,
+        "photometric": "minisblack",
+        "metadata": {"axes": "ZYX", "spacing": 0.5, "unit": "um"},
+        "resolution": (2.0, 2.0),
+    }
+    if compression is not None:
+        kwargs["compression"] = compression
+    tifffile.imwrite(path, data, **kwargs)
+    reader = open_streaming_reader(path, task_name="import_image_task", layout="ZYX")
+    assert reader.backend == expected_backend
+    assert reader.is_plane_only is plane_only
+    assert reader.metadata.shape == data.shape
+    assert reader.metadata.voxel_size == VoxelSize(voxels_size=(0.5, 0.5, 0.5))
+    assert tiff_read_spy == []
+    np.testing.assert_array_equal(reader.lazy_array().compute(), data)
+    assert tiff_read_spy
+
+
+@pytest.mark.parametrize("compression", [None, "lzw", "packbits"])
+def test_tiff_tiled_supported_compressions_stream(tmp_path, tiff_read_spy, compression):
+    data = np.arange(2 * 20 * 23, dtype=np.uint16).reshape(2, 20, 23)
+    path = tmp_path / f"tiled-{compression or 'uncompressed'}.tiff"
+    kwargs = {"tile": (16, 16)}
+    if compression is not None:
+        kwargs["compression"] = compression
+    _write_raw_tiff(path, data, **kwargs)
+    reader = open_streaming_reader(path, task_name="import_image_task", layout="TYX")
+    assert reader.backend == "zarr"
+    assert reader.storage_layout == "tiled"
+    assert reader.is_tiled is True
+    assert reader.metadata.shape == data.shape
+    assert tiff_read_spy == []
+    np.testing.assert_array_equal(reader.lazy_array().compute(), data)
+    assert tiff_read_spy
+    region = (slice(0, 1), slice(4, 20), slice(4, 20))
+    np.testing.assert_array_equal(reader.read_region(region), data[region])
+
+
+@pytest.mark.parametrize("kind", ["raw", "raw-4d", "ome"])
+def test_tiff_singleton_axes_squeeze_matches_eager_load(tmp_path, tiff_read_spy, kind):
+    if kind == "raw":
+        data = np.arange(8 * 10, dtype=np.uint16).reshape(1, 8, 10)
+        path = _write_raw_tiff(tmp_path / "raw-singleton.tiff", data)
+        layout = "YX"
+    elif kind == "raw-4d":
+        data = np.arange(8 * 10, dtype=np.uint16).reshape(1, 1, 8, 10)
+        path = _write_raw_tiff(tmp_path / "raw-singleton-4d.tiff", data)
+        layout = "YX"
+    else:
+        data = np.arange(8 * 10, dtype=np.uint16).reshape(1, 8, 10)
+        path = _write_ome_tiff(tmp_path / "ome-singleton.ome.tiff", data, axes="TYX")
+        layout = None
+    eager = load_tiff(path)
+    reader = open_streaming_reader(path, task_name="import_image_task", layout=layout)
+    assert reader.metadata.shape == eager.shape == (8, 10)
+    lazy = reader.lazy_array()
+    assert lazy.shape == eager.shape
+    assert tiff_read_spy == []
+    np.testing.assert_array_equal(lazy.compute(), eager)
+    region = (slice(1, 4), slice(2, 6))
+    np.testing.assert_array_equal(reader.read_region(region), eager[region])
+
+
+def test_tiff_ome_zcyx_input_streams(tmp_path, tiff_read_spy):
+    data = np.arange(2 * 3 * 20 * 20, dtype=np.uint16).reshape(2, 3, 20, 20)
+    path = _write_ome_tiff(
+        tmp_path / "zcyx.ome.tiff",
+        data,
+        axes="ZCYX",
+        tile=(16, 16),
+        compression="zlib",
+    )
+    reader = open_streaming_reader(path, task_name="import_image_task", layout=None)
+    assert reader.metadata.axis_order == "ZCYX"
+    assert reader.layout == "ZCYX"
+    assert reader.metadata.shape == data.shape
+    assert tiff_read_spy == []
+    np.testing.assert_array_equal(reader.lazy_array().compute(), data)
+
+
+def test_tiff_big_endian_raw_memmap_computes_native_dtype(tmp_path, tiff_read_spy):
+    data = np.arange(2 * 5 * 6, dtype=np.uint16).reshape(2, 5, 6)
+    path = tmp_path / "bigendian-raw.tiff"
+    tifffile.imwrite(path, data, byteorder=">", photometric="minisblack")
+    reader = open_streaming_reader(path, task_name="import_image_task", layout="ZYX")
+    assert reader.backend == "memmap"
+    assert reader.metadata.dtype == np.dtype("uint16")
+    lazy = reader.lazy_array()
+    assert lazy.dtype == reader.metadata.dtype
+    computed = lazy.compute()
+    assert computed.dtype == reader.metadata.dtype
+    assert computed.dtype.isnative
+    np.testing.assert_array_equal(computed, data)
+    assert tiff_read_spy
+    assert {backend for backend, *_rest in tiff_read_spy} == {"memmap"}
+    direct = tiff_streaming.read_tiff_memmap_region(
+        str(path),
+        reader.series_index,
+        (slice(0, 1), slice(None), slice(None)),
+    )
+    assert direct.dtype == reader.metadata.dtype
+    assert direct.dtype.isnative
+    np.testing.assert_array_equal(direct, data[0:1])
+
+
+@pytest.mark.parametrize("compression", ["zlib", "lzw"])
+def test_tiff_big_endian_tiled_compressed_dtype_parity(
+    tmp_path, tiff_read_spy, compression
+):
+    data = np.arange(2 * 20 * 23, dtype=np.uint16).reshape(2, 20, 23)
+    path = tmp_path / f"bigendian-tiled-{compression}.tiff"
+    tifffile.imwrite(
+        path,
+        data,
+        byteorder=">",
+        photometric="minisblack",
+        tile=(16, 16),
+        compression=compression,
+    )
+    reader = open_streaming_reader(path, task_name="import_image_task", layout="TYX")
+    assert reader.backend == "zarr"
+    assert reader.storage_layout == "tiled"
+    assert reader.metadata.dtype == np.dtype("uint16")
+    lazy = reader.lazy_array()
+    assert lazy.dtype == reader.metadata.dtype
+    computed = lazy.compute()
+    assert computed.dtype == reader.metadata.dtype
+    assert computed.dtype.isnative
+    np.testing.assert_array_equal(computed, data)
+
+
 # --- Writer tests ---
 
 
@@ -665,6 +855,7 @@ def test_tiff_writer_refuses_invalid_metadata_before_filesystem_changes(
         ("CYX", (2, 20, 20), "uint8", None),
         ("ZYX", (3, 20, 20), "uint16", None),
         ("CZYX", (2, 3, 20, 20), "uint16", None),
+        ("ZCYX", (2, 3, 20, 20), "uint16", None),
         ("TYX", (2, 20, 20), "uint16", 2.5),
         ("TCYX", (2, 2, 20, 20), "float32", 1.25),
         ("TZYX", (2, 3, 20, 20), "uint16", None),
@@ -725,6 +916,69 @@ def test_tiff_writer_bigtiff_threshold_test_seam(tmp_path, monkeypatch):
         assert tiff.is_bigtiff is True
         assert tiff.series[0].keyframe.is_tiled is True
         np.testing.assert_array_equal(tiff.asarray(), data)
+
+
+def test_tiff_writer_bigtiff_threshold_counts_padding_and_metadata(
+    tmp_path, monkeypatch
+):
+    shape = (17, 17)
+    tile = (16, 16)
+    tile_bytes = 16 * 16 * np.dtype("uint16").itemsize
+    metadata_bytes = tiff_streaming._estimate_tiff_file_bytes(1, 4, 0)
+    unpadded_estimate = metadata_bytes + math.prod(shape) * 2
+    padded_estimate = tiff_streaming._estimate_tiff_file_bytes(1, 4, tile_bytes)
+    assert unpadded_estimate < padded_estimate
+    monkeypatch.setattr(
+        tiff_streaming,
+        "BIGTIFF_THRESHOLD_BYTES",
+        (unpadded_estimate + padded_estimate) // 2,
+    )
+    padded_destination = tmp_path / "padded.ome.tiff"
+    writer = TiffStreamingWriter(
+        **_writer_kwargs(
+            padded_destination,
+            shape=shape,
+            axis_order="YX",
+            tile_shape=tile,
+            t_spacing=None,
+        )
+    )
+    # Unpadded data alone would fit below the threshold; padded tiles plus the
+    # metadata reserve do not.
+    assert writer.use_bigtiff is True
+
+    monkeypatch.setattr(tiff_streaming, "BIGTIFF_THRESHOLD_BYTES", padded_estimate)
+    fit_writer = TiffStreamingWriter(
+        **_writer_kwargs(
+            tmp_path / "fit.ome.tiff",
+            shape=shape,
+            axis_order="YX",
+            tile_shape=tile,
+            t_spacing=None,
+        )
+    )
+    assert fit_writer.use_bigtiff is False
+
+
+def test_tiff_writer_default_threshold_avoids_classic_for_padded_large_shape(
+    tmp_path,
+):
+    shape = (46200, 46200)
+    unpadded_bytes = math.prod(shape) * np.dtype("uint16").itemsize
+    assert unpadded_bytes < tiff_streaming.BIGTIFF_THRESHOLD_BYTES
+    destination = tmp_path / "huge.ome.tiff"
+    writer = TiffStreamingWriter(
+        **_writer_kwargs(
+            destination,
+            shape=shape,
+            axis_order="YX",
+            tile_shape=(256, 256),
+            t_spacing=None,
+        )
+    )
+    assert writer.estimated_file_bytes > tiff_streaming.BIGTIFF_THRESHOLD_BYTES
+    assert writer.use_bigtiff is True
+    assert not destination.exists()
 
 
 def test_tiff_writer_handles_non_divisible_tile_edges(tmp_path):
@@ -850,6 +1104,24 @@ def test_tiff_writer_abort_on_exception_leaves_no_partial_output(tmp_path):
             raise RuntimeError("boom")
     assert not destination.exists()
     assert not staging[0].exists()
+    assert not (tmp_path / "nested").exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_tiff_writer_staging_creation_failure_cleans_parent_dirs(tmp_path, monkeypatch):
+    destination = tmp_path / "nested" / "dir" / "out.ome.tiff"
+    writer = TiffStreamingWriter(
+        **_writer_kwargs(destination, shape=(20, 20), axis_order="YX")
+    )
+
+    def fail_staging(directory, target_name):
+        raise OSError("simulated staging creation failure")
+
+    monkeypatch.setattr(tiff_streaming, "_create_staging_file", fail_staging)
+    with pytest.raises(OSError, match="simulated staging creation failure"):
+        writer.open()
+    assert writer.staging_path is None
+    assert not writer.is_open
     assert not (tmp_path / "nested").exists()
     assert list(tmp_path.iterdir()) == []
 

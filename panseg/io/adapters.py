@@ -271,7 +271,7 @@ class WriterSpec:
 _READER_EXTENSIONS: dict[str, ReaderSpec] = {}
 _READER_SPECS: dict[str, ReaderSpec] = {}
 _WRITER_SPECS: dict[str, WriterSpec] = {}
-_BUILTIN_MODULES = ("panseg.io.h5",)
+_BUILTIN_MODULES = ("panseg.io.h5", "panseg.io.ome_zarr_writer")
 _BUILTINS_LOADED = False
 
 

@@ -53,6 +53,7 @@ from enum import Enum
 from typing import Any
 
 BUDGET_ENV_VAR = "PANSEG_STREAMING_BUDGET_BYTES"
+DEVICE_BUDGET_ENV_VAR = "PANSEG_STREAMING_DEVICE_BUDGET_BYTES"
 DEFAULT_AVAILABLE_MEMORY_FRACTION = 0.5
 DEFAULT_FALLBACK_BUDGET_BYTES = 512 * 1024 * 1024
 
@@ -314,18 +315,16 @@ def available_memory_bytes() -> int | None:
     return _available_memory_windows()
 
 
-def _parse_budget_override(raw: str) -> int:
+def _parse_budget_override(raw: str, env_var: str = BUDGET_ENV_VAR) -> int:
     try:
         value = int(raw.strip())
     except ValueError as error:
         raise ValueError(
-            f"{BUDGET_ENV_VAR} must be a non-negative integer number of bytes, "
-            f"got {raw!r}"
+            f"{env_var} must be a non-negative integer number of bytes, got {raw!r}"
         ) from error
     if value < 0:
         raise ValueError(
-            f"{BUDGET_ENV_VAR} must be a non-negative integer number of bytes, "
-            f"got {value}"
+            f"{env_var} must be a non-negative integer number of bytes, got {value}"
         )
     return value
 
@@ -345,6 +344,33 @@ def host_memory_budget() -> int:
     if available is None:
         return DEFAULT_FALLBACK_BUDGET_BYTES
     return max(0, math.floor(available * DEFAULT_AVAILABLE_MEMORY_FRACTION))
+
+
+def device_memory_budget(device: str = "cpu") -> int | None:
+    """Return the accelerator-memory admission budget for ``device`` in bytes.
+
+    Accelerator budgeting is independent of :func:`host_memory_budget`:
+    this function never consults available host memory and host admission
+    never calls it. ``PANSEG_STREAMING_DEVICE_BUDGET_BYTES`` overrides the
+    device budget for any device on every call; this is also the injectable
+    seam that lets CPU tests exercise accelerator admission/retry without a
+    GPU. Without an override, a CUDA device reports its currently free device
+    memory; other devices have no device-memory limit (``None``).
+    """
+    override = os.environ.get(DEVICE_BUDGET_ENV_VAR)
+    if override is not None and override.strip() != "":
+        return _parse_budget_override(override, DEVICE_BUDGET_ENV_VAR)
+    try:
+        import torch  # type: ignore[reportMissingImports]
+    except ImportError:  # pragma: no cover - torch is a hard runtime dependency
+        return None
+    try:
+        if torch.device(device).type != "cuda":
+            return None
+        free_bytes, _total_bytes = torch.cuda.mem_get_info(device)
+        return int(free_bytes)
+    except (RuntimeError, ValueError, AssertionError):
+        return None
 
 
 def remaining_host_memory(used_bytes: int = 0) -> int:
@@ -504,6 +530,7 @@ __all__ = [
     "BUDGET_ENV_VAR",
     "DEFAULT_AVAILABLE_MEMORY_FRACTION",
     "DEFAULT_FALLBACK_BUDGET_BYTES",
+    "DEVICE_BUDGET_ENV_VAR",
     "DeviceWorkingSet",
     "ExecutionMode",
     "StreamingCapability",
@@ -515,6 +542,7 @@ __all__ = [
     "check_streaming_task",
     "check_working_set",
     "current_mode",
+    "device_memory_budget",
     "execution_mode",
     "host_memory_budget",
     "is_streaming",

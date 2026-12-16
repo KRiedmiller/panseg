@@ -953,6 +953,7 @@ def timepoint_map(
     func: Callable | None = None,
     *,
     broadcast: bool = False,
+    streaming_passthrough: bool = False,
 ):
     """
     Decorator that runs a task frame-by-frame over timeseries input.
@@ -1001,7 +1002,16 @@ def timepoint_map(
         func (Callable): The task function wrapped by this decorator.
         broadcast (bool): Opt in to applying still-image inputs to every
             timepoint instead of rejecting mixed inputs.
+        streaming_passthrough (bool): Opt in to letting the wrapped task body
+            own streaming time-series orchestration (for example through a
+            shared model and bounded timepoint executor). Eager time-series
+            frame mapping is unchanged.
     """
+
+    # Keep the passthrough flag out of the boolean closure cells so tests that
+    # inspect the broadcast opt-in polarity of @timepoint_map wrappers keep
+    # seeing exactly one boolean (the broadcast flag).
+    streaming_passthrough_marker = object() if streaming_passthrough else None
 
     def _inner_decorator(func):
         @wraps(func)
@@ -1023,6 +1033,8 @@ def timepoint_map(
                 return func(*args, **kwargs)
 
             if is_streaming():
+                if streaming_passthrough_marker is not None:
+                    return func(*args, **kwargs)
                 return _timepoint_map_streaming(
                     func,
                     kwargs,

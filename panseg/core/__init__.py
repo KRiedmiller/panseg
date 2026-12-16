@@ -2,6 +2,7 @@ from panseg.core.image import ImageProperties, PanSegImage
 from panseg.core.lifetime import ResourceLease, ResourceOwner
 from panseg.core.streaming import (
     BUDGET_ENV_VAR,
+    DEVICE_BUDGET_ENV_VAR,
     DeviceWorkingSet,
     ExecutionMode,
     StreamingCapability,
@@ -12,6 +13,7 @@ from panseg.core.streaming import (
     check_streaming_task,
     check_working_set,
     current_mode,
+    device_memory_budget,
     host_memory_budget,
     is_streaming,
     remaining_host_memory,
@@ -30,6 +32,7 @@ from panseg.core.timepoint_executor import (
 __all__ = [
     "BUDGET_ENV_VAR",
     "BoundedTimepointExecutor",
+    "DEVICE_BUDGET_ENV_VAR",
     "DeviceWorkingSet",
     "ExecutionMode",
     "ImageProperties",
@@ -46,6 +49,7 @@ __all__ = [
     "check_streaming_task",
     "check_working_set",
     "current_mode",
+    "device_memory_budget",
     "host_memory_budget",
     "is_streaming",
     "iter_timepoint_frames",

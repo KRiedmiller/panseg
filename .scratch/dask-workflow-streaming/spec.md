@@ -1,5 +1,7 @@
 # Dask-backed streaming for Panseg workflows
 
+Status: ready-for-agent
+
 ## Problem Statement
 
 Microscopy images and time series increasingly exceed the memory available on a

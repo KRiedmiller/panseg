@@ -849,6 +849,7 @@ def _accumulate_edge_segment(
     edge_cap: int | None,
     task_name: str,
     node_range: int,
+    node_working_set_bytes: int = 0,
     decoded_source_bytes: int = 0,
 ) -> None:
     """Deduplicate one plane/interface's edges and merge into the graph."""
@@ -880,8 +881,12 @@ def _accumulate_edge_segment(
             continue
         if edge_cap is not None and len(edge_sums) >= edge_cap:
             budget = host_memory_budget()
-            used_nodes = gasp_graph_working_set(node_range, 0).total_bytes
-            used_bytes = used_nodes + int(decoded_source_bytes)
+            # node_working_set_bytes already includes the node scratch, plane
+            # scratch, bounding boxes and decoded source storage blocks; use
+            # it as-is so the reported need matches the admitted node budget
+            # instead of under-reporting by omitting plane/bbox scratch or
+            # double-counting the decoded source bytes.
+            used_bytes = int(node_working_set_bytes)
             decode_detail = (
                 f" including {int(decoded_source_bytes)} decoded source bytes"
                 if decoded_source_bytes
@@ -945,8 +950,12 @@ def _check_node_range_budget(
     task_name: str,
     streaming_enabled: bool,
     decoded_source_bytes: int = 0,
-) -> int | None:
-    """Check node range and plane scratch, returning the incremental edge cap."""
+) -> tuple[int | None, int]:
+    """Check node range and plane scratch.
+
+    Returns the incremental edge cap and the admitted node working-set size in
+    bytes (node, plane/bbox scratch and decoded source storage blocks).
+    """
     graph_working_set = gasp_graph_working_set(
         node_range,
         0,
@@ -958,8 +967,9 @@ def _check_node_range_budget(
         decoded_input=int(decoded_source_bytes),
         task_scratch=graph_working_set.task_scratch,
     )
+    node_bytes = node_working_set.total_bytes
     if not streaming_enabled:
-        return None
+        return None, node_bytes
     with execution_mode(True):
         check_working_set(
             task_name,
@@ -970,9 +980,8 @@ def _check_node_range_budget(
                 f"plane shape {plane_shape})"
             ),
         )
-        node_bytes = node_working_set.total_bytes
         remaining = remaining_host_memory(node_bytes)
-    return remaining // _GASP_BYTES_PER_EDGE
+    return remaining // _GASP_BYTES_PER_EDGE, node_bytes
 
 
 def _accumulate_from_sources(
@@ -1053,7 +1062,7 @@ def _accumulate_from_sources(
     decoded_source_bytes = (
         superpixels_source.decoded_source_bytes + boundary_source.decoded_source_bytes
     )
-    edge_cap = _check_node_range_budget(
+    edge_cap, node_working_set_bytes = _check_node_range_budget(
         node_range,
         collect_bboxes=collect_bboxes,
         plane_shape=tuple(int(size) for size in plane_shape),
@@ -1148,6 +1157,7 @@ def _accumulate_from_sources(
                 edge_cap=edge_cap,
                 task_name=task_name,
                 node_range=node_range,
+                node_working_set_bytes=node_working_set_bytes,
                 decoded_source_bytes=decoded_source_bytes,
             )
         if plane_shape[0] > 1:
@@ -1161,6 +1171,7 @@ def _accumulate_from_sources(
                 edge_cap=edge_cap,
                 task_name=task_name,
                 node_range=node_range,
+                node_working_set_bytes=node_working_set_bytes,
                 decoded_source_bytes=decoded_source_bytes,
             )
         # Cross-plane +Z edge between z-1 (lower) and z uses labels from both
@@ -1176,6 +1187,7 @@ def _accumulate_from_sources(
                 edge_cap=edge_cap,
                 task_name=task_name,
                 node_range=node_range,
+                node_working_set_bytes=node_working_set_bytes,
                 decoded_source_bytes=decoded_source_bytes,
             )
         previous_superpixels = superpixels_plane

@@ -8,6 +8,8 @@ from panseg.core.image import (
     ImageProperties,
     PanSegImage,
     SemanticType,
+    _import_array_to_images,
+    crop_to_stack_layout,
 )
 from panseg.functionals.dataprocessing.dataprocessing import (
     normalize_01,
@@ -160,6 +162,149 @@ def test_source_block_marker_transforms_through_axis_selection_shapes():
     padded_timepoint = padded_series.timepoint_view(0)
     assert padded_timepoint.lazy_data._panseg_source_block_shape is None
     assert padded_timepoint.lazy_data._panseg_source_dropped_chunk_spans == (2,)
+
+
+def test_crop_to_stack_layout_preserves_runtime_markers_and_dropped_spans():
+    array = _marked_lazy_array((2, 3, 4, 4), (1, 1, 4, 4), (1, 2, 8, 8))
+    array._panseg_seekable_source = "test-sliced-source"
+    array._panseg_source_dropped_chunk_spans = (4,)
+    array._panseg_custom_runtime_marker = "keep-me"
+
+    # Slice-only entries keep rank and all runtime metadata unchanged.
+    layout, sliced = crop_to_stack_layout(array, "CZYX", "0:2,:,:,1:")
+    assert layout == "CZYX"
+    assert sliced.shape == (2, 3, 4, 3)
+    assert sliced._panseg_source_block_shape == (1, 2, 8, 8)
+    assert sliced._panseg_seekable_source == "test-sliced-source"
+    assert sliced._panseg_source_dropped_chunk_spans == (4,)
+    assert sliced._panseg_custom_runtime_marker == "keep-me"
+
+    # An integer entry replays _take_axis marker transform and dropped-span
+    # bookkeeping on top of the slice-only path.
+    layout, dropped = crop_to_stack_layout(array, "CZYX", "1,:,1:,:")
+    assert layout == "ZYX"
+    assert dropped.shape == (3, 3, 4)
+    assert dropped._panseg_source_block_shape == (2, 8, 8)
+    assert dropped._panseg_seekable_source == "test-sliced-source"
+    assert dropped._panseg_source_dropped_chunk_spans == (4, 1)
+    assert dropped._panseg_custom_runtime_marker == "keep-me"
+
+    # Dropping a padded storage axis still refuses the reduced-rank marker and
+    # records the physical storage extent rather than the visible chunk extent.
+    padded = _marked_lazy_array((2, 3, 4, 4), (1, 1, 4, 4), (2, 2, 8, 8))
+    padded._panseg_seekable_source = "test-padded-sliced-source"
+    layout, dropped_padded = crop_to_stack_layout(padded, "CZYX", "0,:,:,:")
+    assert layout == "ZYX"
+    assert dropped_padded.shape == (3, 4, 4)
+    assert dropped_padded._panseg_source_block_shape is None
+    assert dropped_padded._panseg_seekable_source == "test-padded-sliced-source"
+    assert dropped_padded._panseg_source_dropped_chunk_spans == (2,)
+
+
+def test_import_array_inline_slice_preserves_runtime_markers():
+    array = _marked_lazy_array((2, 3, 4, 4), (1, 1, 4, 4), (1, 2, 8, 8))
+    array._panseg_seekable_source = "test-inline-sliced-source"
+
+    images = _import_array_to_images(
+        array,
+        voxel_size=VoxelSize(),
+        t_spacing=None,
+        t_unit="s",
+        stack_layout="CZYX",
+        slicing="0:2,:,:,1:",
+        image_name="sliced",
+        semantic_type="segmentation",
+        source_file_name="source",
+    )
+    assert isinstance(images, list)
+    assert len(images) == 2
+    for image in images:
+        assert image.image_layout == ImageLayout.ZYX
+        assert image.shape == (3, 4, 3)
+        assert image.lazy_data._panseg_source_block_shape == (2, 8, 8)
+        assert image.lazy_data._panseg_seekable_source == "test-inline-sliced-source"
+        assert image.lazy_data._panseg_source_dropped_chunk_spans == (1,)
+
+
+@pytest.mark.parametrize(
+    (
+        "layout",
+        "shape",
+        "chunks",
+        "marker",
+        "expected_layout",
+        "expected_shape",
+        "expected_marker",
+        "expected_spans",
+    ),
+    [
+        ("CYX", (2, 4, 4), (1, 4, 4), (1, 8, 8), "YX", (4, 4), (8, 8), (1,)),
+        (
+            "CZYX",
+            (2, 3, 4, 4),
+            (1, 1, 4, 4),
+            (1, 2, 8, 8),
+            "ZYX",
+            (3, 4, 4),
+            (2, 8, 8),
+            (1,),
+        ),
+        (
+            "TCYX",
+            (2, 2, 4, 4),
+            (1, 1, 4, 4),
+            (1, 1, 8, 8),
+            "TYX",
+            (2, 4, 4),
+            (1, 8, 8),
+            (1,),
+        ),
+        (
+            "TCZYX",
+            (2, 2, 3, 4, 4),
+            (1, 1, 1, 4, 4),
+            (1, 1, 2, 8, 8),
+            "TZYX",
+            (2, 3, 4, 4),
+            (1, 2, 8, 8),
+            (1,),
+        ),
+        ("CYX", (2, 4, 4), (1, 4, 4), (2, 8, 8), "YX", (4, 4), None, (2,)),
+    ],
+)
+def test_channel_split_import_preserves_runtime_markers(
+    layout,
+    shape,
+    chunks,
+    marker,
+    expected_layout,
+    expected_shape,
+    expected_marker,
+    expected_spans,
+):
+    array = _marked_lazy_array(shape, chunks, marker)
+    array._panseg_seekable_source = "test-channel-source"
+
+    images = _import_array_to_images(
+        array,
+        voxel_size=VoxelSize(),
+        t_spacing=None,
+        t_unit="s",
+        stack_layout=layout,
+        slicing=None,
+        image_name="channels",
+        semantic_type="segmentation",
+        source_file_name="source",
+    )
+    assert isinstance(images, list)
+    assert [image.name for image in images] == ["channels_0", "channels_1"]
+    for image in images:
+        assert image.image_layout == ImageLayout(expected_layout)
+        assert image.shape == expected_shape
+        assert hasattr(image.lazy_data, "_panseg_source_block_shape")
+        assert image.lazy_data._panseg_source_block_shape == expected_marker
+        assert image.lazy_data._panseg_seekable_source == "test-channel-source"
+        assert image.lazy_data._panseg_source_dropped_chunk_spans == expected_spans
 
 
 def test_lazy_constructor_squeezes_and_converts_layout_without_reading():

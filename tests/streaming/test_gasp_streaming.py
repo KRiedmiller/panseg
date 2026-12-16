@@ -19,6 +19,7 @@ from panseg.core.image import (
     ImageProperties,
     PanSegImage,
     SemanticType,
+    crop_to_stack_layout,
 )
 from panseg.core.streaming import (
     BUDGET_ENV_VAR,
@@ -1356,6 +1357,118 @@ def test_singleton_dropped_axis_coarse_zarr_refused_zero_reads(
     assert "plane-aligned" in exc_info.value.reason
     assert "storage block metadata is unavailable" in exc_info.value.reason
     assert reads == []
+
+
+def test_inline_integer_slice_padded_singleton_z_custom_reader_refused_zero_reads():
+    reads = []
+
+    def marked_plane_reader(z_index):
+        reads.append(z_index)
+        return np.ones((4, 4), dtype=np.float32)
+
+    marked_plane_reader.__panseg_seekable_reader__ = "test-padded-singleton-reader"
+    boundary = da.stack(
+        [
+            da.from_delayed(
+                dask.delayed(marked_plane_reader)(z_index),
+                shape=(4, 4),
+                dtype=np.float32,
+            )
+            for z_index in range(1)
+        ],
+        axis=0,
+    )
+    boundary._panseg_source_block_shape = (2, 8, 8)
+    assert boundary.shape == (1, 4, 4)
+
+    # The padded Z storage extent makes the 3D source unaligned.
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        streaming_gasp(
+            boundary,
+            _block_labels_2d((4, 4))[None, :, :],
+            beta=0.5,
+            post_minsize=0,
+            streaming_enabled=True,
+        )
+    assert "storage block shape (2, 8, 8)" in exc_info.value.reason
+    assert reads == []
+
+    # Inline integer slicing drops Z through _take_axis: the marker must not
+    # silently disappear and let the 2D result bypass admission checks.
+    layout, selected = crop_to_stack_layout(boundary, "ZYX", "0,:,:")
+    assert layout == "YX"
+    assert selected.shape == (4, 4)
+    assert hasattr(selected, "_panseg_source_block_shape")
+    assert selected._panseg_source_block_shape is None
+    assert selected._panseg_source_dropped_chunk_spans == (2,)
+
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        streaming_gasp(
+            selected,
+            _block_labels_2d((4, 4)),
+            beta=0.5,
+            post_minsize=0,
+            streaming_enabled=True,
+        )
+    assert "plane-aligned" in exc_info.value.reason
+    assert "storage block metadata is unavailable" in exc_info.value.reason
+    assert reads == []
+
+
+def test_edge_cap_refusal_reports_admitted_node_working_set_consistently(
+    monkeypatch,
+):
+    rng = np.random.default_rng(225)
+    shape = (3, 8, 8)
+    superpixels = _block_labels_3d(shape)
+    boundary = rng.random(shape).astype(np.float32)
+    chunks = (1, 8, 8)
+    _, boundary_source = _make_lazy_image(
+        boundary, "ZYX", name="boundary", chunks=chunks
+    )
+    _, superpixel_source = _make_lazy_image(
+        superpixels,
+        "ZYX",
+        name="superpixels",
+        semantic_type=SemanticType.SEGMENTATION,
+        chunks=chunks,
+    )
+    boundary_array = boundary_source.to_dask(chunks=chunks)
+    superpixel_array = superpixel_source.to_dask(chunks=chunks)
+    boundary_array._panseg_source_block_shape = (1, 8, 8)
+    superpixel_array._panseg_source_block_shape = (1, 8, 8)
+
+    node_count = int(superpixels.max()) + 1
+    plane_cost = gasp_graph_working_set(
+        node_count,
+        0,
+        collect_bboxes=True,
+        plane_shape=shape[-2:],
+    ).total_bytes
+    decoded_bytes = 2 * 1 * 8 * 8 * np.dtype(np.float32).itemsize
+    assert (
+        gasp_graph_working_set(node_count, 0, collect_bboxes=True).total_bytes
+        + decoded_bytes
+        < plane_cost + decoded_bytes
+    )
+    node_working_set_bytes = plane_cost + decoded_bytes
+    monkeypatch.setenv(BUDGET_ENV_VAR, str(node_working_set_bytes))
+
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        accumulate_streaming_gasp_rag(
+            boundary_array,
+            superpixel_array,
+            collect_bboxes=True,
+            task_name="clustering_segmentation_task",
+            streaming_enabled=True,
+        )
+
+    reason = exc_info.value.reason
+    assert "edge cap" in reason
+    assert "node range" in reason
+    assert f"needs {node_working_set_bytes} bytes" in reason
+    assert f"of {node_working_set_bytes} bytes" in reason
+    assert f"including {decoded_bytes} decoded source bytes" in reason
 
 
 @pytest.mark.parametrize("path", ["direct", "post_dispatch"])

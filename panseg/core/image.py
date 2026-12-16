@@ -190,6 +190,20 @@ def _take_axis(data: ArrayLike, index: int, axis: int) -> ArrayLike:
     return np.take(data, index, axis=axis)
 
 
+def _slice_axis(data: ArrayLike, index: slice, axis: int) -> ArrayLike:
+    """Slice one axis without computing lazy arrays, keeping runtime metadata."""
+    if _is_lazy_array(data):
+        ndim = data.ndim
+        normalized_axis = axis if axis >= 0 else axis + ndim
+        key: list[slice | int] = [slice(None)] * ndim
+        key[normalized_axis] = index
+        sliced = data[tuple(key)]
+        return _inherit_array_runtime_attrs(data, sliced)
+    key = [slice(None)] * data.ndim
+    key[axis] = index
+    return data[tuple(key)]
+
+
 def _stacked_source_block_shape(
     arrays: Sequence[ArrayLike],
     stacked_ndim: int,
@@ -1607,7 +1621,17 @@ def crop_to_stack_layout(
         )
     validate_stack_layout_slicing(stack_layout, slicing, data.shape)
     dropped = {i for i, entry in enumerate(entries) if isinstance(entry, int)}
-    data = data[tuple(entries)]
+    # Apply entries from the highest axis down so dropped integer axes never
+    # shift the indices of earlier entries.  Integer entries go through
+    # _take_axis and slices inherit runtime metadata, so physical-storage
+    # markers, seekable provenance and ticket-25 dropped spans survive import
+    # slicing instead of being lost to direct Dask indexing.
+    for axis in range(len(entries) - 1, -1, -1):
+        entry = entries[axis]
+        if isinstance(entry, int):
+            data = _take_axis(data, entry, axis)
+        else:
+            data = _slice_axis(data, entry, axis)
     if dropped:
         stack_layout = "".join(
             f"{'-' if inverted else ''}{char}"
@@ -1982,7 +2006,9 @@ def _import_array_to_images(
                 original_voxel_size=voxel_size,
                 source_file_name=source_file_name,
             )
-            images.append(PanSegImage(data=data[ch], properties=image_properties))
+            images.append(
+                PanSegImage(data=_take_axis(data, ch, 0), properties=image_properties)
+            )
 
     elif image_layout is ImageLayout.CZYX:
         if (data.shape[0] > min(data.shape) or data.shape[0] > 9) and (
@@ -2002,7 +2028,9 @@ def _import_array_to_images(
                 original_voxel_size=voxel_size,
                 source_file_name=source_file_name,
             )
-            images.append(PanSegImage(data=data[ch], properties=image_properties))
+            images.append(
+                PanSegImage(data=_take_axis(data, ch, 0), properties=image_properties)
+            )
 
     elif image_layout is ImageLayout.TCYX:
         if (data.shape[1] > min(data.shape[2:]) or data.shape[1] > 9) and (
@@ -2024,7 +2052,9 @@ def _import_array_to_images(
                 t_spacing=t_spacing,
                 t_unit=t_unit,
             )
-            images.append(PanSegImage(data=data[:, ch], properties=image_properties))
+            images.append(
+                PanSegImage(data=_take_axis(data, ch, 1), properties=image_properties)
+            )
 
     elif image_layout is ImageLayout.TCZYX:
         if (data.shape[1] > min(data.shape[2:]) or data.shape[1] > 9) and (
@@ -2046,7 +2076,9 @@ def _import_array_to_images(
                 t_spacing=t_spacing,
                 t_unit=t_unit,
             )
-            images.append(PanSegImage(data=data[:, ch], properties=image_properties))
+            images.append(
+                PanSegImage(data=_take_axis(data, ch, 1), properties=image_properties)
+            )
 
     elif image_layout is ImageLayout.ZCYX:
         logger.warning("##### WARNING: Depricated image layout ZCYX used #####")
@@ -2067,7 +2099,9 @@ def _import_array_to_images(
                 original_voxel_size=voxel_size,
                 source_file_name=source_file_name,
             )
-            images.append(PanSegImage(data=data[:, ch], properties=image_properties))
+            images.append(
+                PanSegImage(data=_take_axis(data, ch, 1), properties=image_properties)
+            )
 
     return images
 

@@ -125,21 +125,57 @@ probability map and the superpixel layer:
   `(3, 4, 4)` with Zarr chunks `(1, 8, 8)` and read chunks `(1, 4, 4)`), while
   `Z`/`T` storage extent must still be 1; the adapter working set and task
   admission include the full padded chunk decode footprint.
+- Streaming U-Net prediction outputs carry a runtime-only identity provenance
+  registry entry for the reference workflow (`is_streaming_unet_output`),
+  never a forgeable public metadata attribute. The marker follows only the
+  exact lazy prediction array and explicit metadata-only channel/layout and
+  timepoint-view propagation; ordinary Dask derived expressions, transpose,
+  slicing, pickling and forged attributes/metadata do not carry it. When such
+  a bounded lazy prediction is used as the boundary probability map in
+  `clustering_segmentation_task`, `streaming_gasp` materializes it once into a
+  private seekable boundary staging file inside the solve and deletes that file
+  after success or failure, so upstream patch work is not recomputed for every
+  plane read. Arbitrary derived lazy expressions and unmarked delayed closures
+  still have no provenance and remain refused before any pixel read.
 
-Staging lifetime is tied to the lazy result: each timepoint's private staging
-file has a non-serialized `ResourceOwner`/`ResourceLease` attached to the
-result image's `runtime_resources`, is released automatically after all of its
-planes were consumed or on failure/cancellation, and is removed by explicit
+Staging lifetime is tied to the lazy result: each timepoint's private GASP
+projection staging file has a non-serialized `ResourceOwner`/`ResourceLease`
+attached to the result image's `runtime_resources`, is released automatically
+after a single complete plane sweep without repeated plane requests or on
+failure/cancellation, and is removed by explicit
 `release_runtime_resources()`/`with result:` or when the lazy result is dropped
-and garbage collected. Reading a released, cancelled, aborted or exhausted
-staging state raises a structured refusal; it never returns zero labels.
+and garbage collected. This repeated-read retention applies to both sequential
+`clustering_segmentation_task` and composite `aio_watershed_task` results: when
+any plane is requested again (for example by sub-plane export writer blocks or
+by completing a partially consumed result), the projection staging file stays
+alive until explicit release or garbage collection instead of being re-solved
+or re-staged. Single-plane `YX` results retain their projection staging until
+explicit release or garbage collection because another sub-plane request can
+arrive only after the sole plane was read. The composite path additionally
+releases its task-private superpixel staged store as soon as the timepoint
+solve finishes; therefore, after a single complete pass auto-released the GASP
+projection staging, a later separate compute cannot re-solve against the
+released superpixel store and raises a structured refusal. Reading a released,
+cancelled, aborted or exhausted staging state raises a structured refusal; it
+never returns zero labels.
 Timepoints are solved and projected in increasing order: the next timepoint's
-solve task depends on the previous timepoint's serialized plane-read barriers,
-so its staging is released before the next timepoint creates staging (at most
-one live staging file per run) while lazy per-timepoint outputs preserve their
-independent label spaces and can be computed separately without deadlock. A
-failed timepoint aborts only staging states in its own timepoint-run group;
-concurrent independent runs keep their staged outputs intact.
+solve task depends on the previous timepoint's serialized plane-read barriers.
+Before a timepoint solve creates staging, all earlier timepoint planes have
+therefore been read, and any still-active retained GASP staging from another
+timepoint state in the same run group is unlinked and marked exhausted. Thus
+the previous staging file is removed before the next staging file is created
+and at most one live GASP staging file exists per run, even when repeated
+plane reads retained an earlier timepoint's file (or a later separate compute
+re-solves a sequential timepoint and supersedes other live staging in the same
+run). Lazy per-timepoint outputs preserve their independent label spaces and
+can be computed separately without deadlock. An exhausted prior timepoint
+refuses direct reads as already consumed/exhausted; a sequential result can
+still be re-solved by a later separate compute, which creates new staging and
+consumes it normally, while a composite result raises its structured exhausted
+refusal because its task-private superpixel store has been released. Explicit
+release, cancel and abort remain permanent. A failed timepoint aborts only
+staging states in its own timepoint-run group; concurrent independent runs
+keep their staged outputs intact.
 
 The GASP admission model charges the superpixel node range, edge count and the
 per-plane accumulation scratch (edge-deduplication arrays and, for ticket 33,
@@ -169,3 +205,43 @@ may differ from eager for this oversized-component fallback. The accepted
 invariants are that no zeros remain, surviving labels stay exact and immutable,
 every removed pixel is assigned to a valid surviving seed label, the fill
 converges within the retry bound, and the staged output cleans up normally.
+
+## Verification and slow acceptance tests
+
+The default test suite exercises the explicit reference streaming workflow
+(import -> tiny local CPU U-Net -> stacked watershed -> GASP with
+`post_min_size > 0` -> export), lazy construction and zero-I/O graph
+construction, structural read/write bounds, workflow YAML/headless selection,
+dispatch refusals, bounded timepoint execution, export staging/cleanup and a
+narrow napari scrolling check.  All fixtures are generated deterministically
+inside tests with fixed seeds; no large binary fixtures are committed.
+
+The slower acceptance matrix is marked with the existing `slow` marker and is
+excluded from the default run.  Run it locally with:
+
+```bash
+make test ARGS='-m slow'
+```
+
+That matrix contains the four format/time-series cells (chunked HDF5 ZYX ->
+OME-Zarr 0.5 ZYX, OME-Zarr 0.4 ZYX -> chunked HDF5 ZYX, OME-Zarr 0.4 TZYX ->
+OME-Zarr 0.5 TZYX and HDF5 TZYX -> HDF5 TZYX), the composite
+`aio_watershed_task(mode="gasp")` equivalence/cleanup run, the fresh-process
+peak-RSS guard holding a fixed working unit under a clamped budget, and the
+sparse huge-apparent disk-backed import/transform/staged-export run.  CI
+configuration is unchanged.
+
+Verification ownership stays narrow: `tests/streaming/harness.py`,
+`test_reference_workflow.py`, `test_format_matrix.py`,
+`test_verification_harness.py`, `test_boundedness_guards.py` and
+`tests/widgets/test_streaming_reference_scroll.py` own the shared harness,
+reference workflow, format matrix, mode/dispatch/timepoint/export seams,
+memory/sparse guards and the narrow napari scroll check.  Algorithm parity and
+display decision contracts remain owned by their own suites:
+`tests/functionals/prediction/test_unet_streaming*.py`,
+`tests/streaming/test_stacked_watershed_streaming.py`,
+`test_streaming_gaussian.py`, `test_spatial_resampling.py`,
+`test_export_resampling.py`, `test_label_postprocessing.py`,
+`test_gasp_streaming.py` / `tests/functionals/segmentation/test_gasp_streaming.py`,
+and `tests/widgets/test_streaming_display.py` /
+`test_streaming_labels_proofreading.py`.

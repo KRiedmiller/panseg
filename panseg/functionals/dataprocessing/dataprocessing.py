@@ -11,6 +11,8 @@ from skimage.filters import median  # pylint: disable=no-name-in-module
 from skimage.morphology import ball, disk
 from vigra import gaussianSmoothing
 
+from panseg.core.streaming import _propagate_streaming_unet_output
+
 
 def compute_scaling_factor(
     input_voxel_size: tuple[float, float, float],
@@ -380,19 +382,21 @@ def fix_layout(
         np.ndarray: Data in the desired output layout
     """
     if output_layout == "ZYX":
-        return fix_layout_to_ZYX(data, input_layout)
+        result = fix_layout_to_ZYX(data, input_layout)
 
     elif output_layout == "YX":
-        return fix_layout_to_YX(data, input_layout)
+        result = fix_layout_to_YX(data, input_layout)
 
     elif output_layout == "CZYX":
-        return fix_layout_to_CZYX(data, input_layout)
+        result = fix_layout_to_CZYX(data, input_layout)
 
     elif output_layout == "CYX":
-        return fix_layout_to_CYX(data, input_layout)
+        result = fix_layout_to_CYX(data, input_layout)
 
     else:
         raise ValueError(f"Unsupported output layout {output_layout}")
+    _propagate_streaming_unet_output(data, result)
+    return result
 
 
 def normalization_bounds(

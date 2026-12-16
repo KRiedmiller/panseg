@@ -25,8 +25,10 @@ from panseg.core.runtime_resources import (
 from panseg.core.streaming import (
     StreamingUnsupportedError,
     WorkingSet,
+    _mark_streaming_unet_output,
     check_working_set,
     is_streaming,
+    is_streaming_unet_output,
 )
 from panseg.functionals.dataprocessing.spatial_resampling import SpatialResamplePlan
 from panseg.io.adapters import (
@@ -128,6 +130,8 @@ def _inherit_array_runtime_attrs(
                 )
             continue
         setattr(target, name, value)
+    if is_streaming_unet_output(source):
+        _mark_streaming_unet_output(target)
     return target
 
 
@@ -314,6 +318,8 @@ def _stack_arrays(arrays: Sequence[ArrayLike], axis: int) -> ArrayLike:
         ]
         for name in common_names:
             setattr(stacked, name, getattr(arrays[0], name))
+        if arrays and all(is_streaming_unet_output(array) for array in arrays):
+            _mark_streaming_unet_output(stacked)
         return stacked
     return np.stack(arrays, axis=axis)
 

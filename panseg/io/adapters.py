@@ -64,12 +64,29 @@ class DatasetMetadata:
     axis_order: str | None = None
     t_spacing: float | None = None
     t_unit: str = "s"
+    is_label: bool = False
+    label_metadata: Mapping[str, Any] | None = None
+    acquisition_metadata: Mapping[str, Any] | None = None
+    ngff_version: str | None = None
+    multiscale_levels: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "shape", tuple(int(size) for size in self.shape))
         object.__setattr__(self, "dtype", np.dtype(self.dtype))
         if self.axis_order is not None:
             object.__setattr__(self, "axis_order", str(self.axis_order))
+        object.__setattr__(self, "is_label", bool(self.is_label))
+        if self.label_metadata is not None:
+            object.__setattr__(self, "label_metadata", dict(self.label_metadata))
+        if self.acquisition_metadata is not None:
+            object.__setattr__(
+                self, "acquisition_metadata", dict(self.acquisition_metadata)
+            )
+        object.__setattr__(
+            self,
+            "multiscale_levels",
+            tuple(str(level) for level in self.multiscale_levels or ()),
+        )
 
     @property
     def ndim(self) -> int:
@@ -271,7 +288,7 @@ class WriterSpec:
 _READER_EXTENSIONS: dict[str, ReaderSpec] = {}
 _READER_SPECS: dict[str, ReaderSpec] = {}
 _WRITER_SPECS: dict[str, WriterSpec] = {}
-_BUILTIN_MODULES = ("panseg.io.h5",)
+_BUILTIN_MODULES = ("panseg.io.h5", "panseg.io.zarr_streaming")
 _BUILTINS_LOADED = False
 
 

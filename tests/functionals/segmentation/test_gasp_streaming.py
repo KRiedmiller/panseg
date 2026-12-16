@@ -178,6 +178,33 @@ def test_accumulate_retains_counts_boxes_and_ignores_background():
     np.testing.assert_array_equal(features.bbox_upper[label], coords.max(axis=0) + 1)
 
 
+def test_cross_plane_bbox_union_matches_all_label_pixels():
+    shape = (4, 8, 8)
+    superpixels = np.zeros(shape, dtype=np.uint32)
+    superpixels[0, 6:8, 1:3] = 7
+    superpixels[3, 2:4, 5:7] = 7
+    superpixels[1, 4, 4] = 7
+    superpixels[0, 2, 2] = 9
+    superpixels[2, 7, 0] = 9
+    superpixels[3, 0, 7] = 9
+    superpixels[1, 0, 0] = 9
+    boundary = np.zeros(shape, dtype=np.float32)
+
+    features = accumulate_streaming_gasp_rag(boundary, superpixels, collect_bboxes=True)
+    assert features.bbox_lower is not None and features.bbox_upper is not None
+    np.testing.assert_array_equal(features.bbox_lower[7], np.array([0, 2, 1]))
+    np.testing.assert_array_equal(features.bbox_upper[7], np.array([4, 8, 7]))
+    np.testing.assert_array_equal(features.bbox_lower[9], np.array([0, 0, 0]))
+    np.testing.assert_array_equal(features.bbox_upper[9], np.array([4, 8, 8]))
+    for label in (0, 7, 9):
+        coords = np.argwhere(superpixels == label)
+        np.testing.assert_array_equal(features.bbox_lower[label], coords.min(axis=0))
+        np.testing.assert_array_equal(
+            features.bbox_upper[label], coords.max(axis=0) + 1
+        )
+        assert int(features.pixel_counts[label]) == len(coords)
+
+
 @pytest.mark.parametrize("beta", [0.2, 0.5, 0.8])
 @pytest.mark.parametrize("ndim", [2, 3])
 def test_exact_labels_match_eager_on_tie_free_fixtures(ndim, beta):

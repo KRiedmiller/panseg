@@ -641,7 +641,12 @@ def build_lazy_blocks(
             return da.from_delayed(delayed, shape=block_shape, dtype=dtype)
         return [_build(axis + 1, prefix + (bounds,)) for bounds in axis_bounds[axis]]
 
-    return da.block(_build(0, ()))
+    result = da.block(_build(0, ()))
+    # Explicit provenance marker for the streaming source contract: every
+    # block is an independent bounded region read from a seekable backing
+    # store, never a derived lazy expression that recomputes upstream work.
+    result._panseg_seekable_source = "materialized-region-reader"
+    return result
 
 
 def delayed_region_reader(

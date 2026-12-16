@@ -4,7 +4,7 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Literal, Optional, Sequence, TypeGuard
+from typing import Any, Literal, Optional, Self, Sequence, TypeGuard
 from uuid import UUID, uuid4
 
 import dask
@@ -62,10 +62,29 @@ def _is_lazy_array(data) -> TypeGuard[da.Array]:
     return isinstance(data, da.Array)
 
 
+def _inherit_array_runtime_attrs(source: ArrayLike, target: ArrayLike) -> ArrayLike:
+    """Carry non-serialized runtime attributes across derived lazy arrays.
+
+    Runtime resources keep backing stores and staged intermediates alive for
+    lazy graphs; the seekable-source marker states the reader provenance
+    contract. Neither attribute ever enters image properties or serialized
+    workflow metadata.
+    """
+    if not (_is_lazy_array(source) and _is_lazy_array(target)):
+        return target
+    resources = getattr(source, "_panseg_runtime_resources", None)
+    if resources is not None:
+        target._panseg_runtime_resources = list(resources)
+    if hasattr(source, "_panseg_seekable_source"):
+        target._panseg_seekable_source = getattr(source, "_panseg_seekable_source")
+    return target
+
+
 def _moveaxis(data: ArrayLike, source: int, destination: int) -> ArrayLike:
     """Move an axis without computing lazy arrays."""
     if _is_lazy_array(data):
-        return da.moveaxis(data, source, destination)
+        moved = da.moveaxis(data, source, destination)
+        return _inherit_array_runtime_attrs(data, moved)
     return np.moveaxis(data, source, destination)
 
 
@@ -74,7 +93,8 @@ def _take_axis(data: ArrayLike, index: int, axis: int) -> ArrayLike:
     if _is_lazy_array(data):
         key: list[slice | int] = [slice(None)] * data.ndim
         key[axis] = index
-        return data[tuple(key)]
+        selected = data[tuple(key)]
+        return _inherit_array_runtime_attrs(data, selected)
     return np.take(data, index, axis=axis)
 
 
@@ -82,14 +102,29 @@ def _stack_arrays(arrays: Sequence[ArrayLike], axis: int) -> ArrayLike:
     """Stack arrays, keeping Dask-backed data lazy."""
     arrays = list(arrays)
     if any(_is_lazy_array(array) for array in arrays):
-        return da.stack(arrays, axis=axis)
+        stacked = da.stack(arrays, axis=axis)
+        resources = []
+        for array in arrays:
+            for resource in getattr(array, "_panseg_runtime_resources", ()):
+                if not any(resource is seen for seen in resources):
+                    resources.append(resource)
+        if resources:
+            stacked._panseg_runtime_resources = resources
+        if arrays and all(
+            hasattr(array, "_panseg_seekable_source") for array in arrays
+        ):
+            stacked._panseg_seekable_source = getattr(
+                arrays[0], "_panseg_seekable_source"
+            )
+        return stacked
     return np.stack(arrays, axis=axis)
 
 
 def _transpose_array(data: ArrayLike, axes: Sequence[int]) -> ArrayLike:
     """Transpose an array without computing lazy data."""
     if _is_lazy_array(data):
-        return da.transpose(data, axes=tuple(int(axis) for axis in axes))
+        transposed = da.transpose(data, axes=tuple(int(axis) for axis in axes))
+        return _inherit_array_runtime_attrs(data, transposed)
     return np.transpose(data, axes=tuple(int(axis) for axis in axes))
 
 
@@ -99,7 +134,8 @@ def _flip_array(data: ArrayLike, axes: Sequence[int]) -> ArrayLike:
     if not axes:
         return data
     if _is_lazy_array(data):
-        return da.flip(data, axis=axes)
+        flipped = da.flip(data, axis=axes)
+        return _inherit_array_runtime_attrs(data, flipped)
     return np.flip(data, axis=axes)
 
 
@@ -360,6 +396,12 @@ class PanSegImage:
 
         self._data = data
         self._properties = properties
+        # Runtime-only dependent resources (for example a lazy staged
+        # intermediate lease carried by the Dask graph). Never serialized into
+        # image properties, napari metadata or workflow YAML.
+        self._runtime_resources: list[Any] = list(
+            getattr(self._data, "_panseg_runtime_resources", ())
+        )
 
         self._check_labels_have_no_channels()
         self._id = uuid4()
@@ -961,6 +1003,67 @@ class PanSegImage:
     def is_lazy(self) -> bool:
         """Returns True if the image is backed by lazy Dask data."""
         return _is_lazy_array(self._data)
+
+    @property
+    def runtime_resources(self) -> tuple[Any, ...]:
+        """Runtime-only dependent resources attached to this image.
+
+        These are non-serialized resources such as staging leases that must
+        stay alive while the lazy result may still be read. They never enter
+        properties or exported metadata.
+        """
+        return tuple(self._runtime_resources)
+
+    def release_runtime_resources(self) -> None:
+        """Explicitly release runtime resources owned by this lazy result.
+
+        Idempotent. After release, lazy tasks that require a released staged
+        resource refuse further work; callers use this via the context manager
+        ``with result:`` when they are done reading a temporary lazy output.
+        """
+        resources = self._runtime_resources
+        self._runtime_resources = []
+        first_error: BaseException | None = None
+        for resource in resources:
+            release = getattr(resource, "release", None)
+            if not callable(release):
+                continue
+            try:
+                release()
+            except BaseException as error:  # noqa: BLE001 - release remaining
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
+
+    def cancel_runtime_resources(self) -> None:
+        """Explicitly cancel runtime resources owned by this lazy result.
+
+        Like :meth:`release_runtime_resources`, but calls a resource's
+        ``cancel()`` hook when available so staged intermediates are marked
+        cancelled (reads then raise a structured error, never zero labels).
+        """
+        resources = self._runtime_resources
+        self._runtime_resources = []
+        first_error: BaseException | None = None
+        for resource in resources:
+            cancel = getattr(resource, "cancel", None)
+            action = cancel if callable(cancel) else getattr(resource, "release", None)
+            if not callable(action):
+                continue
+            try:
+                action()
+            except BaseException as error:  # noqa: BLE001 - cancel remaining
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.release_runtime_resources()
 
     @property
     def properties(self) -> ImageProperties:

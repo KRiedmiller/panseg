@@ -18,7 +18,42 @@ the shared task dispatch contract:
 * pass 2 maps superpixel planes through the per-timepoint projection lookup
   table into a private seekable staging file, which is only published as a
   lazy output after the whole timepoint succeeded.  Each timepoint owns its
-  lookup and staging; staging files are cleaned up on success and failure.
+  lookup and staging; staging lifetime is tied explicitly to the lazy result
+  through a runtime-only ``ResourceOwner``/``ResourceLease`` (never serialized)
+  with explicit release/cancel, automatic cleanup after all planes were
+  consumed or on failure/cancellation, and a lease finalizer fallback for a
+  dropped lazy output.
+
+Source contract and sequencing
+------------------------------
+
+Streaming GASP accepts NumPy arrays and Dask arrays whose graph is purely
+materialized: either an explicit seekable-source marker (HDF5/Zarr region
+readers and staged outputs set ``_panseg_seekable_source``; reader functions
+can carry ``__panseg_seekable_reader__``), known reader functions (the HDF5
+and Zarr region readers and ticket-25's staged plane reader), or plain
+NumPy-backed blocks combined only by structural slicing/stacking/concatenation
+tasks.  Any other dependency-free delayed closure, such as
+``da.from_delayed(delayed(lambda: recompute()))``, is refused metadata-only
+before reads because it would recompute upstream work per plane.  Arbitrary
+custom Dask readers must opt in through the explicit marker protocol; derived
+blockwise/reduction expressions are always refused.
+
+Sources must additionally provide one bounded XY chunk per plane: for 3D,
+chunk extent 1 along every Z chunk (and along T at task dispatch for a
+timeseries) and a single chunk spanning Y and X; for 2D a single YX chunk.
+Coarse multi-plane chunks are refused structurally before any read because
+Dask would materialize the whole intersecting chunk per plane.
+
+Timepoints are sequenced explicitly: for each timepoint the planes are read
+through a serialized plane-read/barrier chain, and the next timepoint's solve
+task depends on the previous timepoint's last plane barrier.  Thus a
+timepoint's staged file is fully consumed (and automatically released) before
+the next timepoint creates staging, bounding live staging files to one per run
+while computing all timepoints or reading them lazily in order.  A failed
+timepoint aborts only staging states registered in the same timepoint-run
+group; concurrent independent runs keep their handles and never read zeros
+from an aborted stage.
 
 Seams reserved for ticket 33 (post-minsize filtering and composite aio task):
 
@@ -60,7 +95,7 @@ import dask.array as da  # type: ignore[import-not-found]
 import numpy as np
 from elf.segmentation import run_GASP  # type: ignore[import-not-found]
 
-from panseg.core.lifetime import ResourceOwner
+from panseg.core.lifetime import ResourceLease, ResourceOwner
 from panseg.core.streaming import (
     StreamingUnsupportedError,
     WorkingSet,
@@ -75,17 +110,25 @@ logger = logging.getLogger(__name__)
 
 # Conservative host-memory working-unit cost model for streaming GASP.
 #
-# These constants were calibrated with a small prototype (see the ticket-32
-# implementation notes): on synthetic graphs the ELF/bioimage-cpp graph plus
-# GASP solver peaked around ~160 B/node and ~230 B/edge, and the Python-side
-# accumulation dictionary added roughly ~100 B/edge during pass 1.  The
-# constants below deliberately round those measured peaks up so the shared
-# admission check is conservative for graph nodes and edges.  The per-bbox
+# Calibration evidence is recorded in
+# ``tests/streaming/test_gasp_calibration.py`` and the streaming docs:
+# deterministic tracemalloc peaks measured ~62 B/voxel for one plane's edge
+# segmentation scratch, ~83 B/voxel for cross-plane bounding-box union
+# updates, and ~195 B/edge including the Python accumulation dictionaries on
+# all-unique 512x512 labels.  Subprocess RSS measurements of the
+# ELF/bioimage-cpp graph plus GASP solver stayed below the per-node/per-edge
+# constants for synthetic graphs up to 10k nodes/edges.  The constants below
+# deliberately round those measured peaks up so the shared admission check is
+# conservative for graph nodes, edges and the per-plane accumulation scratch
+# allocated before the incremental edge cap can trigger.  The per-node bbox
 # number covers six int64 values per superpixel when ticket 33 requests
-# bounding boxes.
+# bounding boxes; the per-plane bbox number covers the extra sort/coordinate
+# arrays used to update them.
 _GASP_BYTES_PER_NODE = 192
 _GASP_BYTES_PER_EDGE = 320
 _GASP_BBOX_BYTES_PER_NODE = 48
+_GASP_PLANE_BYTES_PER_VOXEL = 128
+_GASP_BBOX_PLANE_BYTES_PER_VOXEL = 96
 
 # Ticket 33 component fill runs the seeded watershed on the bounding box plus
 # a one-voxel halo.  Reuse the watershed per-voxel working-set estimate
@@ -97,12 +140,6 @@ _GASP_COMPONENT_FILL_BYTES_PER_VOXEL = 64
 # construction and pass 2 happen inside one working unit at a time.
 _GASP_SOLVE_LOCK = threading.Lock()
 
-# Private staging files are tracked weakly so a failure in any timepoint of a
-# lazy graph (or a failed staged-plane read) discards all unpublished staged
-# outputs instead of waiting for an uncomputed chunk lease to be collected.
-_ACTIVE_STAGING_LOCK = threading.Lock()
-_ACTIVE_STAGING_HANDLES: weakref.WeakSet[_StagingHandle] | None = None
-
 _STRUCTURAL_TASK_FUNCTIONS = frozenset(
     {
         "getitem",
@@ -113,6 +150,40 @@ _STRUCTURAL_TASK_FUNCTIONS = frozenset(
         "rechunk",
         "rechunk_merge",
         "partition",
+        "transpose",
+        "flip",
+        "swapaxes",
+    }
+)
+# Safe metadata-only Dask layer prefixes allowed alongside MaterializedLayer:
+# axis views, slicing, stacking/concatenation and rechunking never recompute
+# upstream work.  Any other layer (blockwise arithmetic, reductions, custom
+# delayed map_blocks, ...) is refused.
+_STRUCTURAL_LAYER_PREFIXES = frozenset(
+    {
+        "getitem",
+        "getter",
+        "stack",
+        "concatenate",
+        "concatenate_shaped",
+        "rechunk",
+        "rechunk_merge",
+        "partition",
+        "transpose",
+        "flip",
+        "swapaxes",
+    }
+)
+
+# Known dependency-free materialized reader functions.  Ticket-25's staged
+# plane reader and the format adapters' region readers are provenance markers;
+# arbitrary user delayed closures are never accepted just because they have no
+# graph dependencies.
+_KNOWN_MATERIALIZED_READERS = frozenset(
+    {
+        ("panseg.io.h5", "read_h5_region"),
+        ("panseg.io.zarr_streaming", "read_zarr_region"),
+        ("panseg.functionals.segmentation.streaming", "_read_staged_plane_task"),
     }
 )
 
@@ -149,8 +220,16 @@ def gasp_graph_working_set(
     edge_count: int,
     *,
     collect_bboxes: bool = False,
+    plane_shape: tuple[int, int] | None = None,
 ) -> WorkingSet:
-    """Shared host-memory working unit of a streaming GASP graph."""
+    """Shared host-memory working unit of a streaming GASP graph.
+
+    ``plane_shape`` adds the per-plane accumulation/update scratch
+    (masked labels, packed keys, unique/inverse arrays, edge sums/counts and
+    bbox coordinate sorts) allocated before the incremental edge cap can see
+    the graph size.  It is accounted in ``task_scratch`` alongside the node
+    and edge cost model.
+    """
     if isinstance(node_range, bool) or not isinstance(node_range, int):
         raise TypeError("node_range must be an integer")
     if isinstance(edge_count, bool) or not isinstance(edge_count, int):
@@ -160,7 +239,24 @@ def gasp_graph_working_set(
     node_bytes_per_node = _GASP_BYTES_PER_NODE
     if collect_bboxes:
         node_bytes_per_node += _GASP_BBOX_BYTES_PER_NODE
-    task_scratch = node_range * node_bytes_per_node + edge_count * _GASP_BYTES_PER_EDGE
+    plane_bytes_per_voxel = _GASP_PLANE_BYTES_PER_VOXEL
+    if collect_bboxes:
+        plane_bytes_per_voxel += _GASP_BBOX_PLANE_BYTES_PER_VOXEL
+    plane_scratch = 0
+    if plane_shape is not None:
+        if len(plane_shape) != 2:
+            raise ValueError(f"plane_shape must be a (Y, X) shape, got {plane_shape!r}")
+        y_extent, x_extent = (int(plane_shape[0]), int(plane_shape[1]))
+        if y_extent <= 0 or x_extent <= 0:
+            raise ValueError(
+                f"plane_shape must contain positive extents, got {plane_shape!r}"
+            )
+        plane_scratch = y_extent * x_extent * plane_bytes_per_voxel
+    task_scratch = (
+        node_range * node_bytes_per_node
+        + edge_count * _GASP_BYTES_PER_EDGE
+        + plane_scratch
+    )
     return WorkingSet(
         unit_name=(
             "streaming GASP superpixel graph "
@@ -216,6 +312,15 @@ def check_gasp_component_bounding_box(
     return working_set
 
 
+def _is_known_materialized_reader(func: Any) -> bool:
+    raw = getattr(func, "__func__", func)
+    if getattr(raw, "__panseg_seekable_reader__", None):
+        return True
+    module = getattr(raw, "__module__", None)
+    qualname = getattr(raw, "__qualname__", None) or getattr(raw, "__name__", None)
+    return (module, qualname) in _KNOWN_MATERIALIZED_READERS
+
+
 def _validate_materialized_source(
     array: Any,
     role: str,
@@ -229,6 +334,14 @@ def _validate_materialized_source(
     Dask reduction/blockwise/elementwise layers or tasks depending on other
     lazy computations are refused before any pixel read: slicing a plane out
     of such a source would recompute the upstream work on every plane read.
+
+    Provenance is explicit: a dependency-free delayed reader task is accepted
+    only when the array carries the ``_panseg_seekable_source`` contract marker
+    or its reader function carries ``__panseg_seekable_reader__`` / is a known
+    reader function (HDF5/Zarr region readers, ticket-25 staged plane reader).
+    Arbitrary dependency-free delayed closures are refused.  Custom streaming
+    readers must opt in through the marker protocol; derived Dask expressions
+    are never accepted.
     """
     if isinstance(array, np.ndarray):
         return
@@ -249,6 +362,7 @@ def _validate_materialized_source(
         str(name)
         for name, layer in layer_items
         if not isinstance(layer, MaterializedLayer)
+        and str(name).split("-", 1)[0].lower() not in _STRUCTURAL_LAYER_PREFIXES
     ]
     if non_materialized:
         preview = ", ".join(non_materialized[:3])
@@ -267,23 +381,93 @@ def _validate_materialized_source(
             task_name,
             f"{role} lazy source graph could not be inspected metadata-only: {error}",
         ) from error
+
+    marked_seekable = bool(getattr(array, "_panseg_seekable_source", False))
     for key, task in tasks.items():
         func = getattr(task, "func", None)
         if func is None:
             continue
         dependencies = getattr(task, "dependencies", None)
-        if not dependencies:
+        if dependencies:
+            func_name = getattr(func, "__name__", type(func).__name__)
+            if func_name in _STRUCTURAL_TASK_FUNCTIONS:
+                continue
+            raise StreamingUnsupportedError(
+                task_name,
+                f"{role} is not a seekable materialized source: lazy task "
+                f"{func_name!r} for block {key!r} depends on upstream work and "
+                "would recompute it on each plane read; materialize or stage the "
+                "source before streaming GASP",
+            )
+        if marked_seekable or _is_known_materialized_reader(func):
             continue
         func_name = getattr(func, "__name__", type(func).__name__)
-        if func_name in _STRUCTURAL_TASK_FUNCTIONS:
-            continue
         raise StreamingUnsupportedError(
             task_name,
-            f"{role} is not a seekable materialized source: lazy task "
-            f"{func_name!r} for block {key!r} depends on upstream work and "
-            "would recompute it on each plane read; materialize or stage the "
-            "source before streaming GASP",
+            f"{role} is not a seekable materialized source: dependency-free "
+            f"delayed reader task {func_name!r} for block {key!r} has no "
+            "seekable-source marker or known reader provenance; derived "
+            "delayed closures would recompute upstream work on each plane read "
+            "and are refused",
         )
+
+
+def _validate_plane_chunk_alignment(
+    array: Any,
+    role: str,
+    task_name: str,
+    *,
+    layout: str | None = None,
+) -> None:
+    """Metadata-only refusal of chunks that materialize more than one plane."""
+    if not isinstance(array, da.Array):
+        return
+    if layout is not None:
+        axes = str(layout).upper()
+        if len(axes) != array.ndim:
+            axes = None
+    else:
+        axes = None
+    if axes is None:
+        if array.ndim == 2:
+            axes = "YX"
+        elif array.ndim == 3:
+            axes = "ZYX"
+        else:
+            raise StreamingUnsupportedError(
+                task_name,
+                f"streaming GASP supports only YX and ZYX sources for {role}, "
+                f"got shape {tuple(array.shape)}",
+            )
+    chunks = tuple(tuple(int(length) for length in axis) for axis in array.chunks)
+    for axis_index, axis in enumerate(axes):
+        axis_chunks = chunks[axis_index]
+        if not axis_chunks:
+            continue
+        if axis in ("Y", "X"):
+            if len(axis_chunks) != 1:
+                raise StreamingUnsupportedError(
+                    task_name,
+                    f"{role} is not plane-aligned: streaming GASP requires one "
+                    f"chunk spanning the full YX plane, got chunk extents "
+                    f"{axis_chunks} on axis {axis} (chunk shape {tuple(array.chunks)})",
+                )
+        elif axis in ("T", "Z"):
+            if any(length != 1 for length in axis_chunks):
+                raise StreamingUnsupportedError(
+                    task_name,
+                    f"{role} is not plane-aligned: streaming GASP requires "
+                    f"chunk extent 1 along axis {axis} so a plane read never "
+                    f"materializes multiple planes, got chunk extents "
+                    f"{axis_chunks} on axis {axis} (chunk shape "
+                    f"{tuple(array.chunks)})",
+                )
+        else:
+            raise StreamingUnsupportedError(
+                task_name,
+                f"streaming GASP does not support axis {axis!r} in {role} "
+                f"layout {axes!r}",
+            )
 
 
 class _PlaneSource:
@@ -317,6 +501,12 @@ class _PlaneSource:
                 f"streaming GASP supports only YX and ZYX planes for {role}, "
                 f"got shape {tuple(array.shape)}",
             )
+        _validate_plane_chunk_alignment(
+            array,
+            role,
+            task_name,
+            layout="YX" if array.ndim == 2 else "ZYX",
+        )
         self.array = array
         self.role = role
         self.task_name = task_name
@@ -450,12 +640,16 @@ def _check_node_range_budget(
     node_range: int,
     *,
     collect_bboxes: bool,
+    plane_shape: tuple[int, int],
     task_name: str,
     streaming_enabled: bool,
 ) -> int | None:
-    """Check node range after superpixel scan and return the edge cap."""
+    """Check node range and plane scratch, returning the incremental edge cap."""
     node_working_set = gasp_graph_working_set(
-        node_range, 0, collect_bboxes=collect_bboxes
+        node_range,
+        0,
+        collect_bboxes=collect_bboxes,
+        plane_shape=plane_shape,
     )
     if not streaming_enabled:
         return None
@@ -464,8 +658,9 @@ def _check_node_range_budget(
             task_name,
             node_working_set,
             context=(
-                "after superpixel generation before graph or label arrays "
-                f"are allocated (node range {node_range})"
+                "after superpixel generation before graph, label or per-plane "
+                f"scratch arrays are allocated (node range {node_range}, "
+                f"plane shape {plane_shape})"
             ),
         )
         node_bytes = node_working_set.total_bytes
@@ -551,6 +746,7 @@ def _accumulate_from_sources(
     edge_cap = _check_node_range_budget(
         node_range,
         collect_bboxes=collect_bboxes,
+        plane_shape=tuple(int(size) for size in plane_shape),
         task_name=task_name,
         streaming_enabled=streaming_enabled,
     )
@@ -881,39 +1077,128 @@ def _write_projection_staging(
         del staging
 
 
-class _StagingHandle:
-    """Task-private seekable staging file with lease-based cleanup."""
+def _unlink_staging_path(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _close_staging_path(holder: list[Path | None]) -> None:
+    """Release callback: unlink the staging file referenced by ``holder``."""
+    path = holder[0]
+    holder[0] = None
+    _unlink_staging_path(path)
+
+
+class _StagingGroup:
+    """Failure-cleanup scope for one timepoint task run.
+
+    A failure aborts only the unpublished staging states belonging to the
+    failing run/frame token; unrelated concurrent runs keep their handles.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._states: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._aborted = False
+
+    @property
+    def is_aborted(self) -> bool:
+        with self._lock:
+            return self._aborted
+
+    def register(self, state: "_StreamingGaspState") -> None:
+        abort_now = False
+        with self._lock:
+            if self._aborted:
+                abort_now = True
+            else:
+                self._states.add(state)
+        if abort_now:
+            state.abort("discarded after an earlier timepoint failure")
+
+    def abort(self, reason: str) -> None:
+        with self._lock:
+            self._aborted = True
+            states = list(self._states)
+        for state in states:
+            try:
+                state.abort(reason)
+            except Exception:  # pragma: no cover - cleanup must not mask failure
+                logger.debug(
+                    "failed to discard streaming GASP staging after failure",
+                    exc_info=True,
+                )
+
+
+class _StreamingGaspState:
+    """Runtime-only staged output state for one timepoint lazy result.
+
+    The state is created at graph construction so it can be attached to the
+    result's ``_panseg_runtime_resources`` (never serialized) before compute.
+    The staging file path is attached after pass 2 succeeds.  A
+    ``ResourceOwner``/``ResourceLease`` pair owns the file: releasing the
+    result's runtime resource, dropping the lazy output (lease finalizer),
+    failure/cancellation, or consuming all planes unlinks the file.  Reads
+    after release, abort, or full consumption raise a structured error and
+    never return zero labels.
+    """
 
     def __init__(
         self,
-        path: Path,
+        task_name: str,
         shape: tuple[int, ...],
         n_planes: int,
+        group: _StagingGroup,
     ):
-        self.path = Path(path)
-        self.shape = tuple(shape)
+        self.task_name = str(task_name)
+        self.shape = tuple(int(size) for size in shape)
         self.n_planes = int(n_planes)
-        self._lock = threading.Lock()
+        self._group = group
+        self._lock = threading.RLock()
+        self._path_holder: list[Path | None] = [None]
+        self._stage_owner: ResourceOwner | None = None
+        self._stage_lease: ResourceLease | None = None
+        self._released = False
+        self._release_reason: str | None = None
         self._aborted = False
-        self._leases: list[Any] | None = None
-        owner = ResourceOwner(self._unlink)
-        leases: list[Any] = [owner.retain() for _ in range(self.n_planes)]
-        owner.release()
-        self._leases = leases
-        global _ACTIVE_STAGING_HANDLES
-        with _ACTIVE_STAGING_LOCK:
-            if _ACTIVE_STAGING_HANDLES is None:
-                _ACTIVE_STAGING_HANDLES = weakref.WeakSet()
-            _ACTIVE_STAGING_HANDLES.add(self)
+        self._abort_reason: str | None = None
+        self._consumed = False
+        self._remaining_planes = set(range(self.n_planes))
+        with self._lock:
+            self._install_owner_locked()
+        self._group.register(self)
 
-    def _unlink(self) -> None:
-        with _ACTIVE_STAGING_LOCK:
-            if _ACTIVE_STAGING_HANDLES is not None:
-                _ACTIVE_STAGING_HANDLES.discard(self)
-        try:
-            self.path.unlink()
-        except FileNotFoundError:
-            pass
+    def __dask_tokenize__(self):
+        return ("panseg-gasp-timepoint-state", id(self))
+
+    def _install_owner_locked(self) -> None:
+        holder = self._path_holder
+        owner = ResourceOwner(lambda h=holder: _close_staging_path(h))
+        lease = owner.retain()
+        owner.release()
+        self._stage_owner = owner
+        self._stage_lease = lease
+
+    def _unavailable_error_locked(self) -> StreamingUnsupportedError | None:
+        if self._released:
+            reason = self._release_reason or "released"
+            return StreamingUnsupportedError(
+                self.task_name,
+                f"streaming GASP staging was {reason} and cannot be read; "
+                "it must not be exposed as zero labels",
+            )
+        if self._aborted:
+            reason = self._abort_reason or "discarded after a streaming GASP failure"
+            return StreamingUnsupportedError(
+                self.task_name,
+                f"streaming GASP staging was aborted ({reason}) and cannot be "
+                "read; it must not be exposed as zero labels",
+            )
+        return None
 
     @property
     def is_aborted(self) -> bool:
@@ -921,57 +1206,168 @@ class _StagingHandle:
             return self._aborted
 
     @property
-    def plane_shape(self) -> tuple[int, ...]:
-        return self.shape if len(self.shape) == 2 else self.shape[1:]
+    def is_released(self) -> bool:
+        with self._lock:
+            return self._released
+
+    @property
+    def is_permanently_unavailable(self) -> bool:
+        with self._lock:
+            return self._released or self._aborted
+
+    def check_available_for_solve(self) -> None:
+        with self._lock:
+            error = self._unavailable_error_locked()
+        if error is not None:
+            raise error
+
+    def has_active_staging(self) -> bool:
+        with self._lock:
+            return (
+                not self._released
+                and not self._aborted
+                and not self._consumed
+                and self._path_holder[0] is not None
+            )
+
+    def attach_staging_path(self, path: Path) -> None:
+        path = Path(path)
+        with self._lock:
+            error = self._unavailable_error_locked()
+            if error is not None:
+                _unlink_staging_path(path)
+                raise error
+            if self._path_holder[0] is not None and not self._consumed:
+                # Another solve already published active staging; keep it and
+                # discard this duplicate file without touching its path.
+                _unlink_staging_path(path)
+                return
+            self._consumed = False
+            self._remaining_planes = set(range(self.n_planes))
+            if self._stage_lease is None or self._stage_lease.is_released:
+                self._install_owner_locked()
+            self._path_holder[0] = path
 
     def read_plane(self, index: int) -> np.ndarray:
-        if index < 0 or index >= self.n_planes:
-            raise IndexError(f"staging plane {index} out of range")
-        memmap = np.memmap(self.path, mode="r", dtype=np.int64, shape=self.shape)
-        try:
-            if len(self.shape) == 2:
-                result = np.array(memmap, dtype=np.int64, copy=True)
-            else:
-                result = np.array(memmap[index], dtype=np.int64, copy=True)
-        finally:
-            mmap_handle = getattr(memmap, "_mmap", None)
-            if mmap_handle is not None:
-                mmap_handle.close()
-            del memmap
-        return result
+        with self._lock:
+            error = self._unavailable_error_locked()
+            if error is not None:
+                raise error
+            if index < 0 or index >= self.n_planes:
+                raise IndexError(f"staging plane {index} out of range")
+            if self._consumed:
+                raise StreamingUnsupportedError(
+                    self.task_name,
+                    f"streaming GASP staging plane {index} was already consumed; "
+                    "an exhausted staged output must not expose zero labels",
+                )
+            path = self._path_holder[0]
+            if path is None:
+                raise StreamingUnsupportedError(
+                    self.task_name,
+                    "streaming GASP staging is unavailable before the timepoint "
+                    "solve completed",
+                )
+            try:
+                memmap = np.memmap(path, mode="r", dtype=np.int64, shape=self.shape)
+            except FileNotFoundError as error_path:
+                raise StreamingUnsupportedError(
+                    self.task_name,
+                    f"streaming GASP staging file for plane {index} is missing "
+                    "(released, cancelled or failed); it must not be exposed "
+                    "as zero labels",
+                ) from error_path
+            try:
+                if len(self.shape) == 2:
+                    result = np.array(memmap, dtype=np.int64, copy=True)
+                else:
+                    result = np.array(memmap[index], dtype=np.int64, copy=True)
+            finally:
+                mmap_handle = getattr(memmap, "_mmap", None)
+                if mmap_handle is not None:
+                    mmap_handle.close()
+                del memmap
+            return result
 
     def release_plane(self, index: int) -> None:
+        lease: ResourceLease | None = None
         with self._lock:
-            if self._leases is None or index >= len(self._leases):
+            if (
+                self._released
+                or self._aborted
+                or self._consumed
+                or self._path_holder[0] is None
+            ):
                 return
-            lease = self._leases[index]
-            self._leases[index] = None
+            self._remaining_planes.discard(index)
+            if not self._remaining_planes:
+                self._consumed = True
+                lease = self._stage_lease
+                self._stage_lease = None
         if lease is not None:
             lease.release()
 
-    def abort(self) -> None:
+    def release(self, reason: str = "released") -> None:
+        path: Path | None = None
+        lease: ResourceLease | None = None
         with self._lock:
-            self._aborted = True
-            leases = self._leases
-            self._leases = [None] * self.n_planes if leases is not None else None
-        if leases is not None:
-            for lease in leases:
-                if lease is not None:
-                    lease.release()
-        self._unlink()
+            if self._released:
+                return
+            self._released = True
+            self._release_reason = str(reason)
+            lease = self._stage_lease
+            self._stage_lease = None
+            path = self._path_holder[0]
+            self._path_holder[0] = None
+        if lease is not None:
+            lease.release()
+        _unlink_staging_path(path)
+
+    def abort(self, reason: str = "discarded after a streaming GASP failure") -> None:
+        path: Path | None = None
+        lease: ResourceLease | None = None
+        with self._lock:
+            if self._released:
+                return
+            if not self._aborted:
+                self._aborted = True
+                self._abort_reason = str(reason)
+            lease = self._stage_lease
+            self._stage_lease = None
+            path = self._path_holder[0]
+            self._path_holder[0] = None
+        if lease is not None:
+            lease.release()
+        _unlink_staging_path(path)
+
+    def abort_group(self, reason: str) -> None:
+        self._group.abort(reason)
+
+    def cancel(self) -> None:
+        self.release("cancelled")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.release()
 
 
-def _abort_active_staging() -> None:
-    """Discard all currently unpublished private staging files."""
-    with _ACTIVE_STAGING_LOCK:
-        handles = (
-            list(_ACTIVE_STAGING_HANDLES) if _ACTIVE_STAGING_HANDLES is not None else []
-        )
-    for handle in handles:
+def _staging_group_for(timepoint_context: Any) -> _StagingGroup:
+    if timepoint_context is None:
+        return _StagingGroup()
+    groups = getattr(timepoint_context, "staging_groups", None)
+    if groups is None:
+        groups = {}
         try:
-            handle.abort()
-        except Exception:  # pragma: no cover - cleanup must not mask failure
-            logger.debug("failed to discard GASP staging after failure", exc_info=True)
+            setattr(timepoint_context, "staging_groups", groups)
+        except Exception:  # pragma: no cover - defensive for custom contexts
+            return _StagingGroup()
+    group = groups.get("streaming_gasp")
+    if group is None:
+        group = _StagingGroup()
+        groups["streaming_gasp"] = group
+    return group
 
 
 def _solve_timepoint_task(
@@ -983,10 +1379,16 @@ def _solve_timepoint_task(
     task_name: str,
     streaming_enabled: bool,
     out_shape: tuple[int, ...],
+    state: _StreamingGaspState,
     _previous_timepoint: Any = None,
-) -> _StagingHandle:
-    """Run passes 0-2 for one timepoint and publish only on full success."""
+) -> None:
+    """Run passes 0-2 for one timepoint and attach staging only on success."""
+    state.check_available_for_solve()
     with _GASP_SOLVE_LOCK:
+        state.check_available_for_solve()
+        if state.has_active_staging():
+            # A separate lazy compute request reuses the already staged output.
+            return None
         try:
             if post_minsize > 0:
                 raise StreamingUnsupportedError(
@@ -1008,8 +1410,6 @@ def _solve_timepoint_task(
                 task_name=task_name,
             )
             lut, background_value = build_gasp_projection_lut(node_labels, features)
-            out_ndim = len(out_shape)
-            n_planes = 1 if out_ndim == 2 else int(out_shape[0])
             fd, path_string = tempfile.mkstemp(prefix="panseg-gasp-", suffix=".staging")
             os.close(fd)
             staging_path = Path(path_string)
@@ -1024,44 +1424,38 @@ def _solve_timepoint_task(
                 # Ticket 33 seam: before publishing the staged timepoint output,
                 # zero clusters below post_minsize and fill removed components in
                 # this private staging file using features.pixel_counts/bboxes and
-                # RAG edges.  Only after that succeeds do we create the handle.
-                return _StagingHandle(staging_path, out_shape, n_planes)
+                # RAG edges.  Only after that succeeds do we attach the path.
+                state.attach_staging_path(staging_path)
+                return None
             except BaseException:
-                try:
-                    staging_path.unlink()
-                except FileNotFoundError:
-                    pass
+                _unlink_staging_path(staging_path)
                 raise
         except BaseException:
-            _abort_active_staging()
+            if not state.is_permanently_unavailable:
+                state.abort("failed while solving streaming GASP timepoint")
+                state.abort_group("discarded after a streaming GASP timepoint failed")
             raise
 
 
 def _read_staging_plane_task(
-    handle: _StagingHandle,
+    state: _StreamingGaspState,
     index: int,
+    _solve_token: Any = None,
+    _previous_barrier: Any = None,
 ) -> np.ndarray:
     try:
-        if handle.is_aborted:
-            return np.zeros(handle.plane_shape, dtype=np.int64)
-        plane = handle.read_plane(index)
-    except FileNotFoundError:
-        if handle.is_aborted:
-            return np.zeros(handle.plane_shape, dtype=np.int64)
-        handle.abort()
-        _abort_active_staging()
-        raise
+        plane = state.read_plane(index)
     except BaseException:
-        handle.abort()
-        _abort_active_staging()
+        if not state.is_permanently_unavailable:
+            state.abort("failed while reading a staged streaming GASP plane")
+            state.abort_group("discarded after a streaming GASP plane read failed")
         raise
-    finally:
-        handle.release_plane(index)
+    state.release_plane(index)
     return plane
 
 
-def _timepoint_done_token(_handle: _StagingHandle) -> None:
-    """Lightweight dependency token ordering lazy solves of one timepoint run."""
+def _plane_release_token(_previous_barrier: Any, _plane: Any) -> None:
+    """Serialized plane-read/barrier token with no retained pixel payload."""
     return None
 
 
@@ -1081,8 +1475,10 @@ def streaming_gasp(
 
     Returns a lazy Dask array of shape ``YX`` or ``ZYX`` with dtype ``int64``
     when ``post_minsize == 0``.  Constructing the graph performs metadata-only
-    source checks and reads no pixels; computing it runs the bounded plane
-    sweep, solver and staged projection.
+    source/provenance/chunk checks and reads no pixels; computing it runs the
+    bounded plane sweep, solver and staged projection.  The returned array
+    carries runtime-only staging resources via ``_panseg_runtime_resources``
+    (non-serialized) that are inherited by derived ``PanSegImage`` results.
     """
     if streaming_enabled is None:
         streaming_enabled = is_streaming()
@@ -1114,6 +1510,7 @@ def streaming_gasp(
             f"{superpixel_source.shape}",
         )
     out_shape = tuple(superpixel_source.shape)
+    n_planes = 1 if out_ndim == 2 else int(out_shape[0])
     # 'n_threads' is accepted for signature parity with eager GASP; the
     # bioimage-cpp GASP backend ignores it and the plane sweep is sequential.
     del n_threads
@@ -1123,7 +1520,9 @@ def streaming_gasp(
         if timepoint_context is not None
         else None
     )
-    handle_delayed = dask.delayed(_solve_timepoint_task, pure=False)(
+    group = _staging_group_for(timepoint_context)
+    state = _StreamingGaspState(task_name, out_shape, n_planes, group)
+    solve_token = dask.delayed(_solve_timepoint_task, pure=False)(
         superpixel_source,
         boundary_source,
         float(beta),
@@ -1132,26 +1531,34 @@ def streaming_gasp(
         str(task_name),
         bool(streaming_enabled),
         out_shape,
+        state,
         previous_timepoint,
     )
-    if timepoint_context is not None:
-        timepoint_context.previous = dask.delayed(_timepoint_done_token, pure=False)(
-            handle_delayed
-        )
-    if out_ndim == 2:
+    plane_delayed_tasks = []
+    barrier = None
+    for z_index in range(n_planes):
         plane_delayed = dask.delayed(_read_staging_plane_task, pure=False)(
-            handle_delayed, 0
+            state, z_index, solve_token, barrier
         )
-        return da.from_delayed(plane_delayed, shape=out_shape, dtype=np.int64)
-    planes = [
-        da.from_delayed(
-            dask.delayed(_read_staging_plane_task, pure=False)(handle_delayed, z_index),
-            shape=out_shape[1:],
-            dtype=np.int64,
+        plane_delayed_tasks.append(plane_delayed)
+        barrier = dask.delayed(_plane_release_token, pure=False)(barrier, plane_delayed)
+    if timepoint_context is not None:
+        # Order the next timepoint's solve after every plane of this timepoint
+        # has been read and its staging released, bounding live staging to one
+        # file per run without gathering plane payloads into the token task.
+        timepoint_context.previous = barrier
+    if out_ndim == 2:
+        result = da.from_delayed(
+            plane_delayed_tasks[0], shape=out_shape, dtype=np.int64
         )
-        for z_index in range(out_shape[0])
-    ]
-    return da.stack(planes, axis=0)
+    else:
+        planes = [
+            da.from_delayed(plane_delayed, shape=out_shape[1:], dtype=np.int64)
+            for plane_delayed in plane_delayed_tasks
+        ]
+        result = da.stack(planes, axis=0)
+    result._panseg_runtime_resources = [state]
+    return result
 
 
 def check_clustering_segmentation_streaming(
@@ -1159,11 +1566,12 @@ def check_clustering_segmentation_streaming(
 ) -> WorkingSet:
     """Metadata-only streaming capability check for clustering segmentation.
 
-    Validates the requested mode/parameters and materialized source structure
-    before the task body or timepoint wrapper reads pixels.  The real GASP
-    working unit (node range and edge count) is data-dependent and is checked
-    after superpixel generation inside the task; at dispatch we only enforce
-    that even the smallest possible graph can fit the shared budget.
+    Validates the requested mode/parameters, materialized source provenance
+    and plane-aligned chunk geometry before the task body or timepoint wrapper
+    reads pixels.  The real GASP working unit (node range, edge count and
+    per-plane scratch) is data-dependent and is checked after superpixel
+    generation inside the task; at dispatch we enforce the one-node and
+    one-plane scratch lower bound against the shared budget.
     """
     task_name = "clustering_segmentation_task"
     image = kwargs.get("image")
@@ -1203,9 +1611,16 @@ def check_clustering_segmentation_streaming(
             "multichannel images are not supported for clustering segmentation",
         )
     layout = getattr(image, "image_layout", None)
+    layout_value = (
+        str(getattr(layout, "value", layout)).upper() if layout is not None else None
+    )
     spatial = getattr(layout, "spatial_axes", None)
     if spatial is None:
-        spatial = str(layout).replace("T", "").replace("C", "") if layout else None
+        spatial = (
+            layout_value.replace("T", "").replace("C", "")
+            if layout_value is not None
+            else None
+        )
     if spatial not in ("YX", "ZYX"):
         raise StreamingUnsupportedError(
             task_name,
@@ -1235,9 +1650,15 @@ def check_clustering_segmentation_streaming(
     ):
         array = getattr(source_image, "lazy_data", source_image)
         _validate_materialized_source(array, role, task_name)
+        _validate_plane_chunk_alignment(array, role, task_name, layout=layout_value)
+    plane_shape = tuple(int(size) for size in image.shape[-2:])
+    lower_bound = gasp_graph_working_set(1, 0, plane_shape=plane_shape)
     return WorkingSet(
-        unit_name=("streaming GASP superpixel graph lower bound (one superpixel node)"),
-        task_scratch=_GASP_BYTES_PER_NODE,
+        unit_name=(
+            "streaming GASP superpixel graph lower bound (one superpixel node "
+            f"and one {plane_shape[0]}x{plane_shape[1]} plane scratch)"
+        ),
+        task_scratch=lower_bound.total_bytes,
     )
 
 

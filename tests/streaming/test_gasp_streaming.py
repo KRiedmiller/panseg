@@ -1,14 +1,18 @@
 """Task, structural, and refusal tests for streaming GASP (ticket 32)."""
 
+import gc
 import glob
 import os
 import tempfile
 import threading
 import warnings
 
+import dask
 import dask.array as da
+import h5py
 import numpy as np
 import pytest
+import yaml
 
 from panseg.core.image import (
     ImageLayout,
@@ -24,16 +28,26 @@ from panseg.core.streaming import (
 from panseg.functionals.segmentation import gasp
 from panseg.functionals.segmentation import gasp_streaming as gasp_streaming_module
 from panseg.functionals.segmentation.gasp_streaming import (
+    _GASP_BBOX_BYTES_PER_NODE,
+    _GASP_BBOX_PLANE_BYTES_PER_VOXEL,
     _GASP_BYTES_PER_EDGE,
     _GASP_BYTES_PER_NODE,
+    _GASP_PLANE_BYTES_PER_VOXEL,
+    accumulate_streaming_gasp_rag,
     check_gasp_component_bounding_box,
     gasp_component_working_set,
+    gasp_graph_working_set,
     streaming_gasp,
 )
+from panseg.headless.headless import run_headless_workflow
+from panseg.io import h5 as h5_module
+from panseg.io import zarr_streaming as zarr_module
 from panseg.io.voxelsize import VoxelSize
+from panseg.tasks.io_tasks import export_image_task, import_image_task
 from panseg.tasks.segmentation_tasks import clustering_segmentation_task
-from panseg.tasks.workflow_handler import workflow_handler
+from panseg.tasks.workflow_handler import StreamingFrameContext, workflow_handler
 from tests.streaming.lazy_source import SliceLoggedSource
+from tests.streaming.zarr_fixtures import write_ome_zarr_image
 
 
 @pytest.fixture(autouse=True)
@@ -67,9 +81,13 @@ def _make_lazy_image(
     t_spacing=None,
 ):
     data = np.asarray(data)
-    source = SliceLoggedSource(data)
+    # A 2D image is a single XY plane, so a full-plane read is the one bounded
+    # plane request; 3D/4D sources still reject a whole-volume read.
+    source = SliceLoggedSource(data, reject_full_read=data.ndim > 2)
     if chunks is None:
-        chunks = tuple(max(1, size // 2) for size in data.shape)
+        # Plane-aligned: one bounded YX plane chunk and extent 1 on leading
+        # T/Z axes.
+        chunks = tuple(1 for _ in data.shape[:-2]) + tuple(data.shape[-2:])
     array = source.to_dask(chunks=chunks)
     image = PanSegImage(
         array,
@@ -147,7 +165,8 @@ def _assert_bounded_plane_requests(
 ):
     assert source.request_count > 0
     for region in source.requests:
-        assert not _is_full_region(region, shape)
+        if len(shape) > 2:
+            assert not _is_full_region(region, shape)
         assert _request_volume(region) <= max_request_volume
         if len(shape) == 3:
             z_slice = region[0]
@@ -177,7 +196,7 @@ def test_streaming_task_exact_labels_lazy_graph_and_metadata(layout, shape, beta
     rng = np.random.default_rng(31 + int(beta * 10) + len(shape))
     superpixels = _block_labels_2d(shape) if layout == "YX" else _block_labels_3d(shape)
     boundary = rng.random(shape).astype(np.float32)
-    chunks = (4, 4) if layout == "YX" else (1, 4, 4)
+    chunks = (shape[-2], shape[-1]) if layout == "YX" else (1, shape[-2], shape[-1])
     boundary_image, boundary_source = _make_lazy_image(
         boundary, layout, name="boundary", chunks=chunks
     )
@@ -214,13 +233,14 @@ def test_streaming_task_exact_labels_lazy_graph_and_metadata(layout, shape, beta
     np.testing.assert_array_equal(computed, eager)
     assert computed.dtype == np.int64 and eager.dtype == np.int64
 
-    max_volume = 16
+    max_volume = int(np.prod(shape[-2:]))
     _assert_bounded_plane_requests(
         boundary_source, shape, max_request_volume=max_volume
     )
     _assert_bounded_plane_requests(
         superpixel_source, shape, max_request_volume=max_volume
     )
+    result.release_runtime_resources()
     assert _staging_files() == before_staging
 
 
@@ -232,7 +252,7 @@ def test_streaming_task_timeseries_independent_label_spaces():
     superpixels[1] = rng.integers(0, 11, size=(3, 8, 8)).astype(np.int64)
     superpixels[1, :, 0, 0] = -1
     boundary = rng.random(shape).astype(np.float32)
-    chunks = (1, 1, 4, 4)
+    chunks = (1, 1, 8, 8)
     boundary_image, boundary_source = _make_lazy_image(
         boundary,
         "TZYX",
@@ -282,8 +302,9 @@ def test_streaming_task_timeseries_independent_label_spaces():
         )
     np.testing.assert_array_equal(computed, expected)
     assert not np.array_equal(computed[0], computed[1])
-    _assert_bounded_plane_requests(boundary_source, shape, max_request_volume=16)
-    _assert_bounded_plane_requests(superpixel_source, shape, max_request_volume=16)
+    _assert_bounded_plane_requests(boundary_source, shape, max_request_volume=64)
+    _assert_bounded_plane_requests(superpixel_source, shape, max_request_volume=64)
+    result.release_runtime_resources()
     assert _staging_files() == before_staging
 
 
@@ -300,7 +321,7 @@ def test_structural_fixed_xy_plane_while_z_grows_no_full_volume_reads():
         superpixels = np.empty(shape, dtype=np.uint32)
         for z in range(z_count):
             superpixels[z] = base_superpixels + z * 16
-        chunks = (1, 4, 4)
+        chunks = (1, 8, 8)
         boundary_image, boundary_source = _make_lazy_image(
             boundary, "ZYX", name=f"b{z_count}", chunks=chunks
         )
@@ -331,21 +352,22 @@ def test_structural_fixed_xy_plane_while_z_grows_no_full_volume_reads():
         assert sink.total_voxels == int(np.prod(shape))
         assert sink.max_chunk_voxels == int(np.prod(yx_shape))
         _assert_bounded_plane_requests(
-            boundary_source, shape, max_request_volume=16, max_z_extent=1
+            boundary_source, shape, max_request_volume=64, max_z_extent=1
         )
         _assert_bounded_plane_requests(
-            superpixel_source, shape, max_request_volume=16, max_z_extent=1
+            superpixel_source, shape, max_request_volume=64, max_z_extent=1
         )
         max_request_volumes[z_count] = max(
             _request_volume(region) for region in boundary_source.requests
         )
+        result.release_runtime_resources()
         assert _staging_files() == before_staging
         max_superpixel_request = max(
             _request_volume(region) for region in superpixel_source.requests
         )
-        assert max_superpixel_request <= 16
+        assert max_superpixel_request <= 64
 
-    assert max_request_volumes[2] == max_request_volumes[6] == 16
+    assert max_request_volumes[2] == max_request_volumes[6] == 64
 
 
 def test_node_range_refusal_reads_no_boundary_and_cleans_staging(monkeypatch):
@@ -353,7 +375,7 @@ def test_node_range_refusal_reads_no_boundary_and_cleans_staging(monkeypatch):
     shape = (3, 8, 8)
     superpixels = _block_labels_3d(shape)
     boundary = rng.random(shape).astype(np.float32)
-    chunks = (1, 4, 4)
+    chunks = (1, 8, 8)
     _, boundary_source = _make_lazy_image(
         boundary, "ZYX", name="boundary", chunks=chunks
     )
@@ -365,7 +387,7 @@ def test_node_range_refusal_reads_no_boundary_and_cleans_staging(monkeypatch):
         chunks=chunks,
     )
     node_count = int(superpixels.max()) + 1
-    node_cost = node_count * _GASP_BYTES_PER_NODE
+    node_cost = gasp_graph_working_set(node_count, 0, plane_shape=(8, 8)).total_bytes
     monkeypatch.setenv(BUDGET_ENV_VAR, str(node_cost - 1))
     before_staging = _staging_files()
     monkeypatch.setattr(
@@ -393,7 +415,7 @@ def test_node_range_refusal_reads_no_boundary_and_cleans_staging(monkeypatch):
     # Pass 0 may scan superpixels to learn max_label, but must not read the
     # boundary map or allocate graph/label arrays/staging before refusing.
     assert boundary_source.request_count == 0
-    _assert_bounded_plane_requests(superpixel_source, shape, max_request_volume=16)
+    _assert_bounded_plane_requests(superpixel_source, shape, max_request_volume=64)
     assert _staging_files() == before_staging
 
 
@@ -405,14 +427,14 @@ def test_task_dispatch_lower_bound_refusal_zero_reads_and_ticket33_param(
     boundary = rng.random(shape).astype(np.float32)
     superpixels = _block_labels_3d(shape)
     boundary_image, boundary_source = _make_lazy_image(
-        boundary, "ZYX", name="boundary", chunks=(1, 2, 2)
+        boundary, "ZYX", name="boundary", chunks=(1, 4, 4)
     )
     superpixel_image, superpixel_source = _make_lazy_image(
         superpixels,
         "ZYX",
         name="superpixels",
         semantic_type=SemanticType.SEGMENTATION,
-        chunks=(1, 2, 2),
+        chunks=(1, 4, 4),
     )
 
     monkeypatch.setenv(BUDGET_ENV_VAR, str(_GASP_BYTES_PER_NODE - 1))
@@ -448,7 +470,7 @@ def test_edge_cap_refusal_cleans_staging_and_never_projects(monkeypatch):
     shape = (3, 8, 8)
     superpixels = _block_labels_3d(shape)
     boundary = rng.random(shape).astype(np.float32)
-    chunks = (1, 4, 4)
+    chunks = (1, 8, 8)
     _, boundary_source = _make_lazy_image(
         boundary, "ZYX", name="boundary", chunks=chunks
     )
@@ -460,7 +482,7 @@ def test_edge_cap_refusal_cleans_staging_and_never_projects(monkeypatch):
         chunks=chunks,
     )
     node_count = int(superpixels.max()) + 1
-    node_cost = node_count * _GASP_BYTES_PER_NODE
+    node_cost = gasp_graph_working_set(node_count, 0, plane_shape=(8, 8)).total_bytes
     monkeypatch.setenv(BUDGET_ENV_VAR, str(node_cost + 2 * _GASP_BYTES_PER_EDGE))
     staging_calls = []
     monkeypatch.setattr(
@@ -487,8 +509,8 @@ def test_edge_cap_refusal_cleans_staging_and_never_projects(monkeypatch):
     assert staging_calls == []
     assert _staging_files() == before_staging
     # Reads are bounded even on the partial sweep before refusal.
-    _assert_bounded_plane_requests(boundary_source, shape, max_request_volume=16)
-    _assert_bounded_plane_requests(superpixel_source, shape, max_request_volume=16)
+    _assert_bounded_plane_requests(boundary_source, shape, max_request_volume=64)
+    _assert_bounded_plane_requests(superpixel_source, shape, max_request_volume=64)
 
 
 def test_non_seekable_lazy_source_refused_before_reads():
@@ -497,14 +519,14 @@ def test_non_seekable_lazy_source_refused_before_reads():
     boundary = rng.random(shape).astype(np.float32)
     superpixels = _block_labels_3d(shape)
     boundary_image, boundary_source = _make_lazy_image(
-        boundary, "ZYX", name="boundary", chunks=(1, 2, 2)
+        boundary, "ZYX", name="boundary", chunks=(1, 4, 4)
     )
     superpixel_image, superpixel_source = _make_lazy_image(
         superpixels,
         "ZYX",
         name="superpixels",
         semantic_type=SemanticType.SEGMENTATION,
-        chunks=(1, 2, 2),
+        chunks=(1, 4, 4),
     )
     derived_boundary = boundary_image.derive_new(
         boundary_image.lazy_data * 2.0,
@@ -542,20 +564,20 @@ def test_task_refuses_unsupported_modes_params_and_shapes_before_reads():
     boundary = rng.random(shape).astype(np.float32)
     superpixels = _block_labels_3d(shape)
     boundary_image, boundary_source = _make_lazy_image(
-        boundary, "ZYX", name="boundary", chunks=(1, 2, 2)
+        boundary, "ZYX", name="boundary", chunks=(1, 4, 4)
     )
     superpixel_image, superpixel_source = _make_lazy_image(
         superpixels,
         "ZYX",
         name="superpixels",
         semantic_type=SemanticType.SEGMENTATION,
-        chunks=(1, 2, 2),
+        chunks=(1, 4, 4),
     )
     mismatch_image, mismatch_source = _make_lazy_image(
         rng.random((2, 5, 4)).astype(np.float32),
         "ZYX",
         name="mismatch",
-        chunks=(1, 2, 2),
+        chunks=(1, 5, 4),
     )
     cases = [
         (
@@ -641,7 +663,7 @@ def test_timepoint_failure_discards_previous_staging_and_orders_reads(
     superpixels[0] = rng.integers(0, 3, size=(2, 4, 4)).astype(np.uint32)
     superpixels[1] = rng.integers(0, 16, size=(2, 4, 4)).astype(np.uint32)
     boundary = rng.random(shape).astype(np.float32)
-    chunks = (1, 1, 2, 2)
+    chunks = (1, 1, 4, 4)
     boundary_image, boundary_source = _make_lazy_image(
         boundary, "TZYX", name="boundary", chunks=chunks
     )
@@ -652,7 +674,12 @@ def test_timepoint_failure_discards_previous_staging_and_orders_reads(
         semantic_type=SemanticType.SEGMENTATION,
         chunks=chunks,
     )
-    monkeypatch.setenv(BUDGET_ENV_VAR, str(3 * _GASP_BYTES_PER_NODE + 1000))
+    # Timepoint 0 has a 3-node label space and fits with plane scratch;
+    # timepoint 1 has 16 nodes and must refuse after t0 is solved/consumed.
+    monkeypatch.setenv(
+        BUDGET_ENV_VAR,
+        str(gasp_graph_working_set(3, 0, plane_shape=(4, 4)).total_bytes + 1000),
+    )
     before_staging = _staging_files()
     with streaming_mode(True):
         output = clustering_segmentation_task(
@@ -704,3 +731,936 @@ def test_failure_in_pass2_discards_private_staging(monkeypatch):
     with pytest.raises(RuntimeError, match="injected pass-2 failure"):
         output.compute()
     assert _staging_files() == before_staging
+
+
+@pytest.mark.parametrize(
+    "shape,layout,chunks",
+    [
+        ((4, 4, 4), "ZYX", (2, 4, 4)),
+        ((4, 4, 4), "ZYX", (4, 4, 4)),
+        ((8, 8), "YX", (4, 4)),
+    ],
+)
+def test_plane_chunk_alignment_refused_before_reads(shape, layout, chunks):
+    rng = np.random.default_rng(201)
+    boundary = rng.random(shape).astype(np.float32)
+    if layout == "YX":
+        superpixels = _block_labels_2d(shape)
+    else:
+        superpixels = _block_labels_3d(shape)
+    boundary_image, boundary_source = _make_lazy_image(
+        boundary, layout, name="boundary", chunks=chunks
+    )
+    superpixel_image, superpixel_source = _make_lazy_image(
+        superpixels,
+        layout,
+        name="superpixels",
+        semantic_type=SemanticType.SEGMENTATION,
+        chunks=chunks,
+    )
+
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            clustering_segmentation_task(
+                image=boundary_image,
+                over_segmentation=superpixel_image,
+                mode="gasp",
+                beta=0.5,
+                post_min_size=0,
+            )
+    assert "plane-aligned" in exc_info.value.reason
+    assert "chunk" in exc_info.value.reason
+    assert boundary_source.request_count == 0
+    assert superpixel_source.request_count == 0
+
+    with pytest.raises(StreamingUnsupportedError, match="plane-aligned"):
+        streaming_gasp(
+            boundary_image.lazy_data,
+            superpixel_image.lazy_data,
+            beta=0.5,
+            post_minsize=0,
+            streaming_enabled=True,
+        )
+    assert boundary_source.request_count == 0
+    assert superpixel_source.request_count == 0
+
+
+def test_dependency_free_delayed_closure_and_unmarked_reader_refused_before_reads():
+    shape = (2, 4, 4)
+    rng = np.random.default_rng(202)
+    superpixels = _block_labels_3d(shape)
+    boundary = rng.random(shape).astype(np.float32)
+    superpixel_image, superpixel_source = _make_lazy_image(
+        superpixels,
+        "ZYX",
+        name="superpixels",
+        semantic_type=SemanticType.SEGMENTATION,
+        chunks=(1, 4, 4),
+    )
+    whole_reads = []
+
+    def recompute():
+        whole_reads.append("called")
+        return boundary.copy()
+
+    closure_boundary = da.from_delayed(
+        dask.delayed(lambda: recompute())(), shape=shape, dtype=np.float32
+    )
+    closure_image = PanSegImage(
+        closure_boundary, _properties("ZYX", name="closure_boundary")
+    )
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError, match="seekable materialized"):
+            clustering_segmentation_task(
+                image=closure_image,
+                over_segmentation=superpixel_image,
+                mode="gasp",
+                beta=0.5,
+                post_min_size=0,
+            )
+    assert whole_reads == []
+    assert superpixel_source.request_count == 0
+
+    plane_reads = []
+
+    def unmarked_reader(z_index):
+        plane_reads.append(z_index)
+        return np.zeros((4, 4), dtype=np.float32)
+
+    unmarked_array = da.stack(
+        [
+            da.from_delayed(
+                dask.delayed(unmarked_reader)(z_index),
+                shape=(4, 4),
+                dtype=np.float32,
+            )
+            for z_index in range(shape[0])
+        ],
+        axis=0,
+    )
+    unmarked_image = PanSegImage(
+        unmarked_array, _properties("ZYX", name="unmarked_boundary")
+    )
+    with streaming_mode(True):
+        with pytest.raises(
+            StreamingUnsupportedError, match="marker|known reader provenance"
+        ):
+            clustering_segmentation_task(
+                image=unmarked_image,
+                over_segmentation=superpixel_image,
+                mode="gasp",
+                beta=0.5,
+                post_min_size=0,
+            )
+    assert plane_reads == []
+    assert superpixel_source.request_count == 0
+
+
+def test_explicit_seekable_reader_marker_accepted():
+    shape = (2, 4, 4)
+    rng = np.random.default_rng(203)
+    boundary = rng.random(shape).astype(np.float32)
+    superpixels = _block_labels_3d(shape)
+
+    def marked_plane_reader(z_index):
+        return boundary[z_index].copy()
+
+    marked_plane_reader.__panseg_seekable_reader__ = "test-marked-reader"
+    boundary_array = da.stack(
+        [
+            da.from_delayed(
+                dask.delayed(marked_plane_reader)(z_index),
+                shape=(4, 4),
+                dtype=np.float32,
+            )
+            for z_index in range(shape[0])
+        ],
+        axis=0,
+    )
+    output = streaming_gasp(
+        boundary_array,
+        superpixels,
+        beta=0.5,
+        post_minsize=0,
+        streaming_enabled=True,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        computed = np.asarray(output)
+        expected = gasp(boundary, superpixels=superpixels, beta=0.5, post_minsize=0)
+    np.testing.assert_array_equal(computed, expected)
+    for resource in getattr(output, "_panseg_runtime_resources", ()):
+        resource.release()
+
+
+def test_ticket25_staged_plane_reader_contract_accepted():
+    shape = (2, 4, 4)
+    rng = np.random.default_rng(212)
+    boundary = rng.random(shape).astype(np.float32)
+    superpixels = _block_labels_3d(shape)
+
+    def _staged_plane_reader(plane_data, z_index):
+        return plane_data[z_index].copy()
+
+    # Match ticket-25's known staged plane reader provenance (module +
+    # qualname) even though its branch is not merged in this worktree.
+    _staged_plane_reader.__module__ = "panseg.functionals.segmentation.streaming"
+    _staged_plane_reader.__qualname__ = "_read_staged_plane_task"
+
+    boundary_array = da.stack(
+        [
+            da.from_delayed(
+                dask.delayed(_staged_plane_reader)(boundary, z_index),
+                shape=(4, 4),
+                dtype=np.float32,
+            )
+            for z_index in range(shape[0])
+        ],
+        axis=0,
+    )
+    superpixel_array = da.stack(
+        [
+            da.from_delayed(
+                dask.delayed(_staged_plane_reader)(superpixels, z_index),
+                shape=(4, 4),
+                dtype=superpixels.dtype,
+            )
+            for z_index in range(shape[0])
+        ],
+        axis=0,
+    )
+    output = streaming_gasp(
+        boundary_array,
+        superpixel_array,
+        beta=0.5,
+        post_minsize=0,
+        streaming_enabled=True,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        computed = np.asarray(output)
+        expected = gasp(boundary, superpixels=superpixels, beta=0.5, post_minsize=0)
+    np.testing.assert_array_equal(computed, expected)
+    for resource in getattr(output, "_panseg_runtime_resources", ()):
+        resource.release()
+
+
+def _write_h5_dataset(path, key, data, chunks):
+    with h5py.File(path, "a") as h5_file:
+        dataset = h5_file.create_dataset(key, data=np.asarray(data), chunks=chunks)
+        dataset.attrs["axis_order"] = "ZYX"
+        dataset.attrs["element_size_um"] = (1.0, 1.0, 1.0)
+
+
+def _selection_volume(selection, shape):
+    total = 1
+    for entry, extent in zip(selection, shape):
+        if isinstance(entry, slice):
+            start, stop, step = entry.indices(extent)
+            total *= len(range(start, stop, step))
+        else:
+            total *= 1
+    return total
+
+
+def test_hdf5_adapter_plane_aligned_accepted_and_nonaligned_refused(
+    tmp_path, monkeypatch
+):
+    rng = np.random.default_rng(204)
+    shape = (3, 4, 4)
+    boundary = rng.random(shape).astype(np.float32)
+    z, y, x = np.indices(shape)
+    superpixels = (z * 4 + (y // 2) * 2 + x // 2).astype(np.uint32)
+    aligned_path = tmp_path / "aligned.h5"
+    _write_h5_dataset(aligned_path, "boundary", boundary, (1, 4, 4))
+    _write_h5_dataset(aligned_path, "superpixels", superpixels, (1, 4, 4))
+    reads = []
+    original_read = h5_module.read_h5_region
+
+    def spy_read(path, key, selection):
+        reads.append(selection)
+        return original_read(path, key, selection)
+
+    monkeypatch.setattr(h5_module, "read_h5_region", spy_read)
+    with streaming_mode(True):
+        boundary_image = import_image_task(
+            input_path=aligned_path,
+            key="boundary",
+            semantic_type="segmentation",
+            stack_layout="ZYX",
+            image_name="boundary",
+        )
+        superpixel_image = import_image_task(
+            input_path=aligned_path,
+            key="superpixels",
+            semantic_type="segmentation",
+            stack_layout="ZYX",
+            image_name="superpixels",
+        )
+        result = clustering_segmentation_task(
+            image=boundary_image,
+            over_segmentation=superpixel_image,
+            mode="gasp",
+            beta=0.5,
+            post_min_size=0,
+        )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        computed = np.asarray(result.lazy_data)
+        expected = gasp(boundary, superpixels=superpixels, beta=0.5, post_minsize=0)
+    np.testing.assert_array_equal(computed, expected)
+    assert reads
+    for selection in reads:
+        assert _selection_volume(selection, shape) <= 16
+        z_entry = selection[0]
+        if isinstance(z_entry, slice):
+            assert z_entry.stop - z_entry.start <= 1
+    result.release_runtime_resources()
+
+    nonaligned_path = tmp_path / "nonaligned.h5"
+    _write_h5_dataset(nonaligned_path, "boundary", boundary, (2, 4, 4))
+    _write_h5_dataset(nonaligned_path, "superpixels", superpixels, (2, 4, 4))
+    reads.clear()
+    with streaming_mode(True):
+        bad_boundary = import_image_task(
+            input_path=nonaligned_path,
+            key="boundary",
+            semantic_type="segmentation",
+            stack_layout="ZYX",
+            image_name="boundary_bad",
+        )
+        bad_superpixels = import_image_task(
+            input_path=nonaligned_path,
+            key="superpixels",
+            semantic_type="segmentation",
+            stack_layout="ZYX",
+            image_name="superpixels_bad",
+        )
+        with pytest.raises(StreamingUnsupportedError, match="plane-aligned"):
+            clustering_segmentation_task(
+                image=bad_boundary,
+                over_segmentation=bad_superpixels,
+                mode="gasp",
+                beta=0.5,
+                post_min_size=0,
+            )
+    assert reads == []
+
+
+def test_ome_zarr_adapter_plane_aligned_accepted_and_nonaligned_refused(
+    tmp_path, monkeypatch
+):
+    rng = np.random.default_rng(205)
+    shape = (3, 4, 4)
+    boundary = rng.random(shape).astype(np.float32)
+    z, y, x = np.indices(shape)
+    superpixels = (z * 4 + (y // 2) * 2 + x // 2).astype(np.uint32)
+
+    def write_zarr(path, data, chunks):
+        write_ome_zarr_image(
+            path,
+            data,
+            layout="zyx",
+            version="0.5",
+            pixel_size=(1.0, 1.0, 1.0),
+            unit=("um", "um", "um"),
+            chunks=chunks,
+        )
+
+    aligned_boundary = tmp_path / "boundary.ome.zarr"
+    aligned_superpixels = tmp_path / "superpixels.ome.zarr"
+    write_zarr(aligned_boundary, boundary, (1, 4, 4))
+    write_zarr(aligned_superpixels, superpixels, (1, 4, 4))
+    reads = []
+    original_read = zarr_module.read_zarr_region
+
+    def spy_read(path, array_path, selection):
+        reads.append(selection)
+        return original_read(path, array_path, selection)
+
+    monkeypatch.setattr(zarr_module, "read_zarr_region", spy_read)
+    with streaming_mode(True):
+        boundary_image = import_image_task(
+            input_path=aligned_boundary,
+            semantic_type="segmentation",
+            stack_layout="ZYX",
+            image_name="boundary",
+        )
+        superpixel_image = import_image_task(
+            input_path=aligned_superpixels,
+            semantic_type="segmentation",
+            stack_layout="ZYX",
+            image_name="superpixels",
+        )
+        result = clustering_segmentation_task(
+            image=boundary_image,
+            over_segmentation=superpixel_image,
+            mode="gasp",
+            beta=0.5,
+            post_min_size=0,
+        )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        computed = np.asarray(result.lazy_data)
+        expected = gasp(boundary, superpixels=superpixels, beta=0.5, post_minsize=0)
+    np.testing.assert_array_equal(computed, expected)
+    assert reads
+    for selection in reads:
+        assert _selection_volume(selection, shape) <= 16
+        z_entry = selection[0]
+        if isinstance(z_entry, slice):
+            assert z_entry.stop - z_entry.start <= 1
+    result.release_runtime_resources()
+
+    nonaligned_boundary = tmp_path / "boundary_bad.ome.zarr"
+    nonaligned_superpixels = tmp_path / "superpixels_bad.ome.zarr"
+    write_zarr(nonaligned_boundary, boundary, (2, 4, 4))
+    write_zarr(nonaligned_superpixels, superpixels, (2, 4, 4))
+    reads.clear()
+    with streaming_mode(True):
+        bad_boundary = import_image_task(
+            input_path=nonaligned_boundary,
+            semantic_type="segmentation",
+            stack_layout="ZYX",
+            image_name="boundary_bad",
+        )
+        bad_superpixels = import_image_task(
+            input_path=nonaligned_superpixels,
+            semantic_type="segmentation",
+            stack_layout="ZYX",
+            image_name="superpixels_bad",
+        )
+        with pytest.raises(StreamingUnsupportedError, match="plane-aligned"):
+            clustering_segmentation_task(
+                image=bad_boundary,
+                over_segmentation=bad_superpixels,
+                mode="gasp",
+                beta=0.5,
+                post_min_size=0,
+            )
+    assert reads == []
+
+
+def _make_result_images(shape=(3, 8, 8), *, rng=None):
+    rng = rng or np.random.default_rng(206)
+    boundary = rng.random(shape).astype(np.float32)
+    superpixels = _block_labels_3d(shape)
+    boundary_image, boundary_source = _make_lazy_image(
+        boundary, "ZYX", name="boundary", chunks=(1, shape[-2], shape[-1])
+    )
+    superpixel_image, superpixel_source = _make_lazy_image(
+        superpixels,
+        "ZYX",
+        name="superpixels",
+        semantic_type=SemanticType.SEGMENTATION,
+        chunks=(1, shape[-2], shape[-1]),
+    )
+    return boundary_image, superpixel_image, boundary_source, superpixel_source
+
+
+def test_partial_compute_release_and_cancel_cleanup():
+    boundary_image, superpixel_image, boundary_source, superpixel_source = (
+        _make_result_images()
+    )
+    before = _staging_files()
+    with streaming_mode(True):
+        result = clustering_segmentation_task(
+            image=boundary_image,
+            over_segmentation=superpixel_image,
+            mode="gasp",
+            beta=0.5,
+            post_min_size=0,
+        )
+    assert result.runtime_resources
+    assert "runtime_resources" not in result.properties.model_dump()
+    result.lazy_data[0].compute(scheduler="single-threaded")
+    active = _staging_files() - before
+    assert len(active) == 1
+    result.release_runtime_resources()
+    result.release_runtime_resources()
+    assert _staging_files() == before
+    boundary_requests = boundary_source.request_count
+    superpixel_requests = superpixel_source.request_count
+    with pytest.raises(StreamingUnsupportedError, match="released"):
+        result.lazy_data[1].compute(scheduler="single-threaded")
+    assert boundary_source.request_count == boundary_requests
+    assert superpixel_source.request_count == superpixel_requests
+
+    with streaming_mode(True):
+        cancelled = clustering_segmentation_task(
+            image=boundary_image,
+            over_segmentation=superpixel_image,
+            mode="gasp",
+            beta=0.5,
+            post_min_size=0,
+        )
+    cancelled.lazy_data[0].compute(scheduler="single-threaded")
+    active = _staging_files() - before
+    assert len(active) == 1
+    for resource in cancelled.runtime_resources:
+        resource.cancel()
+    assert _staging_files() == before
+    with pytest.raises(StreamingUnsupportedError, match="cancelled"):
+        cancelled.lazy_data[1].compute(scheduler="single-threaded")
+    cancelled.release_runtime_resources()
+
+
+def test_partial_compute_dropped_output_and_gc_cleanup():
+    boundary_image, superpixel_image, _, _ = _make_result_images()
+    boundary = boundary_image.lazy_data
+    superpixels = superpixel_image.lazy_data
+    before = _staging_files()
+
+    def produce_image_and_drop():
+        with streaming_mode(True):
+            result = clustering_segmentation_task(
+                image=boundary_image,
+                over_segmentation=superpixel_image,
+                mode="gasp",
+                beta=0.5,
+                post_min_size=0,
+            )
+        result.lazy_data[0].compute(scheduler="single-threaded")
+        assert len(_staging_files() - before) == 1
+
+    def produce_array_and_drop():
+        output = streaming_gasp(
+            boundary,
+            superpixels,
+            beta=0.5,
+            post_minsize=0,
+            streaming_enabled=True,
+        )
+        output[0].compute(scheduler="single-threaded")
+        assert len(_staging_files() - before) == 1
+
+    produce_image_and_drop()
+    gc.collect()
+    gc.collect()
+    assert _staging_files() == before
+    produce_array_and_drop()
+    gc.collect()
+    gc.collect()
+    assert _staging_files() == before
+
+
+def test_projection_cancellation_cleans_staging_and_aborts_state(monkeypatch):
+    class _Cancelled(BaseException):
+        pass
+
+    boundary_image, superpixel_image, _, _ = _make_result_images()
+    before = _staging_files()
+
+    def cancel_write(*args, **kwargs):
+        raise _Cancelled()
+
+    monkeypatch.setattr(
+        gasp_streaming_module, "_write_projection_staging", cancel_write
+    )
+    output = streaming_gasp(
+        boundary_image.lazy_data,
+        superpixel_image.lazy_data,
+        beta=0.5,
+        post_minsize=0,
+        streaming_enabled=True,
+    )
+    with pytest.raises(_Cancelled):
+        output.compute(scheduler="single-threaded")
+    assert _staging_files() == before
+    state = getattr(output, "_panseg_runtime_resources")[0]
+    assert state.is_aborted
+    with pytest.raises(StreamingUnsupportedError, match="aborted"):
+        output.compute(scheduler="single-threaded")
+
+
+def test_plane_read_cancellation_cleans_staging_and_never_returns_zeros(monkeypatch):
+    class _Cancelled(BaseException):
+        pass
+
+    boundary_image, superpixel_image, _, _ = _make_result_images()
+    before = _staging_files()
+    with streaming_mode(True):
+        result = clustering_segmentation_task(
+            image=boundary_image,
+            over_segmentation=superpixel_image,
+            mode="gasp",
+            beta=0.5,
+            post_min_size=0,
+        )
+    result.lazy_data[0].compute(scheduler="single-threaded")
+    assert len(_staging_files() - before) == 1
+    state = result.runtime_resources[0]
+    original_read = state.read_plane
+
+    def cancel_index_one(index):
+        if index == 1:
+            raise _Cancelled()
+        return original_read(index)
+
+    monkeypatch.setattr(state, "read_plane", cancel_index_one)
+    with pytest.raises(_Cancelled):
+        result.lazy_data[1].compute(scheduler="single-threaded")
+    assert _staging_files() == before
+    assert state.is_aborted
+    with pytest.raises(StreamingUnsupportedError, match="aborted"):
+        result.lazy_data[2].compute(scheduler="single-threaded")
+    result.release_runtime_resources()
+
+
+def test_concurrent_failure_isolation_keeps_unrelated_run_valid():
+    rng = np.random.default_rng(207)
+    shape = (3, 8, 8)
+    boundary = rng.random(shape).astype(np.float32)
+    superpixels = _block_labels_3d(shape)
+    before = _staging_files()
+
+    output_a = streaming_gasp(
+        boundary,
+        superpixels,
+        beta=0.5,
+        post_minsize=0,
+        streaming_enabled=True,
+    )
+    output_a[0].compute(scheduler="single-threaded")
+    state_a = getattr(output_a, "_panseg_runtime_resources")[0]
+    assert state_a.has_active_staging()
+    assert len(_staging_files() - before) == 1
+
+    invalid_superpixels = superpixels.astype(np.int64).copy()
+    invalid_superpixels[0, 0, 0] = -5
+    output_b = streaming_gasp(
+        boundary,
+        invalid_superpixels,
+        beta=0.5,
+        post_minsize=0,
+        streaming_enabled=True,
+    )
+    errors = []
+    a_results = []
+
+    def run_failing_b():
+        try:
+            output_b.compute(scheduler="single-threaded")
+        except BaseException as error:  # noqa: BLE001 - test records the error
+            errors.append(error)
+
+    def finish_valid_a():
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                a_results.append(np.asarray(output_a))
+        except BaseException as error:  # noqa: BLE001 - test records the error
+            errors.append(error)
+
+    thread_b = threading.Thread(target=run_failing_b)
+    thread_a = threading.Thread(target=finish_valid_a)
+    thread_a.start()
+    thread_b.start()
+    thread_a.join(timeout=30)
+    thread_b.join(timeout=30)
+    assert not thread_a.is_alive() and not thread_b.is_alive()
+    assert len(errors) == 1
+    assert isinstance(errors[0], ValueError)
+    assert len(a_results) == 1
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        expected = gasp(boundary, superpixels=superpixels, beta=0.5, post_minsize=0)
+    np.testing.assert_array_equal(a_results[0], expected)
+    assert not state_a.has_active_staging()
+    assert _staging_files() == before
+
+
+def test_aborted_sibling_staging_read_raises_not_zeros():
+    rng = np.random.default_rng(208)
+    shape = (3, 8, 8)
+    boundary = rng.random(shape).astype(np.float32)
+    superpixels = _block_labels_3d(shape)
+    before = _staging_files()
+    context = StreamingFrameContext()
+    output_valid = streaming_gasp(
+        boundary,
+        superpixels,
+        beta=0.5,
+        post_minsize=0,
+        streaming_enabled=True,
+        timepoint_context=context,
+    )
+    output_valid[0].compute(scheduler="single-threaded")
+    state_valid = getattr(output_valid, "_panseg_runtime_resources")[0]
+    assert state_valid.has_active_staging()
+    assert len(_staging_files() - before) == 1
+
+    # Same-run failure group without the ordering barrier: failure of the
+    # sibling must abort the active state and reads must raise, not return
+    # zero labels.
+    context.previous = None
+    invalid_superpixels = superpixels.astype(np.int64).copy()
+    invalid_superpixels[0, 0, 0] = -5
+    output_failing = streaming_gasp(
+        boundary,
+        invalid_superpixels,
+        beta=0.5,
+        post_minsize=0,
+        streaming_enabled=True,
+        timepoint_context=context,
+    )
+    with pytest.raises(ValueError):
+        output_failing.compute(scheduler="single-threaded")
+    assert state_valid.is_aborted
+    assert not state_valid.has_active_staging()
+    assert _staging_files() == before
+    with pytest.raises(StreamingUnsupportedError, match="aborted"):
+        output_valid[1].compute(scheduler="single-threaded")
+
+
+def test_multi_timepoint_staging_file_count_and_disk_bound(tmp_path, monkeypatch):
+    rng = np.random.default_rng(209)
+    shape = (4, 2, 4, 4)
+    superpixels = rng.integers(0, 5, size=shape).astype(np.uint32)
+    boundary = rng.random(shape).astype(np.float32)
+    chunks = (1, 1, 4, 4)
+    boundary_image, _ = _make_lazy_image(
+        boundary, "TZYX", name="boundary_t", chunks=chunks
+    )
+    superpixel_image, _ = _make_lazy_image(
+        superpixels,
+        "TZYX",
+        name="superpixels_t",
+        semantic_type=SemanticType.SEGMENTATION,
+        chunks=chunks,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        expected = np.stack(
+            [
+                gasp(
+                    boundary[t],
+                    superpixels=superpixels[t],
+                    beta=0.5,
+                    post_minsize=0,
+                )
+                for t in range(shape[0])
+            ]
+        )
+
+    before = _staging_files()
+    real_mkstemp = tempfile.mkstemp
+    real_write = gasp_streaming_module._write_projection_staging
+    created = set()
+    max_live = [0]
+    max_file_size = [0]
+
+    def recording_mkstemp(*args, **kwargs):
+        fd, path = real_mkstemp(*args, **kwargs)
+        created.add(path)
+        for live_path in list(created):
+            if not os.path.exists(live_path):
+                created.discard(live_path)
+        max_live[0] = max(max_live[0], len(created))
+        return fd, path
+
+    def recording_write(superpixel_source, out_shape, lut, background_value, path):
+        result = real_write(superpixel_source, out_shape, lut, background_value, path)
+        if os.path.exists(path):
+            max_file_size[0] = max(max_file_size[0], os.path.getsize(path))
+        return result
+
+    monkeypatch.setattr(gasp_streaming_module.tempfile, "mkstemp", recording_mkstemp)
+    monkeypatch.setattr(
+        gasp_streaming_module, "_write_projection_staging", recording_write
+    )
+
+    with streaming_mode(True):
+        result = clustering_segmentation_task(
+            image=boundary_image,
+            over_segmentation=superpixel_image,
+            mode="gasp",
+            beta=0.5,
+            post_min_size=0,
+        )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        computed = np.asarray(result.lazy_data)
+    np.testing.assert_array_equal(computed, expected)
+    assert max_live[0] == 1
+    assert (
+        max_file_size[0] <= shape[1] * shape[2] * shape[3] * np.dtype(np.int64).itemsize
+    )
+    assert _staging_files() == before
+    result.release_runtime_resources()
+
+    # Lazy timepoint independence/ordering: each timepoint can be requested
+    # separately without deadlock, still with bounded staging files.
+    max_live[0] = 0
+    max_file_size[0] = 0
+    with streaming_mode(True):
+        result_separate = clustering_segmentation_task(
+            image=boundary_image,
+            over_segmentation=superpixel_image,
+            mode="gasp",
+            beta=0.5,
+            post_min_size=0,
+        )
+    for t_index in range(shape[0]):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            computed_t = np.asarray(result_separate.lazy_data[t_index])
+        np.testing.assert_array_equal(computed_t, expected[t_index])
+    assert max_live[0] == 1
+    assert (
+        max_file_size[0] <= shape[1] * shape[2] * shape[3] * np.dtype(np.int64).itemsize
+    )
+    result_separate.release_runtime_resources()
+    assert _staging_files() == before
+
+
+def test_plane_and_bbox_scratch_working_set_and_seam_refusal(monkeypatch):
+    plane_shape = (8, 8)
+    plane_voxels = int(np.prod(plane_shape))
+    base = gasp_graph_working_set(5, 3).total_bytes
+    with_plane = gasp_graph_working_set(5, 3, plane_shape=plane_shape).total_bytes
+    assert with_plane == base + plane_voxels * _GASP_PLANE_BYTES_PER_VOXEL
+    with_bboxes = gasp_graph_working_set(
+        5, 3, collect_bboxes=True, plane_shape=plane_shape
+    ).total_bytes
+    assert with_bboxes == (
+        base
+        + plane_voxels
+        * (_GASP_PLANE_BYTES_PER_VOXEL + _GASP_BBOX_PLANE_BYTES_PER_VOXEL)
+        + 5 * _GASP_BBOX_BYTES_PER_NODE
+    )
+
+    rng = np.random.default_rng(210)
+    shape = (2, 8, 8)
+    boundary = rng.random(shape).astype(np.float32)
+    superpixels = _block_labels_3d(shape)
+    boundary_image, boundary_source = _make_lazy_image(
+        boundary, "ZYX", name="boundary", chunks=(1, 8, 8)
+    )
+    superpixel_image, superpixel_source = _make_lazy_image(
+        superpixels,
+        "ZYX",
+        name="superpixels",
+        semantic_type=SemanticType.SEGMENTATION,
+        chunks=(1, 8, 8),
+    )
+    node_count = int(superpixels.max()) + 1
+    base_budget = gasp_graph_working_set(
+        node_count, 0, plane_shape=plane_shape
+    ).total_bytes
+    bbox_budget = gasp_graph_working_set(
+        node_count, 0, collect_bboxes=True, plane_shape=plane_shape
+    ).total_bytes
+    assert bbox_budget > base_budget
+    monkeypatch.setenv(BUDGET_ENV_VAR, str(base_budget))
+
+    bbox_calls = []
+    monkeypatch.setattr(
+        gasp_streaming_module,
+        "_update_bboxes",
+        lambda *args, **kwargs: bbox_calls.append(args),
+    )
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        accumulate_streaming_gasp_rag(
+            boundary_image.lazy_data,
+            superpixel_image.lazy_data,
+            collect_bboxes=True,
+            streaming_enabled=True,
+        )
+    assert "budget" in exc_info.value.reason
+    assert "plane shape" in exc_info.value.reason
+    assert bbox_calls == []
+    assert boundary_source.request_count == 0
+    _assert_bounded_plane_requests(superpixel_source, shape, max_request_volume=64)
+
+
+def test_headless_streaming_gasp_workflow_dispatch(tmp_path, monkeypatch):
+    rng = np.random.default_rng(211)
+    shape = (2, 4, 4)
+    boundary = rng.random(shape).astype(np.float32)
+    superpixels = _block_labels_3d(shape)
+    input_path = tmp_path / "input.h5"
+    _write_h5_dataset(input_path, "boundary", boundary, (1, 4, 4))
+    _write_h5_dataset(input_path, "superpixels", superpixels, (1, 4, 4))
+
+    workflow_handler.clean_dag()
+    with streaming_mode(False):
+        boundary_image = import_image_task(
+            input_path=input_path,
+            key="boundary",
+            semantic_type="segmentation",
+            stack_layout="ZYX",
+            image_name="boundary",
+        )
+        superpixel_image = import_image_task(
+            input_path=input_path,
+            key="superpixels",
+            semantic_type="segmentation",
+            stack_layout="ZYX",
+            image_name="superpixels",
+        )
+        segmentation = clustering_segmentation_task(
+            image=boundary_image,
+            over_segmentation=superpixel_image,
+            mode="gasp",
+            beta=0.5,
+            post_min_size=0,
+        )
+        export_image_task(
+            image=segmentation,
+            export_directory=tmp_path / "expected",
+            name_pattern="result",
+            key="result",
+            scale_to_origin=False,
+            export_format="h5",
+            data_type="uint16",
+        )
+    workflow_handler.set_streaming(True)
+    workflow_path = tmp_path / "workflow.yaml"
+    workflow_handler.save_to_yaml(workflow_path)
+    config = yaml.safe_load(workflow_path.read_text())
+    assert config["streaming"] is True
+    output_dir = tmp_path / "streamed"
+    inputs = {}
+    for key in config["infos"]["inputs_schema"]:
+        if key.startswith("input_path"):
+            inputs[key] = str(input_path)
+        elif key.startswith("export_directory"):
+            inputs[key] = str(output_dir)
+        elif key.startswith("name_pattern"):
+            inputs[key] = "result"
+        else:  # pragma: no cover - workflow schema assertion
+            raise AssertionError(f"unexpected workflow input {key}")
+    config["inputs"] = inputs
+    workflow_path.write_text(yaml.safe_dump(config))
+
+    calls = []
+    from panseg.tasks import segmentation_tasks as segmentation_tasks_module
+
+    original_streaming_gasp = segmentation_tasks_module.streaming_gasp
+
+    def spy_streaming_gasp(*args, **kwargs):
+        calls.append(kwargs.get("task_name"))
+        return original_streaming_gasp(*args, **kwargs)
+
+    monkeypatch.setattr(segmentation_tasks_module, "streaming_gasp", spy_streaming_gasp)
+    before_staging = _staging_files()
+    run_headless_workflow(workflow_path)
+    assert calls == ["clustering_segmentation_task"]
+    gc.collect()
+    gc.collect()
+    assert _staging_files() == before_staging
+
+    output_path = output_dir / "result.h5"
+    assert output_path.exists()
+    with (
+        h5py.File(tmp_path / "expected" / "result.h5", "r") as expected_file,
+        h5py.File(output_path, "r") as output_file,
+    ):
+        expected_data = expected_file["result"][...]
+        output_data = output_file["result"][...]
+        np.testing.assert_array_equal(output_data, expected_data)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            eager = gasp(boundary, superpixels=superpixels, beta=0.5, post_minsize=0)
+        np.testing.assert_array_equal(output_data, eager.astype(np.uint16))

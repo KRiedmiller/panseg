@@ -138,4 +138,12 @@ class SliceLoggedSource:
                 for bounds in axis_blocks[axis]
             ]
 
-        return da.block(build_blocks(0, ()))
+        result = da.block(build_blocks(0, ()))
+        result._panseg_seekable_source = "slice-logged-test-source"
+        return result
+
+
+# Explicit seekable-reader marker protocol consumed by streaming GASP's
+# source validation. Generalized test helper slices keep this marker on the
+# bound method function object.
+SliceLoggedSource.read.__panseg_seekable_reader__ = "slice-logged-test-source"

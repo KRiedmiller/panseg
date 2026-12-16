@@ -31,3 +31,54 @@ be changed per run. The budget is an admission policy for declared working units
 (decoded input, halos, rechunking, task scratch, output buffers, browsing cache
 and displayed data), not an operating-system RSS limit. GPU/accelerator
 admission is tracked separately from this host budget.
+
+## Streaming GASP sources and staging
+
+Streaming GASP (`clustering_segmentation_task`, `mode="gasp"`,
+`post_min_size=0`) requires materialized, plane-aligned sources for the boundary
+probability map and the superpixel layer:
+
+- A Dask source must be made of materialized region-reader blocks plus
+  metadata-only structural layers (slicing, stacking/concatenation, transpose,
+  rechunk). Streaming import adapters (HDF5, OME-Zarr) and the streaming
+  stacked watershed stage mark their lazy output with the seekable-source
+  contract. Custom readers must opt in through the explicit marker protocol:
+  set `_panseg_seekable_source` on the lazy array, or
+  `__panseg_seekable_reader__` on the top-level region-reader function.
+  Dependency-free delayed closures without that provenance (for example
+  `dask.array.from_delayed(dask.delayed(lambda: recompute()))`) and derived
+  blockwise/reduction expressions are refused before any read because they
+  would recompute upstream work per plane. The validation inspects metadata
+  and the lazy graph only; it cannot prove that an opted-in custom reader is
+  efficient, so reader authors must keep region reads bounded.
+- Chunks must be plane aligned: chunk extent 1 along every `Z` chunk for 3D
+  (and along `T` at task dispatch for a timeseries), with one chunk spanning
+  the full `YX` plane; 2D `YX` input is a single chunk. Coarser multi-plane
+  chunks are refused structurally before any read because Dask would
+  materialize the whole intersecting chunk for each plane read.
+
+Staging lifetime is tied to the lazy result: each timepoint's private staging
+file has a non-serialized `ResourceOwner`/`ResourceLease` attached to the
+result image's `runtime_resources`, is released automatically after all of its
+planes were consumed or on failure/cancellation, and is removed by explicit
+`release_runtime_resources()`/`with result:` or when the lazy result is dropped
+and garbage collected. Reading a released, cancelled, aborted or exhausted
+staging state raises a structured refusal; it never returns zero labels.
+Timepoints are solved and projected in increasing order: the next timepoint's
+solve task depends on the previous timepoint's serialized plane-read barriers,
+so its staging is released before the next timepoint creates staging (at most
+one live staging file per run) while lazy per-timepoint outputs preserve their
+independent label spaces and can be computed separately without deadlock. A
+failed timepoint aborts only staging states in its own timepoint-run group;
+concurrent independent runs keep their staged outputs intact.
+
+The GASP admission model charges the superpixel node range, edge count and the
+per-plane accumulation scratch (edge-deduplication arrays and, for ticket 33,
+cross-plane bounding-box sort/coordinate arrays). Calibration evidence lives in
+`tests/streaming/test_gasp_calibration.py`: deterministic `tracemalloc` peaks
+of about 62 B/voxel for plane edge scratch, 83 B/voxel for bounding-box union
+updates, and 195 B/edge including Python accumulation dictionaries, plus
+subprocess RSS checks of the ELF graph and GASP solver below 192 B/node and
+320 B/edge. The declared constants (192 B/node, 320 B/edge, 128 B/voxel plane
+scratch, plus 48 B/node and 96 B/voxel when collecting bounding boxes) round
+those measurements up.

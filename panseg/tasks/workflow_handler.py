@@ -3,7 +3,7 @@ import logging
 import sys
 from collections.abc import Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from functools import wraps
@@ -56,9 +56,12 @@ class StreamingFrameContext:
 
     Frame bodies still return lazy graphs, but can share ordering/cleanup
     tokens across the sequential timepoints of one ``@timepoint_map`` run.
+    ``staging_groups`` holds runtime-only failure-cleanup groups per streaming
+    algorithm so a failure aborts only unpublished staging of that run.
     """
 
     previous: Any = None
+    staging_groups: dict[str, Any] = field(default_factory=dict)
 
 
 _streaming_frame_context: ContextVar[StreamingFrameContext | None] = ContextVar(

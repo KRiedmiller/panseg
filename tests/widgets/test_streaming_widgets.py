@@ -1,12 +1,17 @@
+import uuid
+
+import dask.array as da
 import h5py
 import numpy as np
 import pytest
+from napari.layers import Image
 from napari.utils.notifications import (
     ErrorNotification,
     NotificationSeverity,
     notification_manager,
 )
 
+from panseg.core.image import SemanticType
 from panseg.core.streaming import (
     ExecutionMode,
     StreamingUnsupportedError,
@@ -269,6 +274,57 @@ def test_output_merge_streaming_refusal_is_presented(
     error = presenter.call_args.args[0]
     assert isinstance(error, StreamingUnsupportedError)
     assert error.task_name == "merge_channels_task"
+
+
+def _lazy_raw_layer(name: str, data: np.ndarray) -> Image:
+    voxel_size = (1.0, 1.0, 1.0)
+    metadata = {
+        "semantic_type": SemanticType.RAW,
+        "voxel_size": {"voxels_size": voxel_size, "unit": "um"},
+        "original_voxel_size": {"voxels_size": voxel_size, "unit": "um"},
+        "image_layout": "ZYX",
+        "id": uuid.uuid4(),
+    }
+    array = da.from_array(data, chunks=(2, 2, 2))
+    return Image(array, metadata=metadata, name=name)
+
+
+def test_output_merge_streaming_compatible_lazy_layers_succeeds(
+    output_tab, mocker, tmp_path
+):
+    presenter = mocker.patch(
+        "panseg.viewer_napari.widgets.output.present_streaming_refusal"
+    )
+    first_data = np.arange(4 * 4 * 4, dtype=np.float32).reshape(4, 4, 4)
+    second_data = first_data + 100.0
+    first = _lazy_raw_layer("lazy_left", first_data)
+    second = _lazy_raw_layer("lazy_right", second_data)
+    output_tab.widget_export_image.image.choices = [first, second]
+    output_tab.widget_export_image.image.value = first
+    output_tab.widget_export_image.n_channels.value = 1
+    output_tab.widget_export_image.n_channels.value = 2
+    output_tab.additional_layers[0].value = second
+
+    with streaming_mode(True):
+        output_tab.widget_export_image(
+            image=first,
+            directory=tmp_path,
+            n_channels=2,
+            name_pattern="merged",
+            export_format="h5",
+            key="merged",
+            scale_to_origin=False,
+            data_type="uint16",
+        )
+
+    presenter.assert_not_called()
+    output_path = tmp_path / "merged.h5"
+    assert output_path.exists()
+    with h5py.File(output_path, "r") as h5_file:
+        dataset = h5_file["merged"]
+        assert dataset.shape == (2, 4, 4, 4)
+        assert dataset.chunks is not None
+        assert dataset.attrs["axis_order"] == "CZYX"
 
 
 def test_scheduled_task_streaming_refusal_is_presented(qtbot):

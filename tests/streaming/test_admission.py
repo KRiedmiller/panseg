@@ -1,3 +1,6 @@
+import math
+
+import dask.array as da
 import numpy as np
 import pytest
 
@@ -18,6 +21,7 @@ from panseg.core.streaming import (
     check_device_working_set,
     check_working_set,
     host_memory_budget,
+    max_chunk_bytes,
     remaining_host_memory,
     streaming_mode,
 )
@@ -209,6 +213,49 @@ def test_working_set_check_is_noop_in_eager_mode(monkeypatch):
     monkeypatch.setenv(BUDGET_ENV_VAR, "0")
     with streaming_mode(False):
         check_working_set("task_x", WorkingSet(task_scratch=10**9))
+
+
+def test_max_chunk_bytes_covers_numpy_dask_rechunk_and_non_uniform_chunks():
+    data = np.arange(5 * 6, dtype=np.uint16).reshape(5, 6)
+    numpy_array = data
+    dask_array = da.from_array(numpy_array, chunks=(2, 3))
+    uniform_like = dask_array.rechunk((3, 1))
+    non_uniform = da.from_array(numpy_array, chunks=((1, 3, 1), (2, 4)))
+
+    itemsize = np.dtype(np.uint16).itemsize
+    assert max_chunk_bytes(numpy_array) == data.nbytes
+    assert max_chunk_bytes(dask_array) == 2 * 3 * itemsize
+    assert max_chunk_bytes(uniform_like) == 3 * 1 * itemsize
+    assert max_chunk_bytes(non_uniform) == 3 * 4 * itemsize
+
+
+def test_max_chunk_bytes_handles_unknown_chunks_explicitly():
+    data = np.arange(3 * 4, dtype=np.uint16).reshape(3, 4)
+    dask_array = da.from_array(data, chunks=(2, 3))
+    boolean_indexed = dask_array[dask_array[:, 0] > 1]
+
+    assert math.isnan(boolean_indexed.shape[0])
+    with pytest.raises(ValueError, match="unknown or non-integer chunk sizes"):
+        max_chunk_bytes(boolean_indexed)
+
+    class KnownShapeUnknownChunks:
+        dtype = np.dtype(np.uint16)
+        chunks = ((math.nan, math.nan), (3,))
+        shape = (4, 6)
+        ndim = 2
+
+    # Fall back to the conservative full known-shape byte estimate.
+    assert max_chunk_bytes(KnownShapeUnknownChunks()) == 4 * 6 * 2
+
+    class UnknownShapeAndChunks:
+        dtype = np.dtype(np.uint16)
+        chunks = ((2.5,), (3,))
+        shape = (math.nan,)
+        ndim = 2
+        nbytes = math.nan
+
+    with pytest.raises(ValueError, match="unknown or non-integer chunk sizes"):
+        max_chunk_bytes(UnknownShapeAndChunks())
 
 
 def test_undeclared_task_refused_before_body_on_both_paths():
@@ -416,16 +463,17 @@ def test_data_dependent_recheck_refuses_before_allocation_or_read(low_budget):
     assert source.request_count == 0
 
 
-def test_direct_gui_export_and_merge_refused_before_reads(tmp_path):
+def test_direct_gui_merge_admitted_lazily_and_export_refused_before_reads(tmp_path):
     left, left_source = make_lazy_image(np.zeros((4, 4), dtype=np.float32))
     right, right_source = make_lazy_image(
         np.ones((4, 4), dtype=np.float32), name="right"
     )
 
     with streaming_mode(True):
-        with pytest.raises(StreamingUnsupportedError) as merge_exc:
-            merge_channels_task(image_0=left, image_1=right)
-        assert merge_exc.value.task_name == "merge_channels_task"
+        merged = merge_channels_task(image_0=left, image_1=right)
+        assert merged.is_lazy
+        assert merged.image_layout == ImageLayout.CYX
+        assert merged.shape == (2, 4, 4)
 
         with pytest.raises(StreamingUnsupportedError) as export_exc:
             export_image_task(

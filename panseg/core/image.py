@@ -340,6 +340,23 @@ class ImageProperties(BaseModel):
             raise ValueError(f"Image type {self.image_type} not recognized")
 
 
+def merge_compatibility_error(
+    first: "PanSegImage", second: "PanSegImage"
+) -> str | None:
+    """Return the merge refusal message for two images, or None if compatible."""
+    if not all(
+        (
+            first.semantic_type == second.semantic_type,
+            first.voxel_size == second.voxel_size,
+            first.dimensionality == second.dimensionality,
+            first.is_timeseries == second.is_timeseries,
+            first.properties.t_spacing == second.properties.t_spacing,
+        )
+    ):
+        return "Images can't be merged, not compatible!"
+    return None
+
+
 class PanSegImage:
     """Image class represents an image with its metadata and data.
 
@@ -566,16 +583,9 @@ class PanSegImage:
 
     def merge_with(self, image: "PanSegImage"):
         """Merge two images along the channel dimension."""
-        if not all(
-            (
-                self.semantic_type == image.semantic_type,
-                self.voxel_size == image.voxel_size,
-                self.dimensionality == image.dimensionality,
-                self.is_timeseries == image.is_timeseries,
-                self.properties.t_spacing == image.properties.t_spacing,
-            )
-        ):
-            raise ValueError("Images can't be merged, not compatible!")
+        compatibility_error = merge_compatibility_error(self, image)
+        if compatibility_error is not None:
+            raise ValueError(compatibility_error)
 
         images = self.split_channels()
         images.extend(image.split_channels())

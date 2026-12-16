@@ -1,4 +1,7 @@
-from typing import Literal
+import math
+from collections.abc import Iterator, Sequence
+from itertools import product
+from typing import Any, Literal
 
 import dask.array as da
 import numpy as np
@@ -427,6 +430,397 @@ def process_images(
         result = normalize_01(result)
 
     return result
+
+
+class _LazyArrayVolume:
+    """Array reference passed into delayed tasks without graph traversal.
+
+    Wrapping a Dask array keeps Dask from materializing it as a task argument
+    or building a graph where reduction and apply blocks share the same source
+    chunks (which could retain the full input). Each task reads only its own
+    bounded slice through the wrapped array.
+    """
+
+    def __init__(self, array):
+        self.array = array
+
+    def __dask_tokenize__(self):
+        if isinstance(self.array, da.Array):
+            return ("panseg-lazy-array-volume", self.array.name)
+        return ("panseg-numpy-array-volume", id(self.array))
+
+
+def _array_chunk_boundaries(
+    array, *, drop_axis: int | None = None
+) -> tuple[tuple[int, ...], ...]:
+    if isinstance(array, da.Array):
+        chunks_per_axis = array.chunks
+    else:
+        chunks_per_axis = tuple((int(extent),) for extent in array.shape)
+    boundaries = []
+    for axis_index, axis_chunks in enumerate(chunks_per_axis):
+        if drop_axis is not None and axis_index == drop_axis:
+            continue
+        axis_boundaries = [0]
+        for size in axis_chunks:
+            axis_boundaries.append(axis_boundaries[-1] + int(size))
+        boundaries.append(tuple(axis_boundaries))
+    return tuple(boundaries)
+
+
+def _union_boundaries(
+    boundary_sets: Sequence[tuple[tuple[int, ...], ...]],
+) -> tuple[tuple[int, ...], ...]:
+    per_axis = zip(*boundary_sets)
+    return tuple(
+        tuple(
+            sorted(set().union(*(axis_boundaries for axis_boundaries in axis_bounds)))
+        )
+        for axis_bounds in per_axis
+    )
+
+
+def _union_chunk_boundaries(
+    arrays: Sequence,
+) -> tuple[tuple[int, ...], ...]:
+    return _union_boundaries([_array_chunk_boundaries(array) for array in arrays])
+
+
+def _iter_boundary_selections(
+    boundaries: tuple[tuple[int, ...], ...],
+) -> Iterator[tuple[slice, ...]]:
+    axis_ranges = [range(len(boundaries_axis) - 1) for boundaries_axis in boundaries]
+    for indices in product(*axis_ranges):
+        yield tuple(
+            slice(boundaries_axis[index], boundaries_axis[index + 1])
+            for boundaries_axis, index in zip(boundaries, indices)
+        )
+
+
+def _read_lazy_block(array, selection: tuple[slice, ...]) -> np.ndarray:
+    if isinstance(array, da.Array):
+        return np.asarray(array[selection].compute(scheduler="single-threaded"))
+    return np.asarray(array[selection])
+
+
+def _combine_bounds(
+    accumulated: tuple[Any, Any] | None, block: np.ndarray
+) -> tuple[Any, Any]:
+    block_min = np.min(block)
+    block_max = np.max(block)
+    if accumulated is None:
+        return block_min, block_max
+    previous_min, previous_max = accumulated
+    return np.minimum(previous_min, block_min), np.maximum(previous_max, block_max)
+
+
+def _compute_array_bounds(volume: _LazyArrayVolume):
+    """One sequential min/max reduction pass over the source's own chunks."""
+    array = volume.array
+    boundaries = _array_chunk_boundaries(array)
+    bounds = None
+    for selection in _iter_boundary_selections(boundaries):
+        block = _read_lazy_block(array, selection)
+        bounds = _combine_bounds(bounds, block)
+    return bounds
+
+
+def _normalize_block_with_bounds(
+    block: np.ndarray, bounds: tuple[Any, Any], eps: float = 1e-12
+) -> np.ndarray:
+    min_value, max_value = bounds
+    denominator = max_value - min_value + eps
+    if hasattr(denominator, "astype"):
+        denominator = denominator.astype("float32")
+    else:
+        denominator = np.asarray(denominator).astype("float32")
+    return (block - min_value) / denominator
+
+
+def _apply_operation_block(
+    image1: np.ndarray, image2: np.ndarray, operation: ImagePairOperation
+) -> np.ndarray:
+    if operation == "add":
+        return image1 + image2
+    if operation == "multiply":
+        return image1 * image2
+    if operation == "subtract":
+        return image1 - image2
+    if operation == "divide":
+        return image1 / image2
+    if operation == "max":
+        return np.maximum(image1, image2)
+    raise ValueError(f"Unsupported operation: {operation}")
+
+
+def _apply_pair_block(
+    block1: np.ndarray,
+    block2: np.ndarray,
+    operation: ImagePairOperation,
+    *,
+    normalize_input: bool,
+    clip_output: bool,
+    normalize_output: bool,
+    bounds1,
+    bounds2,
+    output_bounds,
+) -> np.ndarray:
+    if normalize_input:
+        block1 = _normalize_block_with_bounds(block1, bounds1)
+        block2 = _normalize_block_with_bounds(block2, bounds2)
+    result = _apply_operation_block(block1, block2, operation)
+    if clip_output:
+        result = np.clip(result, 0, 1)
+    if normalize_output:
+        result = _normalize_block_with_bounds(result, output_bounds)
+    return result
+
+
+def _chunks_from_boundaries(
+    boundaries: tuple[tuple[int, ...], ...],
+) -> tuple[tuple[int, ...], ...]:
+    return tuple(
+        tuple(
+            boundary_next - boundary_start
+            for boundary_start, boundary_next in zip(
+                axis_boundaries[:-1], axis_boundaries[1:]
+            )
+        )
+        for axis_boundaries in boundaries
+    )
+
+
+def _transform_pair_array(
+    image1,
+    image2,
+    aligned_chunks: tuple[tuple[int, ...], ...],
+    operation: ImagePairOperation,
+    *,
+    normalize_input: bool,
+    clip_output: bool,
+    normalize_output: bool,
+    bounds1,
+    bounds2,
+    output_bounds,
+    dtype: np.dtype,
+) -> da.Array:
+    aligned1 = _aligned_lazy_array(image1, aligned_chunks)
+    aligned2 = _aligned_lazy_array(image2, aligned_chunks)
+    return da.map_blocks(
+        _apply_pair_blocks,
+        aligned1,
+        aligned2,
+        dtype=dtype,
+        operation=operation,
+        normalize_input=normalize_input,
+        clip_output=clip_output,
+        normalize_output=normalize_output,
+        bounds1=bounds1,
+        bounds2=bounds2,
+        output_bounds=output_bounds,
+    )
+
+
+def _compute_output_bounds(
+    volume1: _LazyArrayVolume,
+    volume2: _LazyArrayVolume,
+    boundaries: tuple[tuple[int, ...], ...],
+    operation: ImagePairOperation,
+    normalize_input: bool,
+    clip_output: bool,
+    bounds1,
+    bounds2,
+):
+    """One bounded reduction pass over the transformed (pre-normalized) blocks."""
+    aligned_chunks = _chunks_from_boundaries(boundaries)
+    dtype = _pair_output_dtype(
+        np.dtype(volume1.array.dtype),
+        np.dtype(volume2.array.dtype),
+        operation,
+        normalize_input,
+        clip_output,
+        False,
+    )
+    transformed = _transform_pair_array(
+        volume1.array,
+        volume2.array,
+        aligned_chunks,
+        operation,
+        normalize_input=normalize_input,
+        clip_output=clip_output,
+        normalize_output=False,
+        bounds1=bounds1,
+        bounds2=bounds2,
+        output_bounds=None,
+        dtype=dtype,
+    )
+    min_value, max_value = da.compute(
+        transformed.min(),
+        transformed.max(),
+        scheduler="single-threaded",
+    )
+    return min_value, max_value
+
+
+def _apply_pair_blocks(
+    block1: np.ndarray,
+    block2: np.ndarray,
+    *,
+    operation: ImagePairOperation,
+    normalize_input: bool,
+    clip_output: bool,
+    normalize_output: bool,
+    bounds1,
+    bounds2,
+    output_bounds,
+) -> np.ndarray:
+    return _apply_pair_block(
+        block1,
+        block2,
+        operation,
+        normalize_input=normalize_input,
+        clip_output=clip_output,
+        normalize_output=normalize_output,
+        bounds1=bounds1,
+        bounds2=bounds2,
+        output_bounds=output_bounds,
+    )
+
+
+def _pair_output_dtype(
+    dtype1: np.dtype,
+    dtype2: np.dtype,
+    operation: ImagePairOperation,
+    normalize_input: bool,
+    clip_output: bool,
+    normalize_output: bool,
+) -> np.dtype:
+    """Infer the output dtype with tiny metadata-only NumPy probes."""
+    with np.errstate(all="ignore"):
+        probe1 = np.ones(1, dtype=dtype1)
+        probe2 = np.ones(1, dtype=dtype2)
+        if normalize_input:
+            probe1 = normalize_01(probe1)
+            probe2 = normalize_01(probe2)
+        result = _apply_operation_block(probe1, probe2, operation)
+        if clip_output:
+            result = np.clip(result, 0, 1)
+        if normalize_output:
+            result = normalize_01(result)
+        return np.dtype(result.dtype)
+
+
+def _normalized_block_dtype(dtype: np.dtype) -> np.dtype:
+    """Metadata-only dtype of a block normalized by ``_normalize_block_with_bounds``."""
+    probe = np.ones(2, dtype=dtype)
+    with np.errstate(all="ignore"):
+        normalized = _normalize_block_with_bounds(probe, (probe.min(), probe.max()))
+    return np.dtype(normalized.dtype)
+
+
+def _pair_aligned_block_voxels(
+    array1,
+    array2,
+    *,
+    time_axis1: int | None = None,
+    time_axis2: int | None = None,
+) -> int:
+    """Largest output frame block voxel count after aligning both chunk grids.
+
+    The lazy pair operation rechunks both paired frame inputs to the union of
+    their chunk boundaries, so an output block is a product of one union chunk
+    length per paired frame axis. Time axes are dropped from timeseries chunk
+    metadata to match frame-mapped execution, where each input is a
+    single-timepoint view with the T axis removed. Only chunk/shape metadata is
+    inspected; no pixels are read.
+    """
+    boundaries = _union_boundaries(
+        (
+            _array_chunk_boundaries(array1, drop_axis=time_axis1),
+            _array_chunk_boundaries(array2, drop_axis=time_axis2),
+        )
+    )
+    chunks = _chunks_from_boundaries(boundaries)
+    return math.prod(max(axis_chunks) for axis_chunks in chunks if len(axis_chunks) > 0)
+
+
+def _aligned_lazy_array(array, chunks: tuple[tuple[int, ...], ...]) -> da.Array:
+    if isinstance(array, da.Array):
+        return array.rechunk(chunks)
+    return da.from_array(array, chunks=chunks)
+
+
+def process_images_lazy(
+    image1,
+    image2,
+    operation: ImagePairOperation,
+    normalize_input: bool = False,
+    clip_output: bool = False,
+    normalize_output: bool = True,
+) -> da.Array:
+    """Lazy pointwise image-pair operation with bounded normalization passes.
+
+    The output graph is block-aligned to the union of both inputs' chunk
+    boundaries. Without normalization every output block directly applies the
+    operation/clip to its aligned input blocks. Normalization uses one
+    sequential min/max reduction pass per required domain (input arrays and/or
+    the post-operation clipped result), shared by all output blocks, followed
+    by a lazy blockwise apply pass. No full transformed array is materialized.
+    """
+    if operation not in {"add", "multiply", "subtract", "divide", "max"}:
+        raise ValueError(f"Unsupported operation: {operation}")
+    if tuple(image1.shape) != tuple(image2.shape):
+        raise ValueError(
+            "Streaming image-pair operations require inputs with the same shape, "
+            f"got {tuple(image1.shape)} and {tuple(image2.shape)}"
+        )
+
+    boundaries = _union_chunk_boundaries([image1, image2])
+    volume1 = _LazyArrayVolume(image1)
+    volume2 = _LazyArrayVolume(image2)
+
+    dtype = _pair_output_dtype(
+        np.dtype(image1.dtype),
+        np.dtype(image2.dtype),
+        operation,
+        normalize_input,
+        clip_output,
+        normalize_output,
+    )
+
+    bounds1 = None
+    bounds2 = None
+    if normalize_input:
+        bounds1 = da.core.delayed(_compute_array_bounds)(volume1)
+        bounds2 = da.core.delayed(_compute_array_bounds)(volume2)
+
+    output_bounds = None
+    if normalize_output:
+        output_bounds = da.core.delayed(_compute_output_bounds)(
+            volume1,
+            volume2,
+            boundaries,
+            operation,
+            normalize_input,
+            clip_output,
+            bounds1,
+            bounds2,
+        )
+
+    aligned_chunks = _chunks_from_boundaries(boundaries)
+    return _transform_pair_array(
+        image1,
+        image2,
+        aligned_chunks,
+        operation,
+        normalize_input=normalize_input,
+        clip_output=clip_output,
+        normalize_output=normalize_output,
+        bounds1=bounds1,
+        bounds2=bounds2,
+        output_bounds=output_bounds,
+        dtype=dtype,
+    )
 
 
 def add_images(

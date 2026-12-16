@@ -1,7 +1,8 @@
+import weakref
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import h5py
 import napari
@@ -28,6 +29,22 @@ CORRECTED_CELLS_LAYER_NAME = "Correct Labels"
 MAX_UNDO_ACTIONS = 10
 
 _T = TypeVar("_T")
+
+
+class ProofreadingSessionInvalidatedError(ValueError):
+    """Raised when a session targets a removed or replaced segmentation layer."""
+
+
+def _is_streaming_readonly_layer(layer: Any) -> bool:
+    from panseg.viewer_napari.streaming_display import is_readonly_streaming_layer
+
+    return is_readonly_streaming_layer(layer)
+
+
+_STREAMING_LABELS_PROOFREAD_REASON = (
+    "Streaming Labels are read-only and cannot be proofread. "
+    "Select an eager Labels layer instead."
+)
 
 correct_cells_cmap = CyclicLabelColormap(
     colors=[
@@ -73,12 +90,218 @@ class ProofreadingHandler:
         self._state = ProofreadingState()
         self._scale = None
         self._units = None
+        # Identity of the bound segmentation layer: the image UUID in the
+        # layer metadata plus a weak reference to the actual live layer object
+        # (so a same-name replacement with even the same UUID is stale).
+        self._seg_image_id: str | None = None
+        self._seg_layer_ref: weakref.ReferenceType | None = None
+        self._viewer_ref: weakref.ReferenceType | None = None
+        self._listener_callback: Any = None
+        self._invalidation_reason: str | None = None
 
-    # Proofreading state properties
+    @staticmethod
+    def _unwrap_layer(layer: Any) -> Any:
+        return getattr(layer, "__wrapped__", layer)
+
+    @staticmethod
+    def _layer_identity(layer: Any) -> str | None:
+        metadata = getattr(layer, "metadata", None)
+        if metadata is None:
+            return None
+        try:
+            value = metadata.get("id")
+        except Exception:  # noqa: BLE001
+            return None
+        return None if value is None else str(value)
+
+    def _has_identity_binding(self) -> bool:
+        return self._seg_image_id is not None or self._seg_layer_ref is not None
+
+    def _invalidate_session(self, reason: str) -> None:
+        if self._state.active:
+            self._state.active = False
+        self._invalidation_reason = reason
+
+    @property
+    def invalidation_reason(self) -> str | None:
+        """Why the active session was invalidated, if it was."""
+        return self._invalidation_reason
+
     @property
     def active(self) -> bool:
-        """Returns the proofreading status."""
-        return self._state.active
+        """Returns the proofreading status.
+
+        An active session is also validated against the live segmentation
+        layer, so removing or replacing the layer invalidates it even before
+        the next explicit read or write.
+        """
+        if not self._state.active:
+            return False
+        if self._has_identity_binding():
+            reason = self._session_stale_reason()
+            if reason is not None:
+                self._invalidate_session(reason)
+                return False
+        return True
+
+    def _layer_stale_reason(self, layer: Any) -> str | None:
+        name = self._state.current_seg_layer_name or getattr(layer, "name", "?")
+        expected_id = self._seg_image_id
+        actual_id = self._layer_identity(layer)
+        identity_mismatch = expected_id is not None and actual_id != expected_id
+        layer_mismatch = False
+        if self._seg_layer_ref is not None:
+            ref_layer = self._seg_layer_ref()
+            layer_mismatch = ref_layer is None or self._unwrap_layer(
+                layer
+            ) is not self._unwrap_layer(ref_layer)
+        if _is_streaming_readonly_layer(layer):
+            if identity_mismatch or layer_mismatch:
+                return (
+                    f"Proofreading session is stale: segmentation layer "
+                    f"'{name}' was replaced by a read-only streaming Labels "
+                    "layer; the old session cannot read or write the replacement"
+                )
+            return (
+                f"Streaming Labels layer '{name}' is read-only and cannot be "
+                "proofread; use an eager Labels layer"
+            )
+        if identity_mismatch:
+            return (
+                f"Proofreading session is stale: segmentation layer '{name}' "
+                f"was replaced (expected image id {expected_id}, found "
+                f"{actual_id}); the old session cannot read or write the "
+                "replacement layer"
+            )
+        if layer_mismatch:
+            return (
+                f"Proofreading session is stale: segmentation layer '{name}' "
+                "was replaced by a different layer; the old session cannot "
+                "read or write the replacement layer"
+            )
+        return None
+
+    def _session_stale_reason(self) -> str | None:
+        name = self._state.current_seg_layer_name
+        if name is None:
+            return None
+        viewer = napari.current_viewer()
+        if viewer is None:
+            return None
+        if name not in viewer.layers:
+            return (
+                f"Proofreading session is stale: segmentation layer '{name}' "
+                "is no longer in the viewer"
+            )
+        return self._layer_stale_reason(viewer.layers[name])
+
+    def _bind_layer_reference(self, layer: Any) -> None:
+        unwrapped = self._unwrap_layer(layer)
+        try:
+            self._seg_layer_ref = weakref.ref(unwrapped)
+        except TypeError:
+            self._seg_layer_ref = None
+
+    def _on_layer_removed(self, event: Any) -> None:
+        removed = getattr(event, "value", None)
+        removed_layers = (
+            list(removed) if isinstance(removed, (list, tuple)) else [removed]
+        )
+        bound = None
+        if self._seg_layer_ref is not None:
+            bound = self._seg_layer_ref()
+        for removed_layer in removed_layers:
+            if removed_layer is None:
+                continue
+            if bound is not None:
+                matches = self._unwrap_layer(removed_layer) is self._unwrap_layer(bound)
+            else:
+                matches = (
+                    self._seg_image_id is not None
+                    and self._layer_identity(removed_layer) == self._seg_image_id
+                )
+            if matches and self._state.active:
+                name = self._state.current_seg_layer_name
+                self._invalidate_session(
+                    f"Proofreading session is stale: segmentation layer "
+                    f"'{name}' was removed or replaced"
+                )
+                return
+
+    def _connect_layer_listener(self, viewer: Any) -> None:
+        if self._viewer_ref is not None:
+            return
+        try:
+            events = viewer.layers.events
+            callback = self._on_layer_removed
+            events.removed.connect(callback)
+            try:
+                self._viewer_ref = weakref.ref(self._unwrap_layer(viewer))
+            except TypeError:
+                self._viewer_ref = lambda: viewer  # type: ignore[assignment]
+            self._listener_callback = callback
+        except Exception:  # noqa: BLE001
+            self._viewer_ref = None
+            self._listener_callback = None
+
+    def _clear_session_binding(self) -> None:
+        viewer = self._viewer_ref() if self._viewer_ref is not None else None
+        callback = self._listener_callback
+        if viewer is not None and callback is not None:
+            try:
+                viewer.layers.events.removed.disconnect(callback)
+            except Exception:  # noqa: BLE001
+                pass
+        self._viewer_ref = None
+        self._listener_callback = None
+        self._seg_image_id = None
+        self._seg_layer_ref = None
+
+    def _bind_session_layer(self, segmentation: PanSegImage) -> None:
+        self._seg_image_id = str(segmentation.id)
+        viewer = napari.current_viewer()
+        if viewer is None:
+            return
+        try:
+            layer = viewer.layers[segmentation.name]
+        except (KeyError, ValueError):
+            return
+        if self._layer_identity(layer) != self._seg_image_id:
+            return
+        self._bind_layer_reference(layer)
+        self._connect_layer_listener(viewer)
+
+    def _require_valid_seg_layer(self) -> Any:
+        viewer = napari.current_viewer()
+        if viewer is None:
+            raise RuntimeError("No viewer found")
+        name = self.seg_layer_name
+        if name not in viewer.layers:
+            if self._has_identity_binding():
+                reason = self._session_stale_reason() or (
+                    f"Proofreading session is stale: segmentation layer "
+                    f"'{name}' is no longer in the viewer"
+                )
+                self._invalidate_session(reason)
+                log(reason, thread="Proofreading tool", level="error")
+                raise ProofreadingSessionInvalidatedError(reason)
+            raise ValueError(f"Layer {name} not found in viewer")
+        layer = viewer.layers[name]
+        reason = self._layer_stale_reason(layer)
+        if reason is not None:
+            self._invalidate_session(reason)
+            log(reason, thread="Proofreading tool", level="error")
+            if _is_streaming_readonly_layer(layer):
+                from panseg.viewer_napari.streaming_display import display_guard
+
+                guard = display_guard(layer)
+                if guard is not None and not self._has_identity_binding():
+                    guard.note_readonly_attempt("Proofreading")
+            raise ProofreadingSessionInvalidatedError(reason)
+        if self._has_identity_binding() and self._seg_layer_ref is None:
+            self._bind_layer_reference(layer)
+            self._connect_layer_listener(viewer)
+        return layer
 
     @property
     def is_timeseries(self) -> bool:
@@ -99,7 +322,7 @@ class ProofreadingHandler:
         """Returns the number of timepoints of the segmentation layer."""
         if not self.is_timeseries:
             raise ValueError("Not a timeseries segmentation")
-        return int(self.get_layer_data(self.seg_layer_name).shape[0])
+        return int(self._require_valid_seg_layer().data.shape[0])
 
     @property
     def scribbles_layer_name(self) -> str:
@@ -192,6 +415,10 @@ class ProofreadingHandler:
     def get_layer_data(self, layer_name: str) -> np.ndarray:
         """Returns the data of a layer in the viewer.
 
+        Reads of the session's segmentation layer are identity-checked against
+        the live layer so a stale session cannot read or edit a same-name
+        replacement.
+
         Args:
             layer_name (str): The name of the layer to get the data from.
 
@@ -202,8 +429,29 @@ class ProofreadingHandler:
         if viewer is None:
             raise RuntimeError("No viewer found")
         if layer_name not in viewer.layers:
+            if (
+                layer_name == self._state.current_seg_layer_name
+                and self._has_identity_binding()
+            ):
+                reason = self._session_stale_reason() or (
+                    f"Proofreading session is stale: segmentation layer "
+                    f"'{layer_name}' is no longer in the viewer"
+                )
+                self._invalidate_session(reason)
+                log(reason, thread="Proofreading tool", level="error")
+                raise ProofreadingSessionInvalidatedError(reason)
             raise ValueError(f"Layer {layer_name} not found in viewer")
-        return viewer.layers[layer_name].data
+        layer = viewer.layers[layer_name]
+        if layer_name == self._state.current_seg_layer_name:
+            reason = self._layer_stale_reason(layer)
+            if reason is not None:
+                self._invalidate_session(reason)
+                log(reason, thread="Proofreading tool", level="error")
+                raise ProofreadingSessionInvalidatedError(reason)
+            if self._has_identity_binding() and self._seg_layer_ref is None:
+                self._bind_layer_reference(layer)
+                self._connect_layer_listener(viewer)
+        return layer.data
 
     def reset_scribbles(self) -> None:
         """Resets the scribble data to an empty state."""
@@ -279,6 +527,8 @@ class ProofreadingHandler:
 
     def reset(self) -> None:
         """Resets the proofreading handler to its initial state."""
+        self._clear_session_binding()
+        self._invalidation_reason = None
         self._state = ProofreadingState()
 
     def setup(self, segmentation: PanSegImage, timepoint: int | None = None):
@@ -292,8 +542,15 @@ class ProofreadingHandler:
 
         Raises:
             ValueError: If the segmentation is a timeseries and no timepoint
-                is given.
+                is given, or if it is lazy/streaming (read-only) Labels.
         """
+        if segmentation.is_lazy:
+            log(
+                _STREAMING_LABELS_PROOFREAD_REASON,
+                thread="Proofreading tool",
+                level="error",
+            )
+            raise ValueError(_STREAMING_LABELS_PROOFREAD_REASON)
         if timepoint is None and segmentation.is_timeseries:
             raise ValueError(
                 "Time series segmentation: the proofreading session must be "
@@ -308,6 +565,7 @@ class ProofreadingHandler:
             seg_properties=segmentation.properties,
             timepoint=timepoint,
         )
+        self._bind_session_layer(segmentation)
         self._remove_stale_helper_layers()
         self.reset_bboxes()
         self.reset_corrected()
@@ -415,6 +673,9 @@ class ProofreadingHandler:
     def _write_segmentation(self, data: np.ndarray) -> None:
         """Writes segmentation data back to the segmentation layer.
 
+        The write is identity-checked against the live layer at apply time so
+        a stale or pending proofreading session cannot edit a replacement.
+
         The data is one ZYX/YX slice for timeseries sessions (written into the
         session timepoint, leaving the other timepoints untouched) and the
         full array for still images.
@@ -422,12 +683,7 @@ class ProofreadingHandler:
         Args:
             data (np.ndarray): The segmentation data to write.
         """
-        viewer = napari.current_viewer()
-        if viewer is None:
-            raise RuntimeError("No viewer found")
-        if self.seg_layer_name not in viewer.layers:
-            raise ValueError(f"Layer {self.seg_layer_name} not found in viewer")
-        layer = viewer.layers[self.seg_layer_name]
+        layer = self._require_valid_seg_layer()
         if self.is_timeseries:
             layer.data[self.timepoint] = data
         else:
@@ -481,9 +737,7 @@ class ProofreadingHandler:
             )
             return
 
-        viewer = napari.current_viewer()
-
-        segmentation_layer = viewer.layers[self.seg_layer_name]
+        segmentation_layer = self._require_valid_seg_layer()
         assert isinstance(segmentation_layer, Labels)
         ps_segmentation = PanSegImage.from_napari_layer(segmentation_layer)
         ps_segmentation.to_h5(filepath, key="label", mode="w")
@@ -646,6 +900,10 @@ class ProofreadingHandler:
     ):
         """Updates the viewer after proofreading is completed.
 
+        The layer identity is checked before any state or pixel mutation, so a
+        pending worker whose layer was replaced during computation cannot
+        write into the replacement layer.
+
         For timeseries sessions only the session timepoint is written: every
         other timepoint of the layer is left byte-identical. The session
         timepoint is read at write-back time, which is safe because the
@@ -656,19 +914,18 @@ class ProofreadingHandler:
             region_slice (tuple[slice, ...]): The region slice to update in the viewer.
             bbox (dict): The bounding box to update.
         """
-        self.bboxes.update(bbox)
-        viewer = napari.current_viewer()
-        if viewer is None:
-            raise RuntimeError("No viewer found")
-        if self.seg_layer_name in viewer.layers:
-            layer = viewer.layers[self.seg_layer_name]
-            index = (
-                (self.timepoint, *region_slice) if self.is_timeseries else region_slice
-            )
-            layer.data[index] = seg_slice
-            layer.refresh()
+        if self._has_identity_binding():
+            # Reject a stale pending write before even updating session state.
+            layer = self._require_valid_seg_layer()
+            self.bboxes.update(bbox)
         else:
-            raise ValueError(f"Layer {self.seg_layer_name} not found in viewer")
+            # Legacy/uninitialized handler state (kept compatible with tests
+            # that mock the handler state without a bound image identity).
+            self.bboxes.update(bbox)
+            layer = self._require_valid_seg_layer()
+        index = (self.timepoint, *region_slice) if self.is_timeseries else region_slice
+        layer.data[index] = seg_slice
+        layer.refresh()
 
 
 class Proofreading_Tab:
@@ -887,6 +1144,19 @@ class Proofreading_Tab:
             )
             return
 
+        if _is_streaming_readonly_layer(segmentation):
+            from panseg.viewer_napari.streaming_display import display_guard
+
+            guard = display_guard(segmentation)
+            if guard is not None:
+                guard.note_readonly_attempt("Proofreading")
+            log(
+                _STREAMING_LABELS_PROOFREAD_REASON,
+                thread="Proofreading tool",
+                level="error",
+            )
+            return
+
         if self.handler.active and not are_you_sure:
             log(
                 "Proofreading is already initialized. Are you sure you want to reset everything?",
@@ -900,6 +1170,13 @@ class Proofreading_Tab:
             return
 
         ps_segmentation = PanSegImage.from_napari_layer(segmentation)
+        if ps_segmentation.is_lazy:
+            log(
+                _STREAMING_LABELS_PROOFREAD_REASON,
+                thread="Proofreading tool",
+                level="error",
+            )
+            return
         timepoint = None
         if ps_segmentation.is_timeseries:
             # The int input defaults to the T slider position at initialisation.
@@ -922,12 +1199,14 @@ class Proofreading_Tab:
         # Update layer choices
         viewer = napari.current_viewer()
         if viewer is not None:
-            # Avoid re-initializing with proofreading helper layers
+            # Avoid re-initializing with proofreading helper layers and
+            # exclude read-only streaming Labels from proofreading.
             self.widget_proofreading_initialisation.segmentation.choices = [
                 layer
                 for layer in viewer.layers
                 if not layer.name.startswith(SCRIBBLES_LAYER_NAME)
                 and not layer.name.startswith(CORRECTED_CELLS_LAYER_NAME)
+                and not _is_streaming_readonly_layer(layer)
             ]
 
     def _initialize_from_file(self, file: Path, are_you_sure: bool = False) -> None:
@@ -1073,10 +1352,17 @@ class Proofreading_Tab:
             image (Image): The probability map or raw image layer.
         """
         if not self.handler.active:
-            log(
-                "Proofreading is not initialized. Run the initialization widget first.",
-                thread="Proofreading tool",
-            )
+            if self.handler.invalidation_reason:
+                log(
+                    self.handler.invalidation_reason,
+                    thread="Proofreading tool",
+                    level="error",
+                )
+            else:
+                log(
+                    "Proofreading is not initialized. Run the initialization widget first.",
+                    thread="Proofreading tool",
+                )
             return
 
         if image is None:
@@ -1361,16 +1647,22 @@ class Proofreading_Tab:
         )
         raws = get_layers(SemanticType.RAW)
         predictions = get_layers(SemanticType.PREDICTION)
-        segmentations = get_layers(SemanticType.SEGMENTATION)
+        segmentations = [
+            layer
+            for layer in get_layers(SemanticType.SEGMENTATION)
+            if not _is_streaming_readonly_layer(layer)
+        ]
 
         self.widget_proofreading_initialisation.segmentation.choices = segmentations
         self.widget_save_state.raw.choices = raws
         self.widget_save_state.pmap.choices = raws + predictions
         self.widget_split_and_merge_from_scribbles.image.choices = raws + predictions
 
-        # Set values to inserted
-        if event.type == "inserted" and (
-            event.value._metadata.get("semantic_type", None)
+        # Set values to inserted (read-only streaming Labels are excluded)
+        if (
+            event.type == "inserted"
+            and not _is_streaming_readonly_layer(event.value)
+            and event.value._metadata.get("semantic_type", None)
             == SemanticType.SEGMENTATION
         ):
             self.widget_proofreading_initialisation.segmentation.value = event.value

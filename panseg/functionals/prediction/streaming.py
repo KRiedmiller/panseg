@@ -64,12 +64,14 @@ from panseg.core.streaming import (
     DeviceWorkingSet,
     StreamingUnsupportedError,
     WorkingSet,
+    _mark_streaming_unet_output,
     check_device_working_set,
     check_working_set,
     device_memory_budget,
     execution_mode,
     host_memory_budget,
     is_streaming,
+    is_streaming_unet_output,
 )
 from panseg.core.timepoint_executor import BoundedTimepointExecutor
 from panseg.functionals.dataprocessing.dataprocessing import (
@@ -105,11 +107,11 @@ from panseg.io.voxelsize import VoxelSize
 logger = logging.getLogger(__name__)
 
 TASK_NAME = "unet_prediction_task"
-# Runtime-only provenance marker for lazy streaming U-Net outputs.  Streaming
-# GASP uses it to stage the bounded recomputable prediction into a private
+# Runtime-only identity provenance for lazy streaming U-Net outputs is owned by
+# panseg.core.streaming (is_streaming_unet_output).  Streaming GASP uses the
+# predicate to stage the bounded recomputable prediction into a private
 # seekable boundary source once during solve instead of rejecting the
 # reference workflow or recomputing upstream work for every plane read.
-STREAMING_UNET_OUTPUT_MARKER = "_panseg_streaming_unet_output"
 SUPPORTED_LAYOUTS = frozenset(
     {"YX", "ZYX", "CYX", "CZYX", "TYX", "TZYX", "TCYX", "TCZYX"}
 )
@@ -207,6 +209,15 @@ class _WorkingUnitGate:
     def __dask_tokenize__(self):
         return ("panseg-working-unit-gate", id(self))
 
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state.pop("_lock", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._lock = threading.Lock()
+
     @contextmanager
     def hold(self, context: str) -> Iterator[None]:
         with self._lock:
@@ -250,6 +261,15 @@ class _ProgressCoordinator:
 
     def __dask_tokenize__(self):
         return ("panseg-progress", id(self))
+
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state.pop("_lock", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._lock = threading.Lock()
 
     def configure_total(self) -> None:
         if self.tracker is None:
@@ -1849,7 +1869,7 @@ def unet_prediction_streaming(
     )
     if not is_series:
         output = _build_frame_graph(run, raw)
-        setattr(output, STREAMING_UNET_OUTPUT_MARKER, True)
+        _mark_streaming_unet_output(output)
         return output
 
     raw_lazy = raw
@@ -1920,7 +1940,7 @@ def unet_prediction_streaming(
     if len(frame_graphs) != frame_count:
         raise RuntimeError("streaming U-Net direct execution did not build all frames")
     output = da.stack(frame_graphs, axis=0)
-    setattr(output, STREAMING_UNET_OUTPUT_MARKER, True)
+    _mark_streaming_unet_output(output)
     return output
 
 
@@ -2064,7 +2084,7 @@ def unet_prediction_streaming_timeseries(
         raise RuntimeError("streaming U-Net time series produced no output")
     outputs = result if isinstance(result, (list, tuple)) else [result]
     for output_image in outputs:
-        setattr(output_image.lazy_data, STREAMING_UNET_OUTPUT_MARKER, True)
+        _mark_streaming_unet_output(output_image.lazy_data)
     return result
 
 
@@ -2072,6 +2092,7 @@ __all__ = [
     "SUPPORTED_LAYOUTS",
     "TASK_NAME",
     "check_unet_prediction_streaming",
+    "is_streaming_unet_output",
     "unet_prediction_streaming",
     "unet_prediction_streaming_timeseries",
     "unet_streaming_device_working_set",

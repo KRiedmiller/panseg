@@ -2072,6 +2072,133 @@ def test_partial_compute_dropped_output_and_gc_cleanup():
     assert _staging_files() == before
 
 
+def test_repeated_plane_reads_retain_staging_and_cleanup_release_and_gc():
+    boundary_image, superpixel_image, boundary_source, superpixel_source = (
+        _make_result_images(shape=(3, 8, 8))
+    )
+    before = _staging_files()
+    with streaming_mode(True):
+        result = clustering_segmentation_task(
+            image=boundary_image,
+            over_segmentation=superpixel_image,
+            mode="gasp",
+            beta=0.5,
+            post_min_size=0,
+        )
+    # Partial read + repeated request + full consumption must keep the seekable
+    # projection staging alive instead of re-solving or erroring on later
+    # export writer blocks.
+    result.lazy_data[0].compute(scheduler="single-threaded")
+    result.lazy_data[0].compute(scheduler="single-threaded")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        computed = np.asarray(result.lazy_data)
+    eager = gasp(
+        np.asarray(boundary_image.lazy_data),
+        superpixels=np.asarray(superpixel_image.lazy_data),
+        beta=0.5,
+        post_minsize=0,
+    )
+    np.testing.assert_array_equal(computed, eager)
+    state = result.runtime_resources[0]
+    assert state.has_active_staging()
+    assert len(_staging_files() - before) == 1
+    boundary_requests = boundary_source.request_count
+    superpixel_requests = superpixel_source.request_count
+    result.release_runtime_resources()
+    assert not state.has_active_staging()
+    assert _staging_files() == before
+    with pytest.raises(StreamingUnsupportedError, match="released"):
+        result.lazy_data[1].compute(scheduler="single-threaded")
+    assert boundary_source.request_count == boundary_requests
+    assert superpixel_source.request_count == superpixel_requests
+
+    def produce_and_drop():
+        with streaming_mode(True):
+            dropped = clustering_segmentation_task(
+                image=boundary_image,
+                over_segmentation=superpixel_image,
+                mode="gasp",
+                beta=0.5,
+                post_min_size=0,
+            )
+        dropped.lazy_data[0].compute(scheduler="single-threaded")
+        dropped.lazy_data[0].compute(scheduler="single-threaded")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            np.asarray(dropped.lazy_data)
+            assert _staging_files() != before
+
+    produce_and_drop()
+    gc.collect()
+    gc.collect()
+    assert _staging_files() == before
+
+
+def test_single_plane_yx_repeated_subplane_reads_retain_staging():
+    rng = np.random.default_rng(215)
+    shape = (8, 8)
+    boundary = rng.random(shape).astype(np.float32)
+    superpixels = _block_labels_2d(shape)
+    boundary_image, boundary_source = _make_lazy_image(
+        boundary, "YX", name="boundary", chunks=shape
+    )
+    superpixel_image, superpixel_source = _make_lazy_image(
+        superpixels,
+        "YX",
+        name="superpixels",
+        semantic_type=SemanticType.SEGMENTATION,
+        chunks=shape,
+    )
+    before = _staging_files()
+    with streaming_mode(True):
+        result = clustering_segmentation_task(
+            image=boundary_image,
+            over_segmentation=superpixel_image,
+            mode="gasp",
+            beta=0.5,
+            post_min_size=0,
+        )
+    first = result.lazy_data[0:4, 0:4].compute(scheduler="single-threaded")
+    second = result.lazy_data[4:8, 4:8].compute(scheduler="single-threaded")
+    expected = gasp(boundary, superpixels=superpixels, beta=0.5, post_minsize=0)
+    np.testing.assert_array_equal(first, expected[0:4, 0:4])
+    np.testing.assert_array_equal(second, expected[4:8, 4:8])
+    state = result.runtime_resources[0]
+    assert state.has_active_staging()
+    assert len(_staging_files() - before) == 1
+    boundary_requests = boundary_source.request_count
+    superpixel_requests = superpixel_source.request_count
+    result.release_runtime_resources()
+    assert _staging_files() == before
+    assert boundary_source.request_count == boundary_requests
+    assert superpixel_source.request_count == superpixel_requests
+
+
+def test_exhausted_composite_staging_second_compute_raises_structured_refusal():
+    _data, image, source = _aio_lazy_fixture(shape=(3, 8, 8), seed=216)
+    before = _staging_files()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with streaming_mode(True):
+            result = aio_watershed_task(
+                image=image,
+                nuclei=None,
+                stacked=True,
+                blockwise=False,
+                min_size=1,
+                beta=0.5,
+                mode="gasp",
+            )
+            np.asarray(result.lazy_data)
+    assert _staging_files() == before
+    reads = source.request_count
+    with pytest.raises(StreamingUnsupportedError, match="exhausted"):
+        result.lazy_data.compute(scheduler="single-threaded")
+    assert source.request_count == reads
+    result.release_runtime_resources()
+
+
 def test_projection_cancellation_cleans_staging_and_aborts_state(monkeypatch):
     class _Cancelled(BaseException):
         pass
@@ -2194,6 +2321,12 @@ def test_concurrent_failure_isolation_keeps_unrelated_run_valid():
         warnings.simplefilter("ignore")
         expected = gasp(boundary, superpixels=superpixels, beta=0.5, post_minsize=0)
     np.testing.assert_array_equal(a_results[0], expected)
+    # Completing the partially consumed result repeated plane 0, so the
+    # seekable projection staging is retained until explicit release/GC.
+    assert state_a.has_active_staging()
+    assert len(_staging_files() - before) == 1
+    for resource in getattr(output_a, "_panseg_runtime_resources", ()):
+        resource.release()
     assert not state_a.has_active_staging()
     assert _staging_files() == before
 

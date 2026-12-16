@@ -120,18 +120,12 @@ from panseg.core.streaming import (
     execution_mode,
     host_memory_budget,
     is_streaming,
+    is_streaming_unet_output,
     max_chunk_bytes,
     remaining_host_memory,
 )
 
 logger = logging.getLogger(__name__)
-
-# Runtime-only provenance marker attached to lazy streaming U-Net outputs.
-# Such a boundary source is bounded but recomputable blockwise; streaming GASP
-# stages it once to a private seekable boundary source during the solve instead
-# of recomputing upstream work for every plane read.  Arbitrary derived lazy
-# expressions never carry this marker and remain refused before reads.
-_STREAMABLE_UNET_OUTPUT_MARKER = "_panseg_streaming_unet_output"
 
 # Conservative host-memory working-unit cost model for streaming GASP.
 #
@@ -905,9 +899,7 @@ def _source_block_decode_bytes(array: Any) -> int:
 
 def _is_stageable_unet_boundary(array: Any) -> bool:
     """True for a lazy streaming U-Net output accepted for one-time staging."""
-    return isinstance(array, da.Array) and bool(
-        getattr(array, _STREAMABLE_UNET_OUTPUT_MARKER, False)
-    )
+    return isinstance(array, da.Array) and is_streaming_unet_output(array)
 
 
 def _validate_stageable_unet_boundary(array: Any, role: str, task_name: str) -> None:
@@ -2525,12 +2517,15 @@ class _StreamingGaspState:
     result's ``_panseg_runtime_resources`` (never serialized) before compute.
     The staging file path is attached after pass 2 succeeds.  A
     ``ResourceOwner``/``ResourceLease`` pair owns the file: releasing the
-    result's runtime resource, dropping the lazy output (lease finalizer),
-    failure/cancellation, or consuming each plane exactly once unlinks the
-    file.  For the composite aio task, repeated bounded plane requests (for
-    example sub-plane export chunks) keep the seekable file alive until
-    explicit release/GC.  Reads after release, abort, or full consumption
-    raise a structured error and never return zero labels.
+    result's runtime resource, dropping the lazy output (lease finalizer), or
+    failure/cancellation unlinks the file.  A single complete plane sweep
+    without repeated requests auto-releases the file after its last plane.
+    Repeated bounded plane requests (for example sub-plane export writer
+    blocks) keep the seekable file alive until explicit release/GC for both
+    sequential and composite results.  Single-plane YX results retain the file
+    until release/GC because a repeated sub-plane request cannot be observed
+    before the only plane is consumed.  Reads after release, abort, or full
+    consumption raise a structured error and never return zero labels.
     """
 
     def __init__(
@@ -2540,13 +2535,15 @@ class _StreamingGaspState:
         n_planes: int,
         group: _StagingGroup,
         out_dtype: np.dtype | type = np.int64,
-        retain_on_repeated_reads: bool = False,
+        retain_on_repeated_reads: bool = True,
+        allow_resolve_after_exhaustion: bool = True,
     ):
         self.task_name = str(task_name)
         self.shape = tuple(int(size) for size in shape)
         self.n_planes = int(n_planes)
         self.out_dtype = np.dtype(out_dtype)
         self._retain_on_repeated_reads = bool(retain_on_repeated_reads)
+        self._allow_resolve_after_exhaustion = bool(allow_resolve_after_exhaustion)
         self._group = group
         self._lock = threading.RLock()
         self._path_holder: list[Path | None] = [None]
@@ -2610,6 +2607,19 @@ class _StreamingGaspState:
     def check_available_for_solve(self) -> None:
         with self._lock:
             error = self._unavailable_error_locked()
+            if (
+                error is None
+                and self._consumed
+                and self._path_holder[0] is None
+                and not self._allow_resolve_after_exhaustion
+            ):
+                error = StreamingUnsupportedError(
+                    self.task_name,
+                    "streaming GASP staging was exhausted after all planes were "
+                    "consumed and cannot be re-solved because the composite "
+                    "superpixel staging was released; keep a retained staging "
+                    "file for repeated reads or compute before release",
+                )
         if error is not None:
             raise error
 
@@ -2702,7 +2712,9 @@ class _StreamingGaspState:
             else:
                 self._read_planes.add(index)
             self._remaining_planes.discard(index)
-            keep_for_repeated = self._retain_on_repeated_reads and self._repeated_read
+            keep_for_repeated = self._retain_on_repeated_reads and (
+                self._repeated_read or self.n_planes == 1
+            )
             if not self._remaining_planes and not keep_for_repeated:
                 self._consumed = True
                 lease = self._stage_lease
@@ -3019,7 +3031,8 @@ def streaming_gasp(
         n_planes,
         group,
         out_dtype=result_dtype,
-        retain_on_repeated_reads=cleanup_state is not None,
+        retain_on_repeated_reads=True,
+        allow_resolve_after_exhaustion=cleanup_state is None,
     )
     solve_token = dask.delayed(_solve_timepoint_task, pure=False)(
         superpixel_source,

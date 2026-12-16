@@ -4,6 +4,7 @@ import gc
 import math
 import threading
 import time
+import warnings
 import weakref
 from pathlib import Path
 
@@ -34,12 +35,15 @@ from panseg.functionals.prediction import unet_prediction
 from panseg.functionals.prediction.prediction import resolve_native_unet_plan
 from panseg.functionals.prediction.streaming import (
     check_unet_prediction_streaming,
+    is_streaming_unet_output,
     unet_prediction_streaming,
     unet_prediction_streaming_timeseries,
     unet_streaming_device_working_set,
     unet_streaming_working_set,
 )
 from panseg.functionals.prediction.utils.slice_builder import patch_starts
+from panseg.functionals.segmentation import gasp
+from panseg.functionals.segmentation.gasp_streaming import streaming_gasp
 from panseg.functionals.training.model import UNet2D, UNet3D
 from panseg.io.voxelsize import VoxelSize
 from panseg.tasks import workflow_handler as workflow_handler_module
@@ -267,6 +271,58 @@ def test_streaming_timeseries_matches_eager_and_preserves_metadata(
             atol=1e-5,
         )
     _bounded_requests(source, raw.shape)
+
+
+def test_streaming_timeseries_marker_preserved_across_timepoint_views(tmp_path):
+    torch.manual_seed(18)
+    model = UNet2D(1, 1, final_sigmoid=True, f_maps=[8, 16], num_groups=4)
+    config, weights = _write_model(tmp_path, model, "UNet2D", 1, 1)
+    raw = np.random.default_rng(19).random((2, 10, 12)).astype(np.float32)
+    image, source = _lazy_image(raw, "TYX", (1, 4, 4), name="series")
+    with streaming_mode(True):
+        result = unet_prediction_task(
+            image=image,
+            model_name=None,
+            model_id=None,
+            patch=(1, 6, 6),
+            patch_halo=(0, 2, 2),
+            device="cpu",
+            config_path=config,
+            model_weights_path=weights,
+            disable_tqdm=True,
+        )
+    prediction = result if not isinstance(result, list) else result[0]
+    assert source.request_count == 0
+    assert is_streaming_unet_output(prediction.lazy_data)
+    assert not is_streaming_unet_output(prediction.lazy_data[0])
+    frames = prediction.split_timepoints()
+    assert len(frames) == 2
+    for frame in frames:
+        assert is_streaming_unet_output(frame.lazy_data)
+        assert not is_streaming_unet_output(frame.lazy_data * 2)
+    frame_boundary = prediction.timepoint_view(0).lazy_data
+    assert is_streaming_unet_output(frame_boundary)
+    superpixels = ((np.indices(raw.shape[1:]).sum(axis=0) // 4) % 9).astype(np.int64)
+    output = streaming_gasp(
+        frame_boundary,
+        superpixels,
+        beta=0.5,
+        post_minsize=0,
+        streaming_enabled=True,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        computed = np.asarray(output)
+        expected = gasp(
+            np.asarray(frame_boundary),
+            superpixels=superpixels,
+            beta=0.5,
+            post_minsize=0,
+        )
+    assert computed.shape == raw.shape[1:]
+    np.testing.assert_array_equal(computed, expected)
+    for resource in getattr(output, "_panseg_runtime_resources", ()):
+        resource.release()
 
 
 def test_per_timepoint_statistics_are_independent(tmp_path, monkeypatch):

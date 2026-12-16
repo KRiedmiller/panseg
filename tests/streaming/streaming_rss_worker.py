@@ -4,16 +4,19 @@ Usage: python streaming_rss_worker.py <input_h5> <sigma>
 
 Runs streaming HDF5 import and chunked Gaussian smoothing under an externally
 clamped ``PANSEG_STREAMING_BUDGET_BYTES`` budget, consumes each output block
-sequentially while discarding it, and reports the ``resource.ru_maxrss`` peak
-delta measured after resetting the kernel high-water RSS marker.  The process
-is fresh for each extent so allocator retention between comparisons cannot
-hide growth.
+sequentially while discarding it, and reports the process peak RSS delta from
+``/proc/self/status`` (current VmRSS baseline and VmHWM peak) after resetting
+the kernel high-water marker through Linux ``/proc/self/clear_refs``.  The
+reset is verified (and the worker fails fast if it is unavailable or
+ineffective) so import-time peak RSS cannot make the guard vacuous; VmHWM is
+used instead of ``resource.ru_maxrss``, which can inherit a forking parent's
+high-water mark.  The process is fresh for each extent so allocator retention
+between comparisons cannot hide growth.
 """
 
 from __future__ import annotations
 
 import json
-import resource
 import sys
 import time
 from pathlib import Path
@@ -25,19 +28,58 @@ from panseg.tasks.dataprocessing_tasks import gaussian_smoothing_task
 from panseg.tasks.io_tasks import import_image_task
 
 
-def _reset_max_rss() -> None:
+def _proc_status_bytes(field: str) -> int:
+    status_path = Path("/proc/self/status")
     try:
-        with open("/proc/self/clear_refs", "w", encoding="ascii") as handle:
-            handle.write("5")
-    except OSError:
-        return
+        with open(status_path, encoding="ascii") as handle:
+            lines = handle.read().splitlines()
+    except OSError as error:
+        raise RuntimeError(
+            f"streaming RSS guard requires readable {status_path}: {error}"
+        ) from error
+    prefix = f"{field}:"
+    for line in lines:
+        if line.startswith(prefix):
+            return int(line.split()[1]) * 1024
+    raise RuntimeError(
+        f"streaming RSS guard could not find {field} in {status_path}; "
+        "cannot measure or verify the peak-RSS reset"
+    )
+
+
+def _reset_max_rss() -> None:
+    clear_refs = Path("/proc/self/clear_refs")
+    try:
+        with open(clear_refs, "w", encoding="ascii") as handle:
+            written = handle.write("5")
+    except OSError as error:
+        raise RuntimeError(
+            "streaming RSS guard requires Linux /proc/self/clear_refs to "
+            f"reset the kernel peak-RSS high-water mark: {error}"
+        ) from error
+    if written != 1:
+        raise RuntimeError(
+            "streaming RSS guard failed to reset /proc/self/clear_refs "
+            f"(wrote {written} bytes instead of 1)"
+        )
+    high_water = _proc_status_bytes("VmHWM")
+    current_rss = _proc_status_bytes("VmRSS")
+    # A no-op reset leaves import-time/freed-peak high water far above current
+    # RSS, making both extents look near-zero growth.  Fail fast instead.
+    reset_margin = 16 * 1024 * 1024
+    if high_water > current_rss + reset_margin:
+        raise RuntimeError(
+            "streaming RSS guard reset did not lower VmHWM: "
+            f"high water {high_water} bytes exceeds current VmRSS "
+            f"{current_rss} bytes by more than {reset_margin} bytes"
+        )
 
 
 def main() -> int:
     input_path = Path(sys.argv[1])
     sigma = float(sys.argv[2])
     _reset_max_rss()
-    baseline = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+    baseline = _proc_status_bytes("VmRSS")
     started = time.perf_counter()
     with streaming_mode(True):
         image = import_image_task(
@@ -61,7 +103,7 @@ def main() -> int:
                     del block
         shape = tuple(int(size) for size in smoothed.shape)
     elapsed = time.perf_counter() - started
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+    peak = _proc_status_bytes("VmHWM")
     print(
         json.dumps(
             {

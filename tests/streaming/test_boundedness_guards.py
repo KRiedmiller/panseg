@@ -82,6 +82,12 @@ def _gaussian_working_unit(shape, chunks, sigma):
 
 
 def test_peak_rss_holds_fixed_working_unit_across_extents(tmp_path):
+    clear_refs = Path("/proc/self/clear_refs")
+    if not clear_refs.exists():
+        pytest.skip(
+            "peak-RSS reset requires Linux /proc/self/clear_refs; the worker "
+            "fails fast rather than reporting a vacuous guard"
+        )
     sigma = 0.5
     xy_shape = (256, 256)
     chunks = (8, 128, 128)
@@ -243,6 +249,7 @@ def test_sparse_huge_apparent_hdf5_streaming_transform_and_staged_export(
     chunk_volume = math.prod(chunks)
     assert read_calls
     dataset_read_paths = set()
+    dataset_read_counts = {}
     total_read_volume = 0
     for path, key, selection in read_calls:
         dataset_read_paths.add((path, key))
@@ -258,11 +265,21 @@ def test_sparse_huge_apparent_hdf5_streaming_transform_and_staged_export(
         volume = math.prod(lengths)
         assert 0 < volume <= chunk_volume < apparent_voxels
         total_read_volume += volume
+        dataset_read_counts[(path, key)] = dataset_read_counts.get((path, key), 0) + 1
     assert dataset_read_paths == {(str(input_path), "raw"), (str(input_path), "offset")}
-    # Each bounded storage chunk is requested once in this aligned transform and
-    # staged export; no full dataset region is ever requested or materialized.
-    assert len(read_calls) <= 2 * 2 * 32
-    assert total_read_volume <= 2 * apparent_voxels * 2
+    # Each bounded storage chunk is requested exactly once in this aligned
+    # transform and staged export; no full dataset region is ever requested,
+    # materialized, or re-read by repeated sweep passes.
+    storage_chunks_per_dataset = math.prod(
+        math.ceil(extent / chunk) for extent, chunk in zip(shape, chunks)
+    )
+    assert storage_chunks_per_dataset == 32
+    assert len(read_calls) == 2 * storage_chunks_per_dataset
+    assert dataset_read_counts == {
+        (str(input_path), "raw"): storage_chunks_per_dataset,
+        (str(input_path), "offset"): storage_chunks_per_dataset,
+    }
+    assert total_read_volume == 2 * apparent_voxels
 
     target = export_dir / "sum.h5"
     assert target.exists()

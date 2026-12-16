@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import gc
 import math
+import pickle
 import warnings
+from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -31,8 +33,11 @@ from panseg.core.image import (
     PanSegImage,
     SemanticType,
 )
-from panseg.core.streaming import streaming_mode
+from panseg.core.streaming import StreamingUnsupportedError, streaming_mode
+from panseg.functionals.dataprocessing import fix_layout
+from panseg.functionals.prediction.streaming import is_streaming_unet_output
 from panseg.headless.headless import run_headless_workflow
+from panseg.io.h5 import H5StreamingWriter
 from panseg.io.voxelsize import VoxelSize
 from panseg.tasks.io_tasks import export_image_task, import_image_task
 from panseg.tasks.prediction_tasks import unet_prediction_task
@@ -180,6 +185,58 @@ def _record_h5_reads(monkeypatch):
 
     monkeypatch.setattr(h5_module, "read_h5_region", spy)
     return calls
+
+
+def _instrument_gasp_lifecycle(monkeypatch):
+    counts = {
+        "solve_task": 0,
+        "solve_core": 0,
+        "active_boundary_source": 0,
+        "copy_lazy_blocks": 0,
+        "writer_writes": 0,
+    }
+    original_solve_task = gasp_streaming_module._solve_timepoint_task
+    original_solve_core = gasp_streaming_module._solve_timepoint_core
+    original_active_boundary = gasp_streaming_module._active_boundary_source
+    original_copy_blocks = gasp_streaming_module._copy_lazy_blocks_to_memmap
+    original_write_region = H5StreamingWriter.write_region
+
+    def recording_solve_task(*args, **kwargs):
+        counts["solve_task"] += 1
+        return original_solve_task(*args, **kwargs)
+
+    def recording_solve_core(*args, **kwargs):
+        counts["solve_core"] += 1
+        return original_solve_core(*args, **kwargs)
+
+    @contextmanager
+    def recording_active_boundary(*args, **kwargs):
+        counts["active_boundary_source"] += 1
+        with original_active_boundary(*args, **kwargs) as source:
+            yield source
+
+    def recording_copy_blocks(*args, **kwargs):
+        counts["copy_lazy_blocks"] += 1
+        return original_copy_blocks(*args, **kwargs)
+
+    def recording_write_region(self, selection, block):
+        counts["writer_writes"] += 1
+        return original_write_region(self, selection, block)
+
+    monkeypatch.setattr(
+        gasp_streaming_module, "_solve_timepoint_task", recording_solve_task
+    )
+    monkeypatch.setattr(
+        gasp_streaming_module, "_solve_timepoint_core", recording_solve_core
+    )
+    monkeypatch.setattr(
+        gasp_streaming_module, "_active_boundary_source", recording_active_boundary
+    )
+    monkeypatch.setattr(
+        gasp_streaming_module, "_copy_lazy_blocks_to_memmap", recording_copy_blocks
+    )
+    monkeypatch.setattr(H5StreamingWriter, "write_region", recording_write_region)
+    return counts
 
 
 def _region_volume(selection, shape) -> int:
@@ -517,6 +574,185 @@ def _aio_fixture(shape=(3, 8, 10), seed=55):
         image_layout=ImageLayout.ZYX,
     )
     return data, PanSegImage(source.to_dask(chunks=chunks), properties), source
+
+
+def test_reference_export_solves_and_stages_boundary_once_across_writer_blocks(
+    tmp_path, monkeypatch
+):
+    input_path, _data, model = _reference_fixture(tmp_path)
+    read_calls = _record_h5_reads(monkeypatch)
+    temp_artifacts = _record_temp_artifacts(monkeypatch)
+    counts = _instrument_gasp_lifecycle(monkeypatch)
+    export_dir = tmp_path / "streamed"
+
+    with streaming_mode(True), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        imported = import_image_task(
+            input_path=input_path,
+            key="raw",
+            image_name="reference",
+            semantic_type="raw",
+            stack_layout=REFERENCE_LAYOUT,
+        )
+        predictions = unet_prediction_task(
+            image=imported,
+            model_name=None,
+            model_id=None,
+            patch=model.patch,
+            patch_halo=model.patch_halo,
+            device="cpu",
+            config_path=model.config_path,
+            model_weights_path=model.weights_path,
+            disable_tqdm=True,
+        )
+        prediction = predictions[0]
+        assert is_streaming_unet_output(prediction.lazy_data)
+        watershed = dt_watershed_task(
+            image=prediction,
+            stacked=True,
+            min_size=REFERENCE_WATERSHED_MIN_SIZE,
+            pixel_pitch=(1.0, 2.0, 3.0),
+            blockwise=False,
+        )
+        segmentation = clustering_segmentation_task(
+            image=prediction,
+            over_segmentation=watershed,
+            mode="gasp",
+            beta=REFERENCE_BETA,
+            post_min_size=REFERENCE_POST_MIN_SIZE,
+        )
+        assert all(value == 0 for value in counts.values())
+        export_image_task(
+            image=segmentation,
+            export_directory=export_dir,
+            name_pattern="result",
+            key="segmentation",
+            scale_to_origin=False,
+            export_format="h5",
+            data_type="uint32",
+        )
+        assert (export_dir / "result.h5").exists()
+        assert counts["writer_writes"] == 8
+        assert counts["solve_task"] == counts["writer_writes"]
+        assert counts["solve_core"] == 1
+        assert counts["active_boundary_source"] == 1
+        assert counts["copy_lazy_blocks"] == 1
+        boundary_staging = [
+            path
+            for path in temp_artifacts["mkstemp"]
+            if path.name.startswith("panseg-gasp-boundary-")
+        ]
+        projection_staging = [
+            path
+            for path in temp_artifacts["mkstemp"]
+            if path.name.startswith("panseg-gasp-")
+            and not path.name.startswith("panseg-gasp-boundary-")
+        ]
+        assert len(boundary_staging) == 1
+        assert len(projection_staging) == 1
+        assert not boundary_staging[0].exists()
+        # Repeated/sub-plane writer blocks keep the projection staging file
+        # alive until explicit release or GC.
+        assert projection_staging[0].exists()
+        _assert_bounded_h5_reads(read_calls)
+        _release_chain((segmentation, watershed, prediction, imported))
+        gc.collect()
+        assert not projection_staging[0].exists()
+        assert all(not path.exists() for path in temp_artifacts["mkstemp"])
+        assert all(not path.exists() for path in temp_artifacts["mkdtemp"])
+
+
+def test_streaming_unet_provenance_is_unforgeable_and_drops_on_derive(tmp_path):
+    input_path, _data, model = _reference_fixture(tmp_path)
+    with streaming_mode(True), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        imported = import_image_task(
+            input_path=input_path,
+            key="raw",
+            image_name="reference",
+            semantic_type="raw",
+            stack_layout=REFERENCE_LAYOUT,
+        )
+        predictions = unet_prediction_task(
+            image=imported,
+            model_name=None,
+            model_id=None,
+            patch=model.patch,
+            patch_halo=model.patch_halo,
+            device="cpu",
+            config_path=model.config_path,
+            model_weights_path=model.weights_path,
+            disable_tqdm=True,
+        )
+    prediction = predictions[0]
+    lazy = prediction.lazy_data
+    assert is_streaming_unet_output(lazy)
+    assert not is_streaming_unet_output(lazy * 2)
+    assert not is_streaming_unet_output(lazy.T)
+    assert not is_streaming_unet_output(lazy[0])
+    derived = lazy * 2
+    setattr(derived, "_panseg_streaming_unet_output", True)
+    derived._panseg_streaming_unet_metadata = {"unet": True}
+    assert not is_streaming_unet_output(derived)
+    unpickled = pickle.loads(pickle.dumps(lazy))
+    assert not is_streaming_unet_output(unpickled)
+
+    # Explicit metadata-only fix_layout propagation preserves provenance for
+    # the reference path while a direct Dask derived expression does not.
+    promoted = fix_layout(lazy, "ZYX", "CZYX")
+    assert promoted is not lazy
+    assert is_streaming_unet_output(promoted)
+    assert not is_streaming_unet_output(lazy[None, ...])
+    fixed_back = fix_layout(promoted, "CZYX", "ZYX")
+    assert fixed_back is not promoted
+    assert is_streaming_unet_output(fixed_back)
+
+    # A forged attribute/metadata on an otherwise unmarked derived expression
+    # is refused before any pixel read by the GASP admission check.
+    boundary_source = SliceLoggedSource(_data_seekable_boundary())
+    superpixels = _reference_labels()
+    superpixel_source = SliceLoggedSource(superpixels)
+    boundary_array = (boundary_source.to_dask(chunks=(1, 8, 10)) * 2).astype(np.float32)
+    setattr(boundary_array, "_panseg_streaming_unet_output", True)
+    properties = ImageProperties(
+        name="forged_boundary",
+        semantic_type=SemanticType.PREDICTION,
+        voxel_size=VoxelSize(voxels_size=(1.0, 1.0, 1.0)),
+        original_voxel_size=VoxelSize(voxels_size=(1.0, 1.0, 1.0)),
+        image_layout=ImageLayout.ZYX,
+    )
+    boundary_image = PanSegImage(boundary_array, properties)
+    superpixel_image = PanSegImage(
+        superpixel_source.to_dask(chunks=(1, 8, 10)),
+        ImageProperties(
+            name="superpixels",
+            semantic_type=SemanticType.SEGMENTATION,
+            voxel_size=VoxelSize(voxels_size=(1.0, 1.0, 1.0)),
+            original_voxel_size=VoxelSize(voxels_size=(1.0, 1.0, 1.0)),
+            image_layout=ImageLayout.ZYX,
+        ),
+    )
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError):
+            clustering_segmentation_task(
+                image=boundary_image,
+                over_segmentation=superpixel_image,
+                mode="gasp",
+                beta=REFERENCE_BETA,
+                post_min_size=0,
+            )
+    assert boundary_source.request_count == 0
+    assert superpixel_source.request_count == 0
+    _release_chain((imported, prediction))
+
+
+def _data_seekable_boundary() -> np.ndarray:
+    return _reference_data()
+
+
+def _reference_labels() -> np.ndarray:
+    z, y, x = np.indices(REFERENCE_SHAPE)
+    return (z * 20 + (y // 2) * 5 + (x // 2)).astype(np.uint32)
 
 
 @pytest.mark.slow

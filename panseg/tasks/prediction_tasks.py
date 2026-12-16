@@ -2,11 +2,15 @@ from pathlib import Path
 from typing import Optional
 
 from panseg.core.image import ImageLayout, PanSegImage, SemanticType
-from panseg.core.streaming import StreamingCapability, is_streaming
+from panseg.core.streaming import (
+    StreamingCapability,
+    _mark_streaming_unet_output,
+    is_streaming,
+    is_streaming_unet_output,
+)
 from panseg.functionals.dataprocessing import fix_layout
 from panseg.functionals.prediction import biio_prediction, unet_prediction
 from panseg.functionals.prediction.streaming import (
-    STREAMING_UNET_OUTPUT_MARKER,
     check_unet_prediction_streaming,
     unet_prediction_streaming,
     unet_prediction_streaming_timeseries,
@@ -110,15 +114,18 @@ def unet_prediction_task(
     assert pmaps.ndim == 4, f"Expected 4D CZXY prediction, got {pmaps.ndim}D"
 
     new_images = []
+    streaming_output = is_streaming() and is_streaming_unet_output(pmaps)
 
     for i in range(pmaps.shape[0]):
         pmap = pmaps[i]
+        if streaming_output:
+            # Explicit channel-slice provenance: only the legitimate lazy U-Net
+            # graph, not an arbitrary marked attribute, propagates to frames.
+            _mark_streaming_unet_output(pmap)
         # Input layout is always ZYX this loop
         pmap = fix_layout(
             pmap, input_layout=ImageLayout.ZYX.value, output_layout=input_layout.value
         )
-        if is_streaming() and hasattr(pmaps, STREAMING_UNET_OUTPUT_MARKER):
-            setattr(pmap, STREAMING_UNET_OUTPUT_MARKER, True)
         new_images.append(
             image.derive_new(
                 pmap,

@@ -125,24 +125,39 @@ probability map and the superpixel layer:
   `(3, 4, 4)` with Zarr chunks `(1, 8, 8)` and read chunks `(1, 4, 4)`), while
   `Z`/`T` storage extent must still be 1; the adapter working set and task
   admission include the full padded chunk decode footprint.
-- Streaming U-Net prediction outputs carry a runtime-only provenance marker
-  for the reference workflow. When such a bounded lazy prediction is used as
-  the boundary probability map in `clustering_segmentation_task`,
-  `streaming_gasp` materializes it once into a private seekable boundary
-  staging file inside the solve and deletes that file after success or
-  failure, so upstream patch work is not recomputed for every plane read.
-  Arbitrary derived lazy expressions and unmarked delayed closures still have
-  no provenance and remain refused before any pixel read.
+- Streaming U-Net prediction outputs carry a runtime-only identity provenance
+  registry entry for the reference workflow (`is_streaming_unet_output`),
+  never a forgeable public metadata attribute. The marker follows only the
+  exact lazy prediction array and explicit metadata-only channel/layout and
+  timepoint-view propagation; ordinary Dask derived expressions, transpose,
+  slicing, pickling and forged attributes/metadata do not carry it. When such
+  a bounded lazy prediction is used as the boundary probability map in
+  `clustering_segmentation_task`, `streaming_gasp` materializes it once into a
+  private seekable boundary staging file inside the solve and deletes that file
+  after success or failure, so upstream patch work is not recomputed for every
+  plane read. Arbitrary derived lazy expressions and unmarked delayed closures
+  still have no provenance and remain refused before any pixel read.
 
-Staging lifetime is tied to the lazy result: each timepoint's private staging
-file has a non-serialized `ResourceOwner`/`ResourceLease` attached to the
-result image's `runtime_resources`, is released automatically after all of its
-planes were consumed or on failure/cancellation, and is removed by explicit
+Staging lifetime is tied to the lazy result: each timepoint's private GASP
+projection staging file has a non-serialized `ResourceOwner`/`ResourceLease`
+attached to the result image's `runtime_resources`, is released automatically
+after a single complete plane sweep without repeated plane requests or on
+failure/cancellation, and is removed by explicit
 `release_runtime_resources()`/`with result:` or when the lazy result is dropped
-and garbage collected. For the composite `aio_watershed_task` path, the
-seekable staging file is retained across repeated reads until explicit release
-or garbage collection. Reading a released, cancelled, aborted or exhausted
-staging state raises a structured refusal; it never returns zero labels.
+and garbage collected. This repeated-read retention applies to both sequential
+`clustering_segmentation_task` and composite `aio_watershed_task` results: when
+any plane is requested again (for example by sub-plane export writer blocks or
+by completing a partially consumed result), the projection staging file stays
+alive until explicit release or garbage collection instead of being re-solved
+or re-staged. Single-plane `YX` results retain their projection staging until
+explicit release or garbage collection because another sub-plane request can
+arrive only after the sole plane was read. The composite path additionally
+releases its task-private superpixel staged store as soon as the timepoint
+solve finishes; therefore, after a single complete pass auto-released the GASP
+projection staging, a later separate compute cannot re-solve against the
+released superpixel store and raises a structured refusal. Reading a released,
+cancelled, aborted or exhausted staging state raises a structured refusal; it
+never returns zero labels.
 Timepoints are solved and projected in increasing order: the next timepoint's
 solve task depends on the previous timepoint's serialized plane-read barriers,
 so its staging is released before the next timepoint creates staging (at most

@@ -49,6 +49,8 @@ from __future__ import annotations
 import math
 import numbers
 import os
+import threading
+import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
@@ -73,6 +75,55 @@ class ExecutionMode(str, Enum):
 _execution_mode: ContextVar[ExecutionMode] = ContextVar(
     "panseg_execution_mode", default=ExecutionMode.EAGER
 )
+
+
+# Runtime-only provenance for lazy streaming U-Net prediction outputs.  An
+# identity registry (rather than a public truthy attribute) keeps the contract
+# unforgeable through ordinary metadata/attribute assignment and drops the
+# marker automatically when Dask derives a new array (arithmetic, transpose,
+# slice, pickle).  Only the exact marked array object is recognized; explicit
+# metadata-only propagation helpers are used for frame layout conversion and
+# timepoint slicing on the reference path.
+_STREAMING_UNET_OUTPUT_LOCK = threading.Lock()
+_STREAMING_UNET_OUTPUT_REGISTRY: dict[
+    int, tuple[object, weakref.ReferenceType[Any]]
+] = {}
+
+
+def _mark_streaming_unet_output(array: Any) -> None:
+    """Record a lazy array as a genuine streaming U-Net prediction output."""
+    key = id(array)
+    token = object()
+
+    def _forget(_reference, *, key=key, token=token):
+        with _STREAMING_UNET_OUTPUT_LOCK:
+            entry = _STREAMING_UNET_OUTPUT_REGISTRY.get(key)
+            if entry is not None and entry[0] is token:
+                del _STREAMING_UNET_OUTPUT_REGISTRY[key]
+
+    try:
+        reference = weakref.ref(array, _forget)
+    except TypeError:
+        return
+    with _STREAMING_UNET_OUTPUT_LOCK:
+        _STREAMING_UNET_OUTPUT_REGISTRY[key] = (token, reference)
+
+
+def _propagate_streaming_unet_output(source: Any, target: Any) -> None:
+    """Carry provenance only across an explicit metadata-only transformation."""
+    if is_streaming_unet_output(source):
+        _mark_streaming_unet_output(target)
+
+
+def is_streaming_unet_output(array: Any) -> bool:
+    """True only for the exact lazy array registered by streaming U-Net."""
+    key = id(array)
+    with _STREAMING_UNET_OUTPUT_LOCK:
+        entry = _STREAMING_UNET_OUTPUT_REGISTRY.get(key)
+        if entry is None:
+            return False
+        reference = entry[1]
+    return reference() is array
 
 
 class StreamingUnsupportedError(RuntimeError):

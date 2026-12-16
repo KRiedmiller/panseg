@@ -1,5 +1,6 @@
 from typing import Literal
 
+import dask.array as da
 import numpy as np
 from scipy.ndimage import zoom
 from skimage.filters import median  # pylint: disable=no-name-in-module
@@ -307,17 +308,25 @@ def fix_layout(
         raise ValueError(f"Unsupported output layout {output_layout}")
 
 
-def normalize_01(data: np.ndarray, eps=1e-12) -> np.ndarray:
+def normalize_01(data: np.ndarray | da.Array, eps=1e-12) -> np.ndarray | da.Array:
     """
-    Normalize a numpy array between 0 and 1 and converts it to float32.
+    Normalize an array between 0 and 1 and converts it to float32.
+
+    NumPy input returns a NumPy array. Dask input returns a lazy Dask array
+    built from the min/max reduction scalars, so the full transformed array
+    is never materialized eagerly.
 
     Args:
-        data (np.ndarray): Input numpy array
+        data (np.ndarray | da.Array): Input array
         eps (float): A small value added to the denominator for numerical stability
 
     Returns:
-        normalized_data (np.ndarray): Normalized numpy array
+        normalized_data (np.ndarray | da.Array): Normalized array
     """
+    if isinstance(data, da.Array):
+        return (data - da.min(data)) / (da.max(data) - da.min(data) + eps).astype(
+            "float32"
+        )
     return (data - np.min(data)) / (np.max(data) - np.min(data) + eps).astype("float32")
 
 
@@ -337,19 +346,27 @@ def select_channel(data: np.ndarray, channel: int, channel_axis: int = 0) -> np.
 
 
 def normalize_01_channel_wise(
-    data: np.ndarray, channel_axis: int = 0, eps=1e-12
-) -> np.ndarray:
+    data: np.ndarray | da.Array, channel_axis: int = 0, eps=1e-12
+) -> np.ndarray | da.Array:
     """
-    Normalize each channel of a numpy array between 0 and 1 and converts it to float32.
+    Normalize each channel of an array between 0 and 1 and converts it to float32.
 
     Args:
-        data (np.ndarray): Input numpy array
+        data (np.ndarray | da.Array): Input array
         channel_axis (int): Channel axis
         eps (float): A small value added to the denominator for numerical stability
 
     Returns:
-        np.ndarray: Normalized numpy array
+        np.ndarray | da.Array: Normalized array
     """
+    if isinstance(data, da.Array):
+        moved = da.moveaxis(data, channel_axis, 0)
+        normalized_channels = da.stack(
+            [normalize_01(moved[index], eps=eps) for index in range(moved.shape[0])],
+            axis=0,
+        )
+        return da.moveaxis(normalized_channels, 0, channel_axis)
+
     # Move the channel axis to the first axis
     data = np.moveaxis(data, channel_axis, 0)
 

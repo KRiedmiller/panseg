@@ -136,7 +136,7 @@ def merge_channels_task(**kwargs) -> PanSegImage:
     The images get sorted according to the key
     """
     images: list[PanSegImage] = [kwargs[k] for k in sorted(kwargs.keys())]
-    image = images[0].derive_new(images[0].get_data(), images[0].name + "_merged")
+    image = images[0].derive_new(images[0].lazy_data, images[0].name + "_merged")
     for im in images[1:]:
         image = image.merge_with(im)
     return image

@@ -1,4 +1,22 @@
-from panseg.io.h5 import H5_EXTENSIONS, create_h5, load_h5, read_h5_voxel_size
+from panseg.io.adapters import (
+    DatasetMetadata,
+    FormatReader,
+    FormatWriter,
+    create_streaming_writer,
+    open_streaming_reader,
+    register_streaming_reader,
+    register_streaming_writer,
+)
+from panseg.io.h5 import (
+    H5_EXTENSIONS,
+    H5Reader,
+    H5StreamingReader,
+    H5StreamingWriter,
+    H5Writer,
+    create_h5,
+    load_h5,
+    read_h5_voxel_size,
+)
 from panseg.io.io import (
     allowed_data_format,
     natural_sort_key,
@@ -33,6 +51,17 @@ __all__ = [
     "read_h5_voxel_size",
     "create_h5",
     "H5_EXTENSIONS",
+    "H5Reader",
+    "H5StreamingReader",
+    "H5StreamingWriter",
+    "H5Writer",
+    "DatasetMetadata",
+    "FormatReader",
+    "FormatWriter",
+    "create_streaming_writer",
+    "open_streaming_reader",
+    "register_streaming_reader",
+    "register_streaming_writer",
     "load_pil",
     "PIL_EXTENSIONS",
     "load_zarr",

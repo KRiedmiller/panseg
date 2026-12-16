@@ -1,15 +1,49 @@
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
-from panseg.core.image import PanSegImage, import_image, save_image
+from panseg.core.image import (
+    PanSegImage,
+    import_image,
+    plan_streaming_export,
+    plan_streaming_import,
+    save_image,
+)
+from panseg.core.streaming import StreamingCapability
 from panseg.io.io import natural_sort_key
 from panseg.tasks import task_tracker
 from panseg.tasks.workflow_handler import RunTimeInputSchema, Task_message
 
 
+def _check_import_streaming(kwargs: Mapping[str, Any]):
+    return plan_streaming_import(
+        kwargs["input_path"],
+        key=kwargs.get("key"),
+        stack_layout=kwargs["stack_layout"],
+        task_name="import_image_task",
+    )
+
+
+def _check_export_streaming(kwargs: Mapping[str, Any]):
+    return plan_streaming_export(
+        kwargs["image"],
+        kwargs["export_directory"],
+        kwargs["name_pattern"],
+        key=kwargs.get("key"),
+        scale_to_origin=kwargs["scale_to_origin"],
+        export_format=kwargs["export_format"],
+        data_type=kwargs["data_type"],
+        export_mesh=kwargs.get("export_mesh"),
+        close_mesh=kwargs.get("close_mesh", False),
+        overwrite=kwargs.get("overwrite", False),
+        task_name="export_image_task",
+    )
+
+
 @task_tracker(
     is_root=True,
     stack_level=True,
+    streaming=StreamingCapability(check=_check_import_streaming),
     list_inputs={
         "input_path": RunTimeInputSchema(
             description=(
@@ -72,6 +106,7 @@ def import_image_task(
 @task_tracker(
     is_leaf=True,
     stack_level=True,
+    streaming=StreamingCapability(check=_check_export_streaming),
     list_inputs={
         "export_directory": RunTimeInputSchema(
             description="Output directory path where the image will be saved",

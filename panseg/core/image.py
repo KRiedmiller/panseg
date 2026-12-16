@@ -14,6 +14,20 @@ from napari.types import LayerDataTuple
 from pydantic import BaseModel, model_validator
 
 import panseg.functionals.dataprocessing as dp
+from panseg.core.streaming import (
+    StreamingUnsupportedError,
+    WorkingSet,
+    check_working_set,
+    is_streaming,
+)
+from panseg.io.adapters import (
+    FormatReader,
+    FormatWriter,
+    create_streaming_writer,
+    iter_chunk_regions,
+    open_streaming_reader,
+    resolve_axis_layout,
+)
 from panseg.io.h5 import H5_EXTENSIONS, create_h5, read_h5_time_spacing
 from panseg.io.io import natural_sort_key, smart_load_with_vs
 from panseg.io.mesh import create_mesh
@@ -63,6 +77,23 @@ def _stack_arrays(arrays: Sequence[ArrayLike], axis: int) -> ArrayLike:
     if any(_is_lazy_array(array) for array in arrays):
         return da.stack(arrays, axis=axis)
     return np.stack(arrays, axis=axis)
+
+
+def _transpose_array(data: ArrayLike, axes: Sequence[int]) -> ArrayLike:
+    """Transpose an array without computing lazy data."""
+    if _is_lazy_array(data):
+        return da.transpose(data, axes=tuple(int(axis) for axis in axes))
+    return np.transpose(data, axes=tuple(int(axis) for axis in axes))
+
+
+def _flip_array(data: ArrayLike, axes: Sequence[int]) -> ArrayLike:
+    """Flip axes without computing lazy data."""
+    axes = tuple(int(axis) for axis in axes)
+    if not axes:
+        return data
+    if _is_lazy_array(data):
+        return da.flip(data, axis=axes)
+    return np.flip(data, axis=axes)
 
 
 # Conversion factors from source time units to the canonical unit, seconds.
@@ -1094,8 +1125,8 @@ def stack_sort(stack_layout: str, data, voxel_size):
     # fill in gaps, like missing channel dimension:
     sort_idxs = np.argsort(sort_idxs)
 
-    data = np.flip(data, axis=np.nonzero(invert)[0])
-    data = np.transpose(data, axes=sort_idxs)
+    data = _flip_array(data, [int(axis) for axis in np.nonzero(invert)[0]])
+    data = _transpose_array(data, [int(axis) for axis in sort_idxs])
     stack_layout = stack_layout.replace("-", "")
     stack_layout = "".join([stack_layout[i] for i in sort_idxs])
 
@@ -1172,8 +1203,8 @@ def _parse_slicing(slicing: str) -> list[slice | int]:
 
 
 def crop_to_stack_layout(
-    data: np.ndarray, stack_layout: str, slicing: str
-) -> tuple[str, np.ndarray]:
+    data: ArrayLike, stack_layout: str, slicing: str
+) -> tuple[str, ArrayLike]:
     """Crop data along the axes of stack_layout, in the order they are written.
 
     The entries follow the user-supplied layout, before any axis inversion or
@@ -1266,6 +1297,171 @@ def _strip_stacked_time_axis(stack_layout: str) -> str:
     if slicing is not None:
         spatial = f"{spatial}[{slicing}]"
     return spatial
+
+
+def _import_array_to_images(
+    data: ArrayLike,
+    *,
+    voxel_size: VoxelSize,
+    t_spacing: float | None,
+    t_unit: str,
+    stack_layout: str,
+    slicing: str | None,
+    image_name: str,
+    semantic_type: str,
+    source_file_name: str,
+) -> PanSegImage | list[PanSegImage]:
+    """Shared axis/import logic for eager NumPy and lazy Dask sources.
+
+    Applies the layout length check, inline slicing in the user layout order,
+    canonical stack ordering, singleton squeeze/channel split and the existing
+    normalization scope without materializing input.  Eager and streaming
+    imports both flow through this function so their semantics stay identical.
+    """
+    global last_warning
+
+    if not len(stack_layout.replace("-", "")) == len(data.shape):
+        raise ValueError(
+            f"Data to import has shape {data.shape}, incompatible with chosen layout {stack_layout}"
+        )
+
+    original_data_shape = data.shape
+    # The slicing follows the user-supplied layout order, so it happens before
+    # stack_sort reorders (and inverts) the axes to the canonical T-C-Z-Y-X.
+    if slicing is not None:
+        stack_layout, data = crop_to_stack_layout(data, stack_layout, slicing)
+    stack_layout, data, voxel_size = stack_sort(stack_layout, data, voxel_size)
+
+    images = []
+    image_layout = ImageLayout(stack_layout)
+
+    if image_layout in [
+        ImageLayout.ZYX,
+        ImageLayout.YX,
+        ImageLayout.TZYX,
+        ImageLayout.TYX,
+    ]:
+        image_properties = ImageProperties(
+            name=image_name,
+            semantic_type=SemanticType(semantic_type),
+            voxel_size=voxel_size,
+            image_layout=image_layout,
+            original_voxel_size=voxel_size,
+            source_file_name=source_file_name,
+            t_spacing=t_spacing if image_layout.is_timeseries else None,
+            t_unit=t_unit if image_layout.is_timeseries else "s",
+        )
+        if image_properties.image_type == ImageType.IMAGE:
+            data = dp.normalize_01(data)
+
+        return PanSegImage(data=data, properties=image_properties)
+
+    elif image_layout is ImageLayout.CYX:
+        if (data.shape[0] > min(data.shape) or data.shape[0] > 9) and (
+            time.time() - last_warning
+        ) > 120:
+            last_warning = time.time()
+            raise ValueError(
+                f"Double check the stack layout and try again!\nData shape {original_data_shape}"
+            )
+
+        for ch in range(data.shape[0]):
+            image_properties = ImageProperties(
+                name=image_name + f"_{ch}",
+                semantic_type=SemanticType(semantic_type),
+                voxel_size=voxel_size,
+                image_layout=ImageLayout.YX,
+                original_voxel_size=voxel_size,
+                source_file_name=source_file_name,
+            )
+            images.append(PanSegImage(data=data[ch], properties=image_properties))
+
+    elif image_layout is ImageLayout.CZYX:
+        if (data.shape[0] > min(data.shape) or data.shape[0] > 9) and (
+            time.time() - last_warning
+        ) > 120:
+            last_warning = time.time()
+            raise ValueError(
+                f"Double check the stack layout and try again!\nData shape {original_data_shape}"
+            )
+
+        for ch in range(data.shape[0]):
+            image_properties = ImageProperties(
+                name=image_name + f"_{ch}",
+                semantic_type=SemanticType(semantic_type),
+                voxel_size=voxel_size,
+                image_layout=ImageLayout.ZYX,
+                original_voxel_size=voxel_size,
+                source_file_name=source_file_name,
+            )
+            images.append(PanSegImage(data=data[ch], properties=image_properties))
+
+    elif image_layout is ImageLayout.TCYX:
+        if (data.shape[1] > min(data.shape[2:]) or data.shape[1] > 9) and (
+            time.time() - last_warning
+        ) > 120:
+            last_warning = time.time()
+            raise ValueError(
+                f"Double check the stack layout and try again!\nData shape {original_data_shape}"
+            )
+
+        for ch in range(data.shape[1]):
+            image_properties = ImageProperties(
+                name=image_name + f"_{ch}",
+                semantic_type=SemanticType(semantic_type),
+                voxel_size=voxel_size,
+                image_layout=ImageLayout.TYX,
+                original_voxel_size=voxel_size,
+                source_file_name=source_file_name,
+                t_spacing=t_spacing,
+                t_unit=t_unit,
+            )
+            images.append(PanSegImage(data=data[:, ch], properties=image_properties))
+
+    elif image_layout is ImageLayout.TCZYX:
+        if (data.shape[1] > min(data.shape[2:]) or data.shape[1] > 9) and (
+            time.time() - last_warning
+        ) > 120:
+            last_warning = time.time()
+            raise ValueError(
+                f"Double check the stack layout and try again!\nData shape {original_data_shape}"
+            )
+
+        for ch in range(data.shape[1]):
+            image_properties = ImageProperties(
+                name=image_name + f"_{ch}",
+                semantic_type=SemanticType(semantic_type),
+                voxel_size=voxel_size,
+                image_layout=ImageLayout.TZYX,
+                original_voxel_size=voxel_size,
+                source_file_name=source_file_name,
+                t_spacing=t_spacing,
+                t_unit=t_unit,
+            )
+            images.append(PanSegImage(data=data[:, ch], properties=image_properties))
+
+    elif image_layout is ImageLayout.ZCYX:
+        logger.warning("##### WARNING: Depricated image layout ZCYX used #####")
+        if (data.shape[1] > min(data.shape) or data.shape[1] > 9) and (
+            time.time() - last_warning
+        ) > 120:
+            last_warning = time.time()
+            raise ValueError(
+                f"Double check the stack layout and try again!\nData shape {original_data_shape}"
+            )
+
+        for ch in range(data.shape[1]):
+            image_properties = ImageProperties(
+                name=image_name + f"_{ch}",
+                semantic_type=SemanticType(semantic_type),
+                voxel_size=voxel_size,
+                image_layout=ImageLayout.ZYX,
+                original_voxel_size=voxel_size,
+                source_file_name=source_file_name,
+            )
+            images.append(PanSegImage(data=data[:, ch], properties=image_properties))
+
+    return images
 
 
 def _import_image_sequence(
@@ -1377,6 +1573,173 @@ def _import_image_sequence(
     return stacked[0] if len(stacked) == 1 else stacked
 
 
+def _working_set_list(working_set) -> list[WorkingSet]:
+    if isinstance(working_set, WorkingSet):
+        return [working_set]
+    return list(working_set)
+
+
+def _layout_channel_count(shape: Sequence[int], layout: str) -> int:
+    letters = layout.replace("-", "").upper()
+    if "C" in letters and len(letters) == len(shape):
+        return int(shape[letters.index("C")])
+    return 1
+
+
+def _prepare_streaming_single_import(
+    path: Path,
+    key: str | None,
+    stack_layout: str,
+    *,
+    task_name: str,
+) -> tuple[FormatReader, str, str | None]:
+    path = Path(path)
+    try:
+        layout_letters, slicing = split_stack_layout(stack_layout.upper())
+    except ValueError as error:
+        raise StreamingUnsupportedError(task_name, str(error)) from error
+    reader = open_streaming_reader(
+        path, key=key, task_name=task_name, layout=layout_letters or None
+    )
+    try:
+        resolved_layout = resolve_axis_layout(
+            reader.metadata, layout_letters or None, task_name=task_name
+        )
+        if slicing is not None:
+            try:
+                entries = _parse_slicing(slicing)
+            except ValueError as error:
+                raise StreamingUnsupportedError(task_name, str(error)) from error
+            n_axes = len(resolved_layout.replace("-", ""))
+            if len(entries) > n_axes:
+                raise StreamingUnsupportedError(
+                    task_name,
+                    f"Slicing {slicing!r} has {len(entries)} entries but the "
+                    f"stack layout {resolved_layout!r} has {n_axes} axes.",
+                )
+        return reader, resolved_layout, slicing
+    except BaseException:
+        reader.close()
+        raise
+
+
+def plan_streaming_import(
+    input_path: Path | Sequence[Path] | str,
+    *,
+    key: str | None = None,
+    stack_layout: str,
+    task_name: str = "import_image_task",
+) -> list[WorkingSet]:
+    """Validate a streaming import metadata-only and return working sets.
+
+    This is the shared dispatch capability check for ``import_image_task`` and
+    the matching metadata-only planning helper for direct streaming imports.
+    It opens readers for their metadata, resolves axes/layouts, checks storage
+    layout/filter/chunk admission, and validates selected sequence members
+    before any pixel is read.
+    """
+    if isinstance(input_path, str):
+        input_path = Path(input_path)
+    if not isinstance(input_path, Path):
+        paths = list(input_path)
+        if not paths:
+            return []
+        if len(paths) == 1:
+            return plan_streaming_import(
+                paths[0], key=key, stack_layout=stack_layout, task_name=task_name
+            )
+        try:
+            per_file_layout = _strip_stacked_time_axis(stack_layout)
+        except ValueError as error:
+            raise StreamingUnsupportedError(task_name, str(error)) from error
+
+        members = []
+        working_sets: list[WorkingSet] = []
+        for entry in paths:
+            entry_path = Path(entry) if isinstance(entry, str) else entry
+            if not entry_path.exists():
+                raise StreamingUnsupportedError(
+                    task_name,
+                    f"All selected files must exist, missing: {entry_path}",
+                )
+            reader, resolved_layout, slicing = _prepare_streaming_single_import(
+                entry_path,
+                key,
+                per_file_layout,
+                task_name=task_name,
+            )
+            try:
+                working_sets.extend(_working_set_list(reader.working_set()))
+                members.append((entry_path, reader.metadata, resolved_layout, slicing))
+            finally:
+                reader.close()
+
+        first_path, first_metadata, first_layout, _ = members[0]
+        for entry_path, metadata, layout, _ in members[1:]:
+            fields = [
+                ("shape", first_metadata.shape, metadata.shape),
+                ("layout", first_layout, layout),
+                (
+                    "channel count",
+                    _layout_channel_count(first_metadata.shape, first_layout),
+                    _layout_channel_count(metadata.shape, layout),
+                ),
+                (
+                    "voxel_size",
+                    first_metadata.voxel_size,
+                    metadata.voxel_size,
+                ),
+            ]
+            for field, expected, actual in fields:
+                if actual != expected:
+                    raise StreamingUnsupportedError(
+                        task_name,
+                        f"selected sequence member '{entry_path}' differs in "
+                        f"{field}: got {actual!r}, expected {expected!r} from "
+                        f"'{first_path}'",
+                    )
+        return working_sets
+
+    reader, _resolved_layout, _slicing = _prepare_streaming_single_import(
+        input_path, key, stack_layout, task_name=task_name
+    )
+    try:
+        return _working_set_list(reader.working_set())
+    finally:
+        reader.close()
+
+
+def _import_streaming_single(
+    path: Path,
+    key: str | None,
+    image_name: str,
+    semantic_type: str,
+    stack_layout: str,
+    *,
+    task_name: str = "import_image",
+) -> PanSegImage | list[PanSegImage]:
+    reader, resolved_layout, slicing = _prepare_streaming_single_import(
+        path, key, stack_layout, task_name=task_name
+    )
+    try:
+        check_working_set(task_name, reader.working_set())
+        metadata = reader.metadata
+        data = reader.lazy_array()
+        return _import_array_to_images(
+            data,
+            voxel_size=metadata.voxel_size,
+            t_spacing=metadata.t_spacing,
+            t_unit=metadata.t_unit,
+            stack_layout=resolved_layout,
+            slicing=slicing,
+            image_name=image_name,
+            semantic_type=semantic_type,
+            source_file_name=Path(path).stem,
+        )
+    finally:
+        reader.close()
+
+
 def import_image(
     path: Path | Sequence[Path],
     key: str | None = None,
@@ -1396,6 +1759,12 @@ def import_image(
     where the layout must match the file's own axes - a still file into a
     time series workflow errors.
 
+    In streaming mode the input is opened through the registered streaming
+    format reader before the eager load path: metadata and layout are resolved
+    without reading pixels and the returned PanSegImage is backed by bounded
+    lazy Dask blocks.  Unsupported formats/layouts/parameters raise
+    ``StreamingUnsupportedError`` instead of falling back to eager loading.
+
     Args:
         path (Path | Sequence[Path]): path to the image file, or a
             selection of paths to stack as one time series
@@ -1408,7 +1777,6 @@ def import_image(
             A slice can follow the letters, e.g. "txyz[:3,:,:]", to slice the
             data before the axes are reordered.
     """
-    global last_warning
     if isinstance(path, str):
         path = Path(path)
     if not isinstance(path, Path):
@@ -1419,6 +1787,16 @@ def import_image(
             semantic_type=semantic_type,
             stack_layout=stack_layout,
         )
+    if is_streaming():
+        return _import_streaming_single(
+            path,
+            key=key,
+            image_name=image_name,
+            semantic_type=semantic_type,
+            stack_layout=stack_layout,
+            task_name="import_image",
+        )
+
     stack_layout, slicing = split_stack_layout(stack_layout.upper())
     is_tiff = path.suffix.lower() in TIFF_EXTENSIONS
     if is_tiff:
@@ -1440,148 +1818,58 @@ def import_image(
     elif path.suffix.lower() in ZARR_EXTENSIONS:
         t_spacing, t_unit = read_zarr_time_spacing(path, key)
 
-    if not len(stack_layout.replace("-", "")) == len(data.shape):
+    return _import_array_to_images(
+        data,
+        voxel_size=voxel_size,
+        t_spacing=t_spacing,
+        t_unit=t_unit,
+        stack_layout=stack_layout,
+        slicing=slicing,
+        image_name=image_name,
+        semantic_type=semantic_type,
+        source_file_name=path.stem,
+    )
+
+
+def _validate_export_dtype(image_type: ImageType, export_dtype: str) -> None:
+    """Validate the requested export dtype exactly as the eager exporter does."""
+    if image_type == ImageType.IMAGE:
+        if export_dtype not in ["uint8", "uint16", "float32", "float64"]:
+            raise ValueError(
+                f"Data type {export_dtype} not recognized, should be uint8, uint16, float32 or float64"
+            )
+    elif image_type == ImageType.LABEL:
+        if export_dtype in ["float32", "float64"]:
+            raise ValueError(
+                f"Data type {export_dtype} not recognized for label image, should be uint8 or uint16"
+            )
+    else:
         raise ValueError(
-            f"Data to import has shape {data.shape}, incompatible with chosen layout {stack_layout}"
+            f"Image type {image_type} not recognized, should be image or label"
         )
 
-    original_data_shape = data.shape
-    # The slicing follows the user-supplied layout order, so it happens before
-    # stack_sort reorders (and inverts) the axes to the canonical T-C-Z-Y-X.
-    if slicing is not None:
-        stack_layout, data = crop_to_stack_layout(data, stack_layout, slicing)
-    stack_layout, data, voxel_size = stack_sort(stack_layout, data, voxel_size)
 
-    images = []
-    image_layout = ImageLayout(stack_layout)
+def _convert_export_data(
+    data: ArrayLike, image_type: ImageType, export_dtype: str
+) -> ArrayLike:
+    """Shared export normalization and dtype conversion (NumPy or lazy Dask).
 
-    if image_layout in [
-        ImageLayout.ZYX,
-        ImageLayout.YX,
-        ImageLayout.TZYX,
-        ImageLayout.TYX,
-    ]:
-        image_properties = ImageProperties(
-            name=image_name,
-            semantic_type=SemanticType(semantic_type),
-            voxel_size=voxel_size,
-            image_layout=image_layout,
-            original_voxel_size=voxel_size,
-            source_file_name=path.stem,
-            t_spacing=t_spacing if image_layout.is_timeseries else None,
-            t_unit=t_unit if image_layout.is_timeseries else "s",
-        )
-        if image_properties.image_type == ImageType.IMAGE:
-            data = dp.normalize_01(data)
-
-        return PanSegImage(data=data, properties=image_properties)
-
-    elif image_layout is ImageLayout.CYX:
-        if (data.shape[0] > min(data.shape) or data.shape[0] > 9) and (
-            time.time() - last_warning
-        ) > 120:
-            last_warning = time.time()
-            raise ValueError(
-                f"Double check the stack layout and try again!\nData shape {original_data_shape}"
-            )
-
-        for ch in range(data.shape[0]):
-            image_properties = ImageProperties(
-                name=image_name + f"_{ch}",
-                semantic_type=SemanticType(semantic_type),
-                voxel_size=voxel_size,
-                image_layout=ImageLayout.YX,
-                original_voxel_size=voxel_size,
-                source_file_name=path.stem,
-            )
-            images.append(PanSegImage(data=data[ch], properties=image_properties))
-
-    elif image_layout is ImageLayout.CZYX:
-        if (data.shape[0] > min(data.shape) or data.shape[0] > 9) and (
-            time.time() - last_warning
-        ) > 120:
-            last_warning = time.time()
-            raise ValueError(
-                f"Double check the stack layout and try again!\nData shape {original_data_shape}"
-            )
-
-        for ch in range(data.shape[0]):
-            image_properties = ImageProperties(
-                name=image_name + f"_{ch}",
-                semantic_type=SemanticType(semantic_type),
-                voxel_size=voxel_size,
-                image_layout=ImageLayout.ZYX,
-                original_voxel_size=voxel_size,
-                source_file_name=path.stem,
-            )
-            images.append(PanSegImage(data=data[ch], properties=image_properties))
-
-    elif image_layout is ImageLayout.TCYX:
-        if (data.shape[1] > min(data.shape[2:]) or data.shape[1] > 9) and (
-            time.time() - last_warning
-        ) > 120:
-            last_warning = time.time()
-            raise ValueError(
-                f"Double check the stack layout and try again!\nData shape {original_data_shape}"
-            )
-
-        for ch in range(data.shape[1]):
-            image_properties = ImageProperties(
-                name=image_name + f"_{ch}",
-                semantic_type=SemanticType(semantic_type),
-                voxel_size=voxel_size,
-                image_layout=ImageLayout.TYX,
-                original_voxel_size=voxel_size,
-                source_file_name=path.stem,
-                t_spacing=t_spacing,
-                t_unit=t_unit,
-            )
-            images.append(PanSegImage(data=data[:, ch], properties=image_properties))
-
-    elif image_layout is ImageLayout.TCZYX:
-        if (data.shape[1] > min(data.shape[2:]) or data.shape[1] > 9) and (
-            time.time() - last_warning
-        ) > 120:
-            last_warning = time.time()
-            raise ValueError(
-                f"Double check the stack layout and try again!\nData shape {original_data_shape}"
-            )
-
-        for ch in range(data.shape[1]):
-            image_properties = ImageProperties(
-                name=image_name + f"_{ch}",
-                semantic_type=SemanticType(semantic_type),
-                voxel_size=voxel_size,
-                image_layout=ImageLayout.TZYX,
-                original_voxel_size=voxel_size,
-                source_file_name=path.stem,
-                t_spacing=t_spacing,
-                t_unit=t_unit,
-            )
-            images.append(PanSegImage(data=data[:, ch], properties=image_properties))
-
-    elif image_layout is ImageLayout.ZCYX:
-        logger.warning("##### WARNING: Depricated image layout ZCYX used #####")
-        if (data.shape[1] > min(data.shape) or data.shape[1] > 9) and (
-            time.time() - last_warning
-        ) > 120:
-            last_warning = time.time()
-            raise ValueError(
-                f"Double check the stack layout and try again!\nData shape {original_data_shape}"
-            )
-
-        for ch in range(data.shape[1]):
-            image_properties = ImageProperties(
-                name=image_name + f"_{ch}",
-                semantic_type=SemanticType(semantic_type),
-                voxel_size=voxel_size,
-                image_layout=ImageLayout.ZYX,
-                original_voxel_size=voxel_size,
-                source_file_name=path.stem,
-            )
-            images.append(PanSegImage(data=data[:, ch], properties=image_properties))
-
-    return images
+    Raw/prediction images normalize over the full array scope and then cast to
+    the requested dtype; label images are not normalized and only cast.  The
+    same helper is used by the eager postprocessing path and the streaming
+    export block pipeline, so dtype rounding/clipping behavior is identical.
+    """
+    _validate_export_dtype(image_type, export_dtype)
+    if image_type == ImageType.IMAGE:
+        data = dp.normalize_01(data)
+        if export_dtype in ["uint8", "uint16"]:
+            max_val = np.iinfo(export_dtype).max
+            data = (data * max_val).astype(export_dtype)
+        else:
+            data = data.astype(export_dtype)
+    else:
+        data = data.astype(export_dtype)
+    return data
 
 
 def _image_postprocessing(
@@ -1600,28 +1888,7 @@ def _image_postprocessing(
         data = image.get_data()
         new_voxel_size = image.voxel_size
 
-    if image.image_type == ImageType.IMAGE:
-        data = dp.normalize_01(data)
-        if export_dtype in ["uint8", "uint16"]:
-            max_val = np.iinfo(export_dtype).max
-            data = (data * max_val).astype(export_dtype)
-        elif export_dtype in ["float32", "float64"]:
-            data = data.astype(export_dtype)
-        else:
-            raise ValueError(
-                f"Data type {export_dtype} not recognized, should be uint8, uint16, float32 or float64"
-            )
-    elif image.image_type == ImageType.LABEL:
-        if export_dtype in ["float32", "float64"]:
-            raise ValueError(
-                f"Data type {export_dtype} not recognized for label image, should be uint8 or uint16"
-            )
-        data = data.astype(export_dtype)
-    else:
-        raise ValueError(
-            f"Image type {image.image_type} not recognized, should be image or label"
-        )
-
+    data = _convert_export_data(data, image.image_type, export_dtype)
     return data, new_voxel_size
 
 
@@ -1650,6 +1917,188 @@ def zarr_export_target(
     return Path(export_directory) / f"{stem}.ome.zarr", label_name
 
 
+def _resolve_export_target_path(
+    image: PanSegImage,
+    export_directory: Path | str,
+    name_pattern: str,
+    export_format: str,
+) -> Path:
+    """Resolve the same target path rules for eager and streaming exports."""
+    directory = Path(export_directory)
+    resolved_name = resolve_export_name_pattern(image, name_pattern)
+    if export_format == "h5":
+        return directory / f"{resolved_name}.h5"
+    if export_format == "tiff":
+        return directory / f"{resolved_name}.tiff"
+    if export_format == "ome.zarr":
+        return zarr_export_target(image, directory, resolved_name)[0]
+    # Unsupported formats are refused by the streaming writer registry; the
+    # path is only a placeholder so no error is raised before that refusal.
+    return directory / f"{resolved_name}.{export_format}"
+
+
+def _prepare_streaming_export(
+    image: PanSegImage,
+    export_directory: Path | str,
+    name_pattern: str,
+    *,
+    key: str | None = None,
+    scale_to_origin: bool = True,
+    export_format: str = "tiff",
+    data_type: str = "uint16",
+    export_mesh: str | None = None,
+    close_mesh: bool = False,
+    overwrite: bool = False,
+    task_name: str = "export_image_task",
+) -> tuple[FormatWriter, Path, VoxelSize]:
+    """Metadata-only streaming export validation and writer creation.
+
+    Enters the streaming path before whole-image preprocessing: no pixel is
+    read and no destination file/staging is created here.  The returned
+    writer has validated the fresh destination and planned its chunk/write
+    unit; the caller opens it only after dispatch admission succeeds.
+    """
+    assert isinstance(image, PanSegImage), f"type: {type(image)}"
+
+    if export_mesh is not None and str(export_mesh).lower() != "no":
+        raise StreamingUnsupportedError(
+            task_name,
+            "mesh export is not supported in streaming mode; export the image "
+            "and mesh separately or use eager mode",
+        )
+    if scale_to_origin and image.requires_scaling:
+        raise StreamingUnsupportedError(
+            task_name,
+            "scale-to-origin spatial resampling is not supported in streaming "
+            "export yet; disable scale_to_origin or use eager mode",
+        )
+    try:
+        _validate_export_dtype(image.image_type, data_type)
+        np.dtype(data_type)
+    except (ValueError, TypeError) as error:
+        raise StreamingUnsupportedError(task_name, str(error)) from error
+
+    target = _resolve_export_target_path(
+        image, export_directory, name_pattern, export_format
+    )
+    new_voxel_size = image.voxel_size
+    writer = create_streaming_writer(
+        export_format,
+        task_name=task_name,
+        path=target,
+        key=key,
+        shape=image.shape,
+        dtype=data_type,
+        voxel_size=new_voxel_size,
+        axis_order=image.image_layout.value,
+        t_spacing=image.properties.t_spacing,
+        t_spacing_unit=image.properties.t_unit,
+    )
+    return writer, target, new_voxel_size
+
+
+def plan_streaming_export(
+    image: PanSegImage,
+    export_directory: Path | str,
+    name_pattern: str,
+    *,
+    key: str | None = None,
+    scale_to_origin: bool = True,
+    export_format: str = "tiff",
+    data_type: str = "uint16",
+    export_mesh: str | None = None,
+    close_mesh: bool = False,
+    overwrite: bool = False,
+    task_name: str = "export_image_task",
+) -> list[WorkingSet]:
+    """Validate a streaming export metadata-only and return working sets.
+
+    Used by the shared task dispatch capability check for
+    ``export_image_task`` before any pixel read or staged write.
+    """
+    writer, _target, _voxel_size = _prepare_streaming_export(
+        image,
+        export_directory,
+        name_pattern,
+        key=key,
+        scale_to_origin=scale_to_origin,
+        export_format=export_format,
+        data_type=data_type,
+        export_mesh=export_mesh,
+        close_mesh=close_mesh,
+        overwrite=overwrite,
+        task_name=task_name,
+    )
+    return [writer.working_set()]
+
+
+def export_streaming_image(
+    image: PanSegImage,
+    export_directory: Path | str,
+    name_pattern: str,
+    *,
+    key: str | None = None,
+    scale_to_origin: bool = True,
+    export_format: str = "tiff",
+    data_type: str = "uint16",
+    export_mesh: str | None = None,
+    close_mesh: bool = False,
+    overwrite: bool = False,
+    task_name: str = "export_image_task",
+) -> None:
+    """Shared streaming export orchestration for every entry point.
+
+    The writer owns chunking, metadata encoding, private staging and
+    publication.  Shared export code owns requested normalization and dtype
+    conversion and evaluates bounded, writer-chunk-aligned blocks directly
+    into the staged writer without gathering a full output array.  On any
+    failure or cancellation the staged writer is aborted and nothing is
+    published.
+    """
+    writer, _target, _voxel_size = _prepare_streaming_export(
+        image,
+        export_directory,
+        name_pattern,
+        key=key,
+        scale_to_origin=scale_to_origin,
+        export_format=export_format,
+        data_type=data_type,
+        export_mesh=export_mesh,
+        close_mesh=close_mesh,
+        overwrite=overwrite,
+        task_name=task_name,
+    )
+    try:
+        writer.open()
+        raw = image.lazy_data
+        if not _is_lazy_array(raw):
+            # An eager array is already in memory; wrap it as bounded Dask
+            # blocks so normalization/dtype conversion produces no additional
+            # whole-image transformed copy.
+            raw = da.from_array(raw, chunks=writer.chunk_shape)
+        # Spatial resampling seam: later streaming resampling belongs here,
+        # before normalization and dtype conversion, matching eager order.
+        payload = _convert_export_data(raw, image.image_type, data_type)
+        if not _is_lazy_array(payload):
+            raise RuntimeError("Streaming export payload must stay lazy")
+        if tuple(payload.shape) != tuple(writer.shape):
+            raise ValueError(
+                f"Export payload shape {tuple(payload.shape)} does not match "
+                f"writer shape {tuple(writer.shape)}"
+            )
+        for selection in iter_chunk_regions(writer.shape, writer.chunk_shape):
+            block = np.asarray(payload[selection].compute(scheduler="single-threaded"))
+            writer.write_region(selection, block)
+        writer.commit()
+    except BaseException:
+        writer.abort()
+        raise
+
+
+# Alias kept for callers that prefer the noun-first form.
+export_image_streaming = export_streaming_image
+
+
 def save_image(
     image: PanSegImage,
     export_directory: Path,
@@ -1664,6 +2113,11 @@ def save_image(
 ) -> None:
     """
     Write a PanSegImage object to disk.
+
+    In streaming mode export enters the shared streaming path before the eager
+    whole-image preprocessing: unsupported formats/parameters/destinations are
+    refused before any pixel read, and the format writer owns staged
+    publication.  In eager mode all existing behavior is unchanged.
 
     Args:
         image (PanSegImage): input image to be saved to disk
@@ -1681,6 +2135,21 @@ def save_image(
             at the target key (ome.zarr only); without it, writing into an
             occupied slot is a ValueError.
     """
+    if is_streaming():
+        export_streaming_image(
+            image,
+            export_directory,
+            name_pattern,
+            key=key,
+            scale_to_origin=scale_to_origin,
+            export_format=export_format,
+            data_type=data_type,
+            export_mesh=export_mesh,
+            close_mesh=close_mesh,
+            overwrite=overwrite,
+            task_name="export_image_task",
+        )
+        return
 
     data, voxel_size = _image_postprocessing(
         image, scale_to_origin=scale_to_origin, export_dtype=data_type

@@ -78,6 +78,22 @@ class ProofreadingData:
     bboxes: dict[int, list[list[int]]]
 
 
+@dataclass(frozen=True)
+class ProofreadingSessionToken:
+    """Snapshot of the session binding captured when a worker is spawned.
+
+    A worker may finish after the user replaced the segmentation layer and
+    started a new proofreading session on the replacement.  The generation
+    plus the exact bound layer/image identity lets apply-time validation reject
+    the old worker's result without touching the new session.
+    """
+
+    generation: int
+    layer_name: str | None
+    image_id: str | None
+    layer_ref: weakref.ReferenceType | None
+
+
 class ProofreadingHandler:
     """Handler for managing segmentation proofreading and corrections.
 
@@ -98,6 +114,7 @@ class ProofreadingHandler:
         self._viewer_ref: weakref.ReferenceType | None = None
         self._listener_callback: Any = None
         self._invalidation_reason: str | None = None
+        self._session_generation = 0
 
     @staticmethod
     def _unwrap_layer(layer: Any) -> Any:
@@ -301,6 +318,80 @@ class ProofreadingHandler:
         if self._has_identity_binding() and self._seg_layer_ref is None:
             self._bind_layer_reference(layer)
             self._connect_layer_listener(viewer)
+        return layer
+
+    def session_token(self) -> ProofreadingSessionToken:
+        """Capture the current session's generation and exact layer binding."""
+        if not self._state.active:
+            reason = self._invalidation_reason or (
+                "Proofreading session is stale: proofreading is not active"
+            )
+            raise ProofreadingSessionInvalidatedError(reason)
+        name = self._state.current_seg_layer_name
+        # Fully bound sessions validate the live layer before launching work.
+        # Legacy/mock handler states without a viewer or identity binding keep
+        # the generation check as their token.
+        if self._has_identity_binding() and name is not None:
+            layer = self._require_valid_seg_layer()
+            if self._seg_layer_ref is None:
+                self._bind_layer_reference(layer)
+        return ProofreadingSessionToken(
+            generation=self._session_generation,
+            layer_name=name,
+            image_id=self._seg_image_id,
+            layer_ref=self._seg_layer_ref,
+        )
+
+    def _require_matching_session_token(self, token: ProofreadingSessionToken) -> Any:
+        """Validate that ``token`` still names the active bound session layer."""
+        if self._session_generation != token.generation:
+            raise ProofreadingSessionInvalidatedError(
+                "Proofreading session is stale: the session that launched this "
+                "operation was reset or replaced; its result cannot be applied"
+            )
+        if not self._state.active:
+            reason = self._invalidation_reason or (
+                "Proofreading session is stale: the session that launched this "
+                "operation is no longer active"
+            )
+            raise ProofreadingSessionInvalidatedError(reason)
+        if (
+            token.layer_name is not None
+            and token.layer_name != self._state.current_seg_layer_name
+        ):
+            raise ProofreadingSessionInvalidatedError(
+                "Proofreading session is stale: the target segmentation layer "
+                "name changed while the operation was running"
+            )
+        if token.image_id != self._seg_image_id:
+            raise ProofreadingSessionInvalidatedError(
+                "Proofreading session is stale: the segmentation layer identity "
+                "changed while the operation was running"
+            )
+        if (
+            token.layer_ref is None
+            and self._seg_layer_ref is None
+            and not self._has_identity_binding()
+        ):
+            # Legacy/mock handler state with no bound layer identity.
+            return None
+        token_layer = token.layer_ref() if token.layer_ref is not None else None
+        bound_layer = self._seg_layer_ref() if self._seg_layer_ref is not None else None
+        if (
+            token_layer is None
+            or bound_layer is None
+            or self._unwrap_layer(token_layer) is not self._unwrap_layer(bound_layer)
+        ):
+            raise ProofreadingSessionInvalidatedError(
+                "Proofreading session is stale: the segmentation layer object "
+                "changed while the operation was running"
+            )
+        layer = self._require_valid_seg_layer()
+        if self._unwrap_layer(layer) is not self._unwrap_layer(token_layer):
+            raise ProofreadingSessionInvalidatedError(
+                "Proofreading session is stale: the live segmentation layer is "
+                "not the one the operation was launched for"
+            )
         return layer
 
     @property
@@ -527,6 +618,7 @@ class ProofreadingHandler:
 
     def reset(self) -> None:
         """Resets the proofreading handler to its initial state."""
+        self._session_generation += 1
         self._clear_session_binding()
         self._invalidation_reason = None
         self._state = ProofreadingState()
@@ -897,12 +989,16 @@ class ProofreadingHandler:
         seg_slice: np.ndarray,
         region_slice: tuple[slice, ...],
         bbox: dict[int, list[list[int]]],
+        session_token: ProofreadingSessionToken | None = None,
     ):
         """Updates the viewer after proofreading is completed.
 
-        The layer identity is checked before any state or pixel mutation, so a
-        pending worker whose layer was replaced during computation cannot
-        write into the replacement layer.
+        When ``session_token`` is supplied (as workers do), the exact session
+        generation and bound layer object/id captured at worker spawn are
+        validated before any state or pixel mutation.  A pending worker from a
+        replaced session therefore cannot write into a new session's same-name
+        replacement layer.  Without a token, the current layer binding is
+        still identity-checked as before.
 
         For timeseries sessions only the session timepoint is written: every
         other timepoint of the layer is left byte-identical. The session
@@ -913,8 +1009,13 @@ class ProofreadingHandler:
             seg_slice (np.ndarray): The segmentation slice to update.
             region_slice (tuple[slice, ...]): The region slice to update in the viewer.
             bbox (dict): The bounding box to update.
+            session_token (ProofreadingSessionToken | None): Session binding
+                captured when the worker was launched.
         """
-        if self._has_identity_binding():
+        if session_token is not None:
+            layer = self._require_matching_session_token(session_token)
+            self.bboxes.update(bbox)
+        elif self._has_identity_binding():
             # Reject a stale pending write before even updating session state.
             layer = self._require_valid_seg_layer()
             self.bboxes.update(bbox)
@@ -1403,25 +1504,32 @@ class Proofreading_Tab:
 
         @thread_worker(progress=True)
         def func():
-            if self.handler.scribbles.sum() == 0:
-                return 2
-            self.handler.save_to_history()
+            try:
+                self.handler._require_matching_session_token(session_token)
+                if self.handler.scribbles.sum() == 0:
+                    return 2
+                self.handler.save_to_history()
 
-            new_seg, region_slice, bboxes = split_merge_from_seeds(
-                self.handler.scribbles,
-                self.handler.segmentation,
-                image=image_data,
-                bboxes=self.handler.bboxes,
-                max_label=self.handler.max_label,
-                correct_labels=self.handler.corrected_cells,
-            )
+                new_seg, region_slice, bboxes = split_merge_from_seeds(
+                    self.handler.scribbles,
+                    self.handler.segmentation,
+                    image=image_data,
+                    bboxes=self.handler.bboxes,
+                    max_label=self.handler.max_label,
+                    correct_labels=self.handler.corrected_cells,
+                )
 
-            self.handler.update_after_proofreading(new_seg, region_slice, bboxes)
+                self.handler.update_after_proofreading(
+                    new_seg, region_slice, bboxes, session_token=session_token
+                )
+            except ProofreadingSessionInvalidatedError as error:
+                log(str(error), thread="Proofreading tool", level="error")
+                return 3
 
         def on_done(result):
             if result == 2:
                 log("No scribbles found", thread="Proofreading tool")
-            else:
+            elif result != 3:
                 log(
                     "Done splitting/merging!",
                     thread="filter_segmentation",
@@ -1439,6 +1547,12 @@ class Proofreading_Tab:
 
         if self.busy:
             log("Busy! Try again later!", thread="filter_segmentation", level="Warning")
+            return
+
+        try:
+            session_token = self.handler.session_token()
+        except ProofreadingSessionInvalidatedError as error:
+            log(str(error), thread="Proofreading tool", level="error")
             return
 
         self._set_busy(True)
@@ -1483,34 +1597,52 @@ class Proofreading_Tab:
 
         @thread_worker(progress=True)
         def func():
-            filtered_seg = self.handler.segmentation.copy()
-            filtered_seg[self.handler.corrected_cells_mask == 0] = 0
+            try:
+                self.handler._require_matching_session_token(session_token)
+                filtered_seg = self.handler.segmentation.copy()
+                filtered_seg[self.handler.corrected_cells_mask == 0] = 0
 
-            properties = self.handler.seg_properties
-            if self.handler.is_timeseries:
-                # A single-timepoint layer of the proofread timepoint's
-                # corrected cells, not a full-length timeseries.
-                new_name = f"{properties.name}_corrected_t{self.handler.timepoint:03d}"
-                new_layout = ImageLayout(properties.image_layout.value.replace("T", ""))
-            else:
-                new_name = f"{properties.name}_corrected"
-                new_layout = properties.image_layout
+                properties = self.handler.seg_properties
+                if self.handler.is_timeseries:
+                    # A single-timepoint layer of the proofread timepoint's
+                    # corrected cells, not a full-length timeseries.
+                    new_name = (
+                        f"{properties.name}_corrected_t{self.handler.timepoint:03d}"
+                    )
+                    new_layout = ImageLayout(
+                        properties.image_layout.value.replace("T", "")
+                    )
+                else:
+                    new_name = f"{properties.name}_corrected"
+                    new_layout = properties.image_layout
 
-            new_seg_properties = ImageProperties(
-                name=new_name,
-                semantic_type=SemanticType.SEGMENTATION,
-                voxel_size=properties.voxel_size,
-                image_layout=new_layout,
-                original_voxel_size=properties.original_voxel_size,
-            )
-            new_ps_seg = PanSegImage(filtered_seg, new_seg_properties)
-            new_seg_layer_tuple = new_ps_seg.to_napari_layer_tuple()
+                new_seg_properties = ImageProperties(
+                    name=new_name,
+                    semantic_type=SemanticType.SEGMENTATION,
+                    voxel_size=properties.voxel_size,
+                    image_layout=new_layout,
+                    original_voxel_size=properties.original_voxel_size,
+                )
+                new_ps_seg = PanSegImage(filtered_seg, new_seg_properties)
+                new_seg_layer_tuple = new_ps_seg.to_napari_layer_tuple()
 
-            return new_seg_layer_tuple
+                return new_seg_layer_tuple
+            except ProofreadingSessionInvalidatedError as error:
+                log(str(error), thread="filter_segmentation", level="error")
+                return None
 
         def on_done(result):
+            if result is None:
+                self._set_busy(False)
+                return
+            try:
+                self.handler._require_matching_session_token(session_token)
+            except ProofreadingSessionInvalidatedError as error:
+                log(str(error), thread="filter_segmentation", level="error")
+                self._set_busy(False)
+                return
             viewer = napari.current_viewer()
-            if result is not None and viewer is not None:
+            if viewer is not None:
                 viewer._add_layer_from_data(*result)
             self._set_busy(False)
             log(
@@ -1530,6 +1662,12 @@ class Proofreading_Tab:
         if self.busy:
             log("Busy! Try again later!", thread="filter_segmentation", level="Warning")
             return
+
+        try:
+            session_token = self.handler.session_token()
+        except ProofreadingSessionInvalidatedError as error:
+            log(str(error), thread="Proofreading tool", level="error")
+            raise ValueError(str(error)) from error
 
         self._set_busy(True)
         worker = func()  # type: ignore

@@ -39,6 +39,9 @@ from panseg.functionals.dataprocessing.dataprocessing import (
     _pair_aligned_block_voxels,
     _pair_output_dtype,
 )
+from panseg.functionals.dataprocessing.labelprocessing import (
+    _foreground_label_dtype_streaming_refusal,
+)
 from panseg.io.voxelsize import VoxelSize
 from panseg.tasks import task_tracker, timepoint_map
 
@@ -597,12 +600,9 @@ def _check_foreground_probability_streaming(kwargs: Mapping[str, Any]):
         raise StreamingUnsupportedError(
             task_name, f"threshold must be a finite number, got {threshold!r}"
         )
-    if not np.issubdtype(np.dtype(segmentation.dtype), np.integer):
-        raise StreamingUnsupportedError(
-            task_name,
-            "segmentation labels must have an integer dtype for foreground "
-            f"probability filtering, got {segmentation.dtype}",
-        )
+    dtype_refusal = _foreground_label_dtype_streaming_refusal(segmentation.dtype)
+    if dtype_refusal is not None:
+        raise StreamingUnsupportedError(task_name, dtype_refusal)
     if segmentation.image_layout.spatial_axes != foreground.image_layout.spatial_axes:
         raise StreamingUnsupportedError(
             task_name,
@@ -656,6 +656,15 @@ def remove_false_positives_by_foreground_probability_task(
     On timeseries input the task runs per timepoint: label IDs are independent
     per timepoint, with no correspondence across timepoints. The foreground
     probability may be a still image, applied to every timepoint.
+
+    In streaming mode, unsigned integer segmentation labels are supported;
+    signed integer labels are refused before any pixel reads because eager
+    ``relabel_sequential`` can upcast saturated signed dtypes. Streaming
+    accumulates per-region foreground sums in float64 and compares the exact
+    float64 mean to the Python float threshold, so classifications at the
+    threshold boundary may differ from eager when eager's foreground-dtype
+    mean/comparison rounds across the threshold; partitions and compact labels
+    otherwise match eager.
 
     Args:
         segmentation (PanSegImage): input segmentation
@@ -745,7 +754,8 @@ def set_biggest_instance_to_zero_task(
 
     On timeseries input the task runs per timepoint: the largest instance is
     zeroed within each timepoint, and label IDs are independent across
-    timepoints.
+    timepoints. Streaming preserves the eager output dtype (bool inputs are
+    promoted to int64 by eager ``np.where``).
 
     Args:
         image (PanSegImage): Segmentation image to process.

@@ -223,13 +223,79 @@ def _lookup_entry_bytes(label_dtype: np.dtype, output_dtype: np.dtype) -> int:
     return int(np.dtype(label_dtype).itemsize) + int(np.dtype(output_dtype).itemsize)
 
 
-def _block_scratch_bytes(
+def _biggest_output_dtype(label_dtype: np.dtype) -> np.dtype:
+    """Metadata-only output dtype of eager ``np.where(seg == largest, 0, seg)``.
+
+    Integer label dtypes are preserved, while a bool segmentation is promoted
+    to NumPy's integer result type for the Python scalar ``0`` (int64 on this
+    platform), matching eager ``set_biggest_instance_to_zero``.
+    """
+    probe = np.empty(0, dtype=np.dtype(label_dtype))
+    condition = np.empty(0, dtype=bool)
+    return np.dtype(np.where(condition, 0, probe).dtype)
+
+
+def _foreground_label_dtype_streaming_refusal(dtype) -> str | None:
+    """Return a structured refusal reason for unsupported foreground dtypes.
+
+    Unsigned integer labels are supported. Non-integer labels are refused as
+    eager ``relabel_sequential`` does. Signed integer labels are refused in
+    streaming mode because eager ``relabel_sequential`` changes the output
+    dtype when the number of distinct labels saturates the signed range (for
+    example int8 with all 127 nonzero labels becomes uint8) and that count is
+    data-dependent, so it cannot be predicted metadata-only before building a
+    lazy Dask output graph.
+    """
+    dtype = np.dtype(dtype)
+    if not np.issubdtype(dtype, np.integer):
+        return (
+            "segmentation labels must have an integer dtype for foreground "
+            f"probability filtering, got {dtype}"
+        )
+    if np.issubdtype(dtype, np.signedinteger):
+        return (
+            "signed integer segmentation labels are not supported for streaming "
+            "foreground probability filtering: eager relabel_sequential upcasts "
+            "saturated signed labels (for example int8 with all 127 nonzero "
+            "labels to uint8), which cannot be predicted metadata-only; got "
+            f"{dtype}. Use an unsigned integer dtype or eager mode."
+        )
+    return None
+
+
+def _reduction_scratch_bytes(
     block_voxels: int, label_itemsize: int, *, foreground: bool
 ) -> int:
     # Bounded per-block temporary storage for unique/inverse/sum reductions.
     if foreground:
-        return int(block_voxels) * (label_itemsize + 32)
-    return int(block_voxels) * (label_itemsize + 16)
+        return int(block_voxels) * (int(label_itemsize) + 32)
+    return int(block_voxels) * (int(label_itemsize) + 16)
+
+
+def _apply_scratch_bytes(block_voxels: int, output_itemsize: int) -> int:
+    # _apply_sparse_lookup_block holds, per voxel: positions (int64, 8),
+    # clipped positions (int64, 8), found (bool, 1), mapped labels (output
+    # itemsize) and the np.where result (output itemsize): 17 + 2*itemsize.
+    return int(block_voxels) * (17 + 2 * int(output_itemsize))
+
+
+def _block_scratch_bytes(
+    block_voxels: int,
+    label_itemsize: int,
+    output_itemsize: int,
+    *,
+    foreground: bool,
+    output_count: int = 1,
+) -> int:
+    reduction_scratch = _reduction_scratch_bytes(
+        block_voxels, label_itemsize, foreground=foreground
+    )
+    apply_scratch = _apply_scratch_bytes(block_voxels, output_itemsize)
+    if output_count > 1:
+        # Foreground kept and removed output blocks can be applied
+        # concurrently, so each may hold its own apply temporaries.
+        apply_scratch *= int(output_count)
+    return max(reduction_scratch, apply_scratch)
 
 
 def _label_block_plan(
@@ -273,6 +339,45 @@ def _label_block_plan(
     )
 
 
+def _label_transform_memory_components(
+    arrays,
+    *,
+    time_axes: tuple[int | None, ...],
+    foreground: bool,
+):
+    from panseg.core.streaming import max_chunk_bytes
+
+    plan = _label_block_plan(arrays, time_axes=time_axes)
+    label_dtype = np.dtype(arrays[0].dtype)
+    if foreground:
+        output_dtype = label_dtype
+        output_count = 2
+    else:
+        output_dtype = _biggest_output_dtype(label_dtype)
+        output_count = 1
+    output_block_bytes = plan.block_voxels * int(output_dtype.itemsize)
+    decoded_input = 0
+    for array, time_axis in zip(arrays, time_axes, strict=True):
+        drop_axes = (int(time_axis),) if time_axis is not None else ()
+        decoded_input += int(max_chunk_bytes(array, drop_axes=drop_axes))
+    block_scratch = _block_scratch_bytes(
+        plan.block_voxels,
+        int(label_dtype.itemsize),
+        int(output_dtype.itemsize),
+        foreground=foreground,
+        output_count=output_count,
+    )
+    return {
+        "plan": plan,
+        "label_dtype": label_dtype,
+        "output_dtype": output_dtype,
+        "output_count": output_count,
+        "output_block_bytes": output_block_bytes,
+        "decoded_input": decoded_input,
+        "block_scratch": block_scratch,
+    }
+
+
 def label_transform_working_set(
     arrays,
     *,
@@ -282,30 +387,29 @@ def label_transform_working_set(
     """Declared streaming working unit for one label transform.
 
     Metadata-only: computes the union block grid, the largest decoded source
-    chunk(s) and one output block's byte size. Data-dependent sparse table and
-    lookup bytes are rechecked against the same shared budget inside the
-    delayed statistics/lookup tasks before those allocations.
+    chunk(s), the output block byte size(s) and bounded per-block reduction and
+    apply temporaries. For foreground filtering both compacted outputs and
+    their two lookup tables can be live concurrently, so both output blocks
+    and both apply scratch sets are charged. Data-dependent sparse table and
+    lookup bytes (including merge transient working memory) are rechecked
+    against the same shared budget inside the delayed statistics/lookup tasks
+    before those allocations.
     """
-    from panseg.core.streaming import WorkingSet, max_chunk_bytes
+    from panseg.core.streaming import WorkingSet
 
     arrays = list(arrays)
     if time_axes is None:
         time_axes = (None,) * len(arrays)
-    plan = _label_block_plan(arrays, time_axes=tuple(time_axes))
-    label_dtype = np.dtype(arrays[0].dtype)
-    output_block_bytes = plan.block_voxels * int(label_dtype.itemsize)
-    decoded_input = 0
-    for array, time_axis in zip(arrays, time_axes, strict=True):
-        drop_axes = (int(time_axis),) if time_axis is not None else ()
-        decoded_input += int(max_chunk_bytes(array, drop_axes=drop_axes))
-    block_scratch = _block_scratch_bytes(
-        plan.block_voxels, int(label_dtype.itemsize), foreground=foreground
+    components = _label_transform_memory_components(
+        arrays, time_axes=tuple(time_axes), foreground=foreground
     )
     return WorkingSet(
-        unit_name="one label-transform output block plus sparse table/lookup",
-        decoded_input=decoded_input,
-        output_buffers=output_block_bytes,
-        task_scratch=block_scratch,
+        unit_name=(
+            "one label-transform output block per output plus sparse table/lookups"
+        ),
+        decoded_input=components["decoded_input"],
+        output_buffers=components["output_block_bytes"] * components["output_count"],
+        task_scratch=components["block_scratch"],
     )
 
 
@@ -318,14 +422,16 @@ class _LabelTransformBudget:
         task_name: str,
         streaming_enabled: bool,
         decoded_input: int,
-        output_block_bytes: int,
+        output_buffers: int,
         block_scratch: int,
+        lookup_count: int = 1,
     ):
         self.task_name = str(task_name)
         self.streaming_enabled = bool(streaming_enabled)
         self.decoded_input = int(decoded_input)
-        self.output_block_bytes = int(output_block_bytes)
+        self.output_buffers = int(output_buffers)
         self.block_scratch = int(block_scratch)
+        self.lookup_count = int(lookup_count)
 
     def __dask_tokenize__(self):
         return (
@@ -333,8 +439,9 @@ class _LabelTransformBudget:
             self.task_name,
             self.streaming_enabled,
             self.decoded_input,
-            self.output_block_bytes,
+            self.output_buffers,
             self.block_scratch,
+            self.lookup_count,
         )
 
     def check(
@@ -354,12 +461,16 @@ class _LabelTransformBudget:
 
         working_set = WorkingSet(
             unit_name=(
-                "one label-transform output block plus sparse label "
-                "statistics table/lookup"
+                "one label-transform output block per output plus sparse label "
+                "statistics table/lookups"
             ),
             decoded_input=self.decoded_input,
-            output_buffers=self.output_block_bytes,
-            task_scratch=(self.block_scratch + int(table_bytes) + int(lookup_bytes)),
+            output_buffers=self.output_buffers,
+            task_scratch=(
+                self.block_scratch
+                + int(table_bytes)
+                + int(lookup_bytes) * self.lookup_count
+            ),
         )
         with execution_mode(True):
             check_working_set(self.task_name, working_set, context=context)
@@ -371,21 +482,21 @@ def _budget_for_arrays(
     task_name: str,
     foreground: bool,
 ) -> _LabelTransformBudget:
-    from panseg.core.streaming import is_streaming, max_chunk_bytes
+    from panseg.core.streaming import is_streaming
 
-    plan = _label_block_plan(arrays)
-    label_dtype = np.dtype(arrays[0].dtype)
-    output_block_bytes = plan.block_voxels * int(label_dtype.itemsize)
-    decoded_input = sum(int(max_chunk_bytes(array)) for array in arrays)
-    block_scratch = _block_scratch_bytes(
-        plan.block_voxels, int(label_dtype.itemsize), foreground=foreground
+    arrays = list(arrays)
+    components = _label_transform_memory_components(
+        arrays,
+        time_axes=(None,) * len(arrays),
+        foreground=foreground,
     )
     return _LabelTransformBudget(
         task_name=task_name,
         streaming_enabled=is_streaming(),
-        decoded_input=decoded_input,
-        output_block_bytes=output_block_bytes,
-        block_scratch=block_scratch,
+        decoded_input=components["decoded_input"],
+        output_buffers=components["output_block_bytes"] * components["output_count"],
+        block_scratch=components["block_scratch"],
+        lookup_count=components["output_count"],
     )
 
 
@@ -401,8 +512,61 @@ class _SparseLabelStats:
         self.sums = np.empty(0, dtype=np.float64) if self._with_sums else None
 
     @property
+    def label_count(self) -> int:
+        return int(self.labels.size)
+
+    @property
     def nbytes(self) -> int:
         return int(self.labels.size) * self.entry_bytes
+
+    @property
+    def label_itemsize(self) -> int:
+        return int(self._label_dtype.itemsize)
+
+    def table_bytes(self, label_count: int) -> int:
+        return int(label_count) * self.entry_bytes
+
+    def merged_label_count_working_bytes(
+        self, old_label_count: int, new_label_count: int
+    ) -> int:
+        """Peak bytes held while computing the merged label count.
+
+        Includes the old table, the new block's per-label arrays, and the
+        searchsorted/clipped/equality temporaries allocated by
+        :meth:`merged_label_count`. Checked before that allocation.
+        """
+        old_table = self.table_bytes(old_label_count)
+        new_block = self.table_bytes(new_label_count)
+        search_work = int(new_label_count) * (8 + 8 + self.label_itemsize + 1 + 1 + 1)
+        return old_table + new_block + search_work
+
+    def merge_working_bytes(
+        self,
+        old_label_count: int,
+        new_label_count: int,
+        merged_label_count: int,
+    ) -> int:
+        """Peak bytes held during :meth:`merge`.
+
+        Charges the old table, the new block's per-label arrays, the merged
+        replacement table, np.union1d concatenate/sort temporaries, and the
+        per-merged-label search/found/count/sum arrays plus indexed gather
+        temporaries. This is checked before ``merge`` allocates them so
+        growing the sparse table cannot exceed the admitted budget mid-merge.
+        """
+        old_table = self.table_bytes(old_label_count)
+        if new_label_count == 0:
+            return old_table
+        new_block = self.table_bytes(new_label_count)
+        merged_table = self.table_bytes(merged_label_count)
+        union_work = (
+            int(old_label_count) + int(new_label_count)
+        ) * self.label_itemsize * 2 + int(merged_label_count) * self.label_itemsize
+        per_entry = (
+            4 * 8 + 2 + 8 + (8 if self._with_sums else 0) + self.label_itemsize + 16
+        )
+        merge_work = int(merged_label_count) * per_entry
+        return old_table + new_block + merged_table + union_work + merge_work
 
     def merged_label_count(self, new_labels: np.ndarray) -> int:
         old_labels = self.labels
@@ -557,9 +721,19 @@ def _collect_label_statistics(
         else:
             labels, counts, sums = _reduce_biggest_block(segmentation_block)
         if labels.size:
+            old_label_count = stats.label_count
+            new_label_count = int(labels.size)
+            budget.check(
+                table_bytes=stats.merged_label_count_working_bytes(
+                    old_label_count, new_label_count
+                ),
+                context="sparse label statistics table",
+            )
             merged_count = stats.merged_label_count(labels)
             budget.check(
-                table_bytes=merged_count * stats.entry_bytes,
+                table_bytes=stats.merge_working_bytes(
+                    old_label_count, new_label_count, merged_count
+                ),
                 context="sparse label statistics table",
             )
             stats.merge(labels, counts, sums)
@@ -572,6 +746,7 @@ def _build_biggest_lookup(
     instance_could_be_zero: bool,
     budget: _LabelTransformBudget,
     label_dtype: np.dtype,
+    output_dtype: np.dtype,
 ) -> _SparseLookup:
     labels = statistics.labels
     counts = statistics.counts
@@ -589,13 +764,15 @@ def _build_biggest_lookup(
     largest_index = int(np.argmax(eligible_counts))
     largest_label = eligible_labels[largest_index]
 
-    lookup_bytes = int(labels.size) * _lookup_entry_bytes(label_dtype, label_dtype)
+    label_dtype = np.dtype(label_dtype)
+    output_dtype = np.dtype(output_dtype)
+    lookup_bytes = int(labels.size) * _lookup_entry_bytes(label_dtype, output_dtype)
     budget.check(
         table_bytes=statistics.nbytes,
         lookup_bytes=lookup_bytes,
         context="sparse label lookup table",
     )
-    new_labels = labels.copy()
+    new_labels = labels.astype(output_dtype, copy=True)
     new_labels[labels == largest_label] = 0
     return _SparseLookup(
         old_labels=labels,
@@ -612,20 +789,23 @@ def _build_foreground_lookup(
     keep: bool,
     budget: _LabelTransformBudget,
     label_dtype: np.dtype,
+    output_dtype: np.dtype,
 ) -> _SparseLookup:
     labels = statistics.labels
     counts = statistics.counts
     sums = statistics.sums
     assert sums is not None
-    lookup_bytes = int(labels.size) * _lookup_entry_bytes(label_dtype, label_dtype)
+    label_dtype = np.dtype(label_dtype)
+    output_dtype = np.dtype(output_dtype)
+    lookup_bytes = int(labels.size) * _lookup_entry_bytes(label_dtype, output_dtype)
     budget.check(
         table_bytes=statistics.nbytes,
         lookup_bytes=lookup_bytes,
         context="sparse label lookup table",
     )
-    new_labels = np.zeros(labels.size, dtype=label_dtype)
-    if np.issubdtype(np.dtype(label_dtype), np.integer):
-        max_label = int(np.iinfo(np.dtype(label_dtype)).max)
+    new_labels = np.zeros(labels.size, dtype=output_dtype)
+    if np.issubdtype(output_dtype, np.integer):
+        max_label = int(np.iinfo(output_dtype).max)
     else:
         max_label = None
     next_label = 1
@@ -633,6 +813,13 @@ def _build_foreground_lookup(
         label = labels[index]
         if label == 0:
             continue
+        # Documented threshold-boundary tolerance: eager
+        # remove_false_positives_by_foreground_probability evaluates
+        # foreground[region].mean() and its comparison with threshold in the
+        # foreground map's dtype (float32 for float32 maps), while streaming
+        # accumulates sums and counts in float64 and compares the exact
+        # float64 quotient with the Python float threshold. Results match
+        # eager outside the input-dtype rounding band at the threshold.
         mean_probability = float(sums[index] / counts[index])
         region_kept = mean_probability >= threshold
         if region_kept == keep:
@@ -720,10 +907,18 @@ def _stream_label_transform(
             "Bounded label transforms operate on YX or ZYX spatial frames, got "
             f"{len(arrays[0].shape)} dimensions"
         )
+    if mode not in {"biggest_instance", "foreground_filter"}:
+        raise ValueError(f"Unsupported label transform mode: {mode}")
     label_dtype = np.dtype(segmentation.dtype)
-    if mode == "foreground_filter" and not np.issubdtype(label_dtype, np.integer):
-        raise TypeError("label_field must have an integer dtype")
-    output_dtype = label_dtype
+    if mode == "foreground_filter":
+        refusal = _foreground_label_dtype_streaming_refusal(label_dtype)
+        if refusal is not None:
+            from panseg.core.streaming import StreamingUnsupportedError
+
+            raise StreamingUnsupportedError(task_name, refusal)
+        output_dtype = label_dtype
+    else:
+        output_dtype = _biggest_output_dtype(label_dtype)
     plan = _label_block_plan(arrays)
     budget = _budget_for_arrays(
         arrays,
@@ -747,6 +942,7 @@ def _stream_label_transform(
             instance_could_be_zero=instance_could_be_zero,
             budget=budget,
             label_dtype=label_dtype,
+            output_dtype=output_dtype,
         )
         return _make_label_output(
             aligned_segmentation,
@@ -762,6 +958,7 @@ def _stream_label_transform(
             keep=True,
             budget=budget,
             label_dtype=label_dtype,
+            output_dtype=output_dtype,
         )
         removed_lookup = dask.delayed(_build_foreground_lookup, pure=False)(
             statistics_delayed,
@@ -769,6 +966,7 @@ def _stream_label_transform(
             keep=False,
             budget=budget,
             label_dtype=label_dtype,
+            output_dtype=output_dtype,
         )
         kept = _make_label_output(
             aligned_segmentation,
@@ -791,7 +989,11 @@ def stream_set_biggest_instance_to_zero(
     *,
     task_name: str = "set_biggest_instance_to_zero_task",
 ):
-    """Lazy bounded equivalent of :func:`set_biggest_instance_to_zero`."""
+    """Lazy bounded equivalent of :func:`set_biggest_instance_to_zero`.
+
+    Label counting, tie breaking and the returned output dtype match eager
+    exactly (including bool input, which eager ``np.where`` promotes to int64).
+    """
     return _stream_label_transform(
         segmentation_image,
         mode="biggest_instance",
@@ -807,7 +1009,21 @@ def stream_remove_false_positives_by_foreground_probability(
     *,
     task_name: str = "remove_false_positives_by_foreground_probability_task",
 ):
-    """Lazy bounded equivalent of foreground-probability filtering."""
+    """Lazy bounded implementation of foreground-probability filtering.
+
+    Statistics accumulate per-label foreground sums and counts in float64 and
+    regions are kept when their float64 mean is at or above ``threshold``.
+    Partitions, compact labels and dtypes match eager for unsigned integer
+    segmentation labels outside the threshold-boundary tolerance band: eager
+    ``remove_false_positives_by_foreground_probability`` computes each
+    region's mean with ``foreground[region].mean()`` and compares it with the
+    threshold in the foreground map's dtype (float32 accumulation and
+    comparison for float32 foreground), so a region whose exact mean lies
+    within one input-dtype rounding step of the threshold may fall on the
+    other side of the comparison. Signed integer labels are
+    refused with a structured streaming error because eager
+    ``relabel_sequential`` can upcast saturated signed label dtypes.
+    """
     return _stream_label_transform(
         segmentation_image,
         foreground=foreground_image,

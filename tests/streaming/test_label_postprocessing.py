@@ -5,9 +5,12 @@ removal and foreground-probability filtering: eager parity on small
 deterministic fixtures (sparse IDs, disconnected same-ID regions, ties,
 background-only, instance-could-be-zero, threshold boundaries, all-kept and
 all-removed, static foreground broadcast over time, uneven grids and
-seam-crossing regions), lazy graph construction, bounded source reads,
+seam-crossing regions), documented threshold-boundary float64 tolerance,
+dtype edge cases (bool/int8/saturated signed/unsigned capacity), shared
+foreground statistics, lazy graph construction, bounded source reads,
 validation before staged writes, dispatch refusals before reads, and refusal
-when the data-dependent sparse table exceeds the host-memory budget.
+when the data-dependent sparse table, merge transient, apply scratch or
+concurrent foreground outputs/lookups exceed the host-memory budget.
 """
 
 import os
@@ -30,9 +33,12 @@ from panseg.core.streaming import (
 )
 from panseg.functionals.dataprocessing import label_transform_working_set
 from panseg.functionals.dataprocessing.labelprocessing import (
+    _LabelTransformBudget,
+    _SparseLabelStats,
     relabel_segmentation,
     set_biggest_instance_to_zero,
 )
+from panseg.headless.basic_runner import SerialRunner
 from panseg.io.voxelsize import VoxelSize
 from panseg.tasks.dataprocessing_tasks import (
     fix_over_under_segmentation_from_nuclei_task,
@@ -40,7 +46,7 @@ from panseg.tasks.dataprocessing_tasks import (
     remove_false_positives_by_foreground_probability_task,
     set_biggest_instance_to_zero_task,
 )
-from panseg.tasks.workflow_handler import workflow_handler
+from panseg.tasks.workflow_handler import NodeType, Task, workflow_handler
 from tests.streaming.lazy_source import SliceLoggedSource
 
 
@@ -109,6 +115,26 @@ def _eager_segmentation(data, layout, *, name="seg", t_spacing=None):
         semantic_type=SemanticType.SEGMENTATION,
         name=name,
         t_spacing=t_spacing,
+    )[0]
+
+
+def _lazy_segmentation_dtype(data, layout, dtype, *, name="seg", chunks=None):
+    return _make_image(
+        np.asarray(data).astype(dtype),
+        layout,
+        semantic_type=SemanticType.SEGMENTATION,
+        name=name,
+        lazy=True,
+        chunks=chunks,
+    )
+
+
+def _eager_segmentation_dtype(data, layout, dtype, *, name="seg"):
+    return _make_image(
+        np.asarray(data).astype(dtype),
+        layout,
+        semantic_type=SemanticType.SEGMENTATION,
+        name=name,
     )[0]
 
 
@@ -560,6 +586,276 @@ def test_foreground_threshold_boundary_keeps_mean_at_or_above_threshold():
 
 
 @pytest.mark.parametrize(
+    "probabilities,streaming_keeps",
+    [
+        # Exact float64 mean is below the float32 mean; a threshold between
+        # them is rounded to the float32 mean by eager's scalar comparison, so
+        # eager keeps while the documented float64 rule removes.
+        ([0.7, 0.2, 0.1], False),
+        # Exact float64 mean is more than half a float32 ULP above the
+        # float32 mean, so a threshold above that rounding midpoint makes
+        # eager remove while the documented float64 rule keeps.
+        (
+            [
+                0.4233264625072479,
+                0.8277025818824768,
+                0.40919914841651917,
+                0.5495936870574951,
+                0.02755911275744438,
+            ],
+            True,
+        ),
+    ],
+)
+def test_foreground_float32_threshold_boundary_documents_float64_tolerance(
+    probabilities, streaming_keeps
+):
+    # A small float32 region whose float32 mean straddles the exact float64
+    # sum/count comparison. Streaming documents and implements the float64
+    # rule; outside this rounding band partitions match eager exactly.
+    values = np.array(probabilities, dtype=np.float32)
+    float32_mean = float(values.mean())
+    float64_mean = float(np.sum(values.astype(np.float64)) / values.size)
+    assert float32_mean != float64_mean
+    if streaming_keeps:
+        spacing = float(np.spacing(np.float32(float32_mean)))
+        assert float64_mean > float32_mean + 0.75 * spacing
+        threshold = float32_mean + 0.75 * spacing
+        assert float32_mean < threshold < float64_mean
+    else:
+        threshold = (float32_mean + float64_mean) / 2.0
+        assert float64_mean < threshold < float32_mean
+
+    count = values.size
+    segmentation_data = np.zeros((2, count), dtype=np.uint16)
+    segmentation_data[0, :count] = 1
+    probability_data = np.zeros(segmentation_data.shape, dtype=np.float32)
+    probability_data[0, :count] = values
+
+    seg, _ = _lazy_segmentation(segmentation_data, "YX", chunks=(1, 2))
+    fg, _ = _lazy_probability(probability_data, "YX", chunks=(1, 2))
+    with streaming_mode(True):
+        kept, removed = remove_false_positives_by_foreground_probability_task(
+            segmentation=seg, foreground=fg, threshold=threshold
+        )
+    computed_kept, computed_removed = da.compute(
+        kept.lazy_data, removed.lazy_data, scheduler="single-threaded"
+    )
+    with streaming_mode(False):
+        expected_kept, expected_removed = (
+            remove_false_positives_by_foreground_probability_task(
+                segmentation=_eager_segmentation(segmentation_data, "YX"),
+                foreground=_eager_probability(probability_data, "YX"),
+                threshold=threshold,
+            )
+        )
+    eager_kept = expected_kept.get_data()
+    eager_removed = expected_removed.get_data()
+
+    if streaming_keeps:
+        np.testing.assert_array_equal(computed_kept[0, :count], 1)
+        assert not computed_removed.any()
+        # Eager's float32 comparison landed below the threshold: documented
+        # tolerance, not silent exact parity.
+        assert not eager_kept.any()
+        np.testing.assert_array_equal(eager_removed[0, :count], 1)
+    else:
+        assert not computed_kept.any()
+        np.testing.assert_array_equal(computed_removed[0, :count], 1)
+        # Eager's rounded threshold comparison kept the region.
+        np.testing.assert_array_equal(eager_kept[0, :count], 1)
+        assert not eager_removed.any()
+    assert set(np.unique(computed_kept)) <= {0, 1}
+    assert set(np.unique(computed_removed)) <= {0, 1}
+
+
+def test_foreground_unsigned_full_capacity_streaming_matches_eager():
+    # All uint8 labels 0..255: 255 nonzero regions fill the entire unsigned
+    # label range. Streaming keeps the uint8 dtype and matches eager compact
+    # labels without tripping the capacity guard.
+    segmentation_data = np.arange(256, dtype=np.uint8).reshape(16, 16)
+    probability_data = np.ones(segmentation_data.shape, dtype=np.float32)
+    seg, _ = _lazy_segmentation_dtype(
+        segmentation_data,
+        "YX",
+        np.uint8,
+        name="full",
+        chunks=(8, 16),
+    )
+    fg, _ = _lazy_probability(probability_data, "YX", name="fg", chunks=(8, 16))
+    with streaming_mode(True):
+        kept, removed = remove_false_positives_by_foreground_probability_task(
+            segmentation=seg, foreground=fg, threshold=0.5
+        )
+    assert kept.lazy_data.dtype == np.dtype(np.uint8)
+    assert removed.lazy_data.dtype == np.dtype(np.uint8)
+    computed_kept, computed_removed = da.compute(
+        kept.lazy_data, removed.lazy_data, scheduler="single-threaded"
+    )
+    with streaming_mode(False):
+        expected_kept, expected_removed = (
+            remove_false_positives_by_foreground_probability_task(
+                segmentation=_eager_segmentation_dtype(
+                    segmentation_data, "YX", np.uint8, name="full"
+                ),
+                foreground=_eager_probability(probability_data, "YX", name="fg"),
+                threshold=0.5,
+            )
+        )
+    np.testing.assert_array_equal(computed_kept, expected_kept.get_data())
+    np.testing.assert_array_equal(computed_removed, expected_removed.get_data())
+    assert computed_kept.dtype == expected_kept.get_data().dtype == np.dtype(np.uint8)
+    assert (
+        computed_removed.dtype
+        == expected_removed.get_data().dtype
+        == np.dtype(np.uint8)
+    )
+    assert computed_kept.max() == 255
+    assert not computed_removed.any()
+
+
+def test_foreground_bool_and_signed_dtypes_refused_before_reads():
+    signed_data = np.arange(128, dtype=np.uint8).reshape(8, 16).astype(np.int8)
+    probability_data = np.ones((8, 16), dtype=np.float32)
+    seg_signed, signed_source = _lazy_segmentation_dtype(
+        signed_data,
+        "YX",
+        np.int8,
+        name="signed",
+        chunks=(4, 8),
+    )
+    fg_signed, signed_fg_source = _lazy_probability(
+        probability_data, "YX", name="fg", chunks=(4, 8)
+    )
+    bool_data = np.array(
+        [
+            [True, True, False, False],
+            [False, False, False, False],
+            [False, False, False, False],
+            [False, False, False, False],
+        ],
+        dtype=bool,
+    )
+    seg_bool, bool_source = _lazy_segmentation_dtype(
+        bool_data,
+        "YX",
+        bool,
+        name="boolean",
+        chunks=(2, 2),
+    )
+    fg_bool, bool_fg_source = _lazy_probability(
+        np.ones(bool_data.shape, dtype=np.float32),
+        "YX",
+        name="fg",
+        chunks=(2, 2),
+    )
+
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as signed_exc:
+            remove_false_positives_by_foreground_probability_task(
+                segmentation=seg_signed,
+                foreground=fg_signed,
+                threshold=0.5,
+            )
+        assert (
+            signed_exc.value.task_name
+            == "remove_false_positives_by_foreground_probability_task"
+        )
+        assert "signed integer" in signed_exc.value.reason
+        assert "upcasts" in signed_exc.value.reason
+        assert "int8" in signed_exc.value.reason
+
+        with pytest.raises(StreamingUnsupportedError) as bool_exc:
+            remove_false_positives_by_foreground_probability_task(
+                segmentation=seg_bool,
+                foreground=fg_bool,
+                threshold=0.5,
+            )
+        assert (
+            bool_exc.value.task_name
+            == "remove_false_positives_by_foreground_probability_task"
+        )
+        assert "integer dtype" in bool_exc.value.reason
+        assert "bool" in bool_exc.value.reason
+
+    assert (
+        signed_source.request_count
+        == signed_fg_source.request_count
+        == bool_source.request_count
+        == bool_fg_source.request_count
+        == 0
+    )
+
+    # Eager semantics are unchanged: saturating int8 labels upcast to uint8.
+    with streaming_mode(False):
+        eager_kept, eager_removed = (
+            remove_false_positives_by_foreground_probability_task(
+                segmentation=_eager_segmentation_dtype(
+                    signed_data, "YX", np.int8, name="signed"
+                ),
+                foreground=_eager_probability(probability_data, "YX", name="fg"),
+                threshold=0.5,
+            )
+        )
+    assert eager_kept.get_data().dtype == np.dtype(np.uint8)
+    assert eager_removed.get_data().dtype == np.dtype(np.uint8)
+
+
+def test_biggest_bool_and_signed_input_match_eager_output_dtype():
+    bool_data = np.array(
+        [
+            [True, True, False, False],
+            [False, False, False, False],
+            [False, False, False, False],
+            [False, False, False, False],
+        ],
+        dtype=bool,
+    )
+    signed_data = np.array(
+        [
+            [1, 1, 0, 0],
+            [2, 2, 2, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        ],
+        dtype=np.int8,
+    )
+    cases = [
+        (bool_data, bool, False),
+        (bool_data, bool, True),
+        (signed_data, np.int8, False),
+        (signed_data, np.int8, True),
+    ]
+    for index, (data, dtype, instance_could_be_zero) in enumerate(cases):
+        seg, source = _lazy_segmentation_dtype(
+            data,
+            "YX",
+            dtype,
+            name=f"dtype_{index}",
+            chunks=(2, 2),
+        )
+        with streaming_mode(True):
+            result = set_biggest_instance_to_zero_task(
+                image=seg,
+                instance_could_be_zero=instance_could_be_zero,
+            )
+        assert source.request_count == 0
+        # Bool input is promoted by eager np.where(cond, 0, seg) to int64;
+        # other integer dtypes are preserved.
+        expected_dtype = np.dtype(np.int64 if dtype is bool else dtype)
+        assert result.lazy_data.dtype == expected_dtype
+        computed = result.lazy_data.compute(scheduler="single-threaded")
+        with streaming_mode(False):
+            expected = set_biggest_instance_to_zero_task(
+                image=_eager_segmentation_dtype(data, "YX", dtype, name="eager"),
+                instance_could_be_zero=instance_could_be_zero,
+            )
+        expected_data = expected.get_data()
+        assert expected_data.dtype == expected_dtype
+        np.testing.assert_array_equal(computed, expected_data)
+
+
+@pytest.mark.parametrize(
     "layout,chunks",
     [("TYX", (1, 2, 2)), ("TZYX", (1, 2, 2, 2))],
 )
@@ -758,6 +1054,69 @@ def test_foreground_validation_failure_happens_before_staged_writes():
         assert not _is_full_region(region, segmentation_data.shape)
 
 
+def test_foreground_outputs_share_single_statistics_pass():
+    segmentation_data = np.array(
+        [
+            [1, 1, 0, 5],
+            [1, 0, 0, 5],
+            [2, 2, 0, 0],
+            [2, 0, 0, 0],
+        ],
+        dtype=np.uint16,
+    )
+    probability_data = np.array(
+        [
+            [0.9, 0.9, 0.0, 0.2],
+            [0.9, 0.0, 0.0, 0.2],
+            [0.1, 0.1, 0.0, 0.0],
+            [0.1, 0.0, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    seg, seg_source = _lazy_segmentation(
+        segmentation_data, "YX", name="seg", chunks=(2, 2)
+    )
+    fg, fg_source = _lazy_probability(probability_data, "YX", name="fg", chunks=(2, 2))
+
+    def build():
+        with streaming_mode(True):
+            return remove_false_positives_by_foreground_probability_task(
+                segmentation=seg, foreground=fg, threshold=0.5
+            )
+
+    kept_alone, _ = build()
+    fg_source.reset()
+    seg_source.reset()
+    kept_alone.lazy_data.compute(scheduler="single-threaded")
+    kept_alone_reads = fg_source.request_count
+
+    _, removed_alone = build()
+    fg_source.reset()
+    seg_source.reset()
+    removed_alone.lazy_data.compute(scheduler="single-threaded")
+    removed_alone_reads = fg_source.request_count
+
+    kept_both, removed_both = build()
+    fg_source.reset()
+    seg_source.reset()
+    da.compute(
+        kept_both.lazy_data,
+        removed_both.lazy_data,
+        scheduler="single-threaded",
+    )
+    both_reads = fg_source.request_count
+
+    # Four 2x2 statistics blocks: each foreground input block is read once
+    # for the shared statistics task, whether one or both outputs are computed.
+    assert kept_alone_reads == removed_alone_reads == both_reads == 4
+    assert both_reads < kept_alone_reads + removed_alone_reads
+    distinct_regions = {
+        tuple((entry.start, entry.stop) for entry in region)
+        for region in fg_source.requests
+    }
+    assert len(distinct_regions) == 4
+
+
 # --- Structural admission, lazy graph, and sparse table budget checks ---
 
 
@@ -919,6 +1278,222 @@ def test_sparse_table_budget_refusal_before_staged_writes(task, low_budget):
         assert fg_source.request_count > 0
         for region in fg_source.requests:
             assert not _is_full_region(region, probability_data.shape)
+
+
+def test_label_transform_working_set_estimates_apply_scratch_and_dual_outputs(
+    low_budget,
+):
+    segmentation_data = np.array(
+        [
+            [1, 1, 0, 0],
+            [1, 0, 0, 0],
+            [0, 0, 2, 2],
+            [0, 0, 2, 0],
+        ],
+        dtype=np.uint16,
+    )
+    probability_data = np.full(segmentation_data.shape, 0.75, dtype=np.float32)
+    seg, seg_source = _lazy_segmentation(
+        segmentation_data, "YX", name="seg", chunks=(2, 2)
+    )
+    fg, fg_source = _lazy_probability(probability_data, "YX", name="fg", chunks=(2, 2))
+
+    block_voxels = 4
+    label_itemsize = np.dtype(np.uint16).itemsize
+    apply_scratch = block_voxels * (17 + 2 * label_itemsize)
+    biggest_working_set = label_transform_working_set(
+        [seg.lazy_data], time_axes=(None,), foreground=False
+    )
+    assert biggest_working_set.task_scratch == apply_scratch
+    # The old 4*(itemsize+16)=72 scratch estimate gave an 88-byte unit; the
+    # apply temporaries need 84 scratch bytes (100 total) and must refuse.
+    old_biggest_total = 8 + 8 + block_voxels * (label_itemsize + 16)
+    low_budget(old_biggest_total)
+    with streaming_mode(True), pytest.raises(StreamingUnsupportedError) as biggest_exc:
+        set_biggest_instance_to_zero_task(image=seg)
+    assert "task_scratch" in biggest_exc.value.reason
+    assert seg_source.request_count == 0
+
+    foreground_working_set = label_transform_working_set(
+        [seg.lazy_data, fg.lazy_data],
+        time_axes=(None, None),
+        foreground=True,
+    )
+    assert foreground_working_set.output_buffers == 2 * (block_voxels * label_itemsize)
+    assert foreground_working_set.task_scratch == 2 * apply_scratch
+    # The old one-output/one-block estimate gave a 168-byte unit; dual
+    # foreground outputs and both apply scratch sets need 208 bytes.
+    old_foreground_total = (
+        24 + block_voxels * label_itemsize + (block_voxels * (label_itemsize + 32))
+    )
+    low_budget(old_foreground_total)
+    with (
+        streaming_mode(True),
+        pytest.raises(StreamingUnsupportedError) as foreground_exc,
+    ):
+        remove_false_positives_by_foreground_probability_task(
+            segmentation=seg, foreground=fg, threshold=0.5
+        )
+    assert "task_scratch" in foreground_exc.value.reason
+    assert seg_source.request_count == fg_source.request_count == 0
+
+    low_budget(foreground_working_set.total_bytes)
+    with streaming_mode(True):
+        kept, removed = remove_false_positives_by_foreground_probability_task(
+            segmentation=seg, foreground=fg, threshold=0.5
+        )
+    assert kept.is_lazy and removed.is_lazy
+    assert seg_source.request_count == fg_source.request_count == 0
+
+
+def test_sparse_table_budget_includes_merge_transient(low_budget):
+    # Two blocks with four labels each: the old table holds 4 labels, the new
+    # block adds 4 labels with one overlap, and the merged table holds 7.
+    segmentation_data = np.array(
+        [
+            [1, 2, 3, 4],
+            [1, 2, 3, 4],
+            [1, 5, 6, 7],
+            [1, 5, 6, 7],
+        ],
+        dtype=np.uint16,
+    )
+    seg, seg_source = _lazy_segmentation(
+        segmentation_data, "YX", name="seg", chunks=(2, 4)
+    )
+    sink = _CountingStagingSink()
+    working_set = label_transform_working_set(
+        [seg.lazy_data], time_axes=(None,), foreground=False
+    )
+    stats = _SparseLabelStats(np.dtype(np.uint16), with_sums=False)
+    final_table_bytes = stats.table_bytes(7)
+    merge_peak = max(
+        stats.merged_label_count_working_bytes(0, 4),
+        stats.merge_working_bytes(0, 4, 4),
+        stats.merged_label_count_working_bytes(4, 4),
+        stats.merge_working_bytes(4, 4, 7),
+    )
+    assert merge_peak > final_table_bytes
+
+    # Budgeting only the final table is insufficient during merge growth.
+    low_budget(working_set.total_bytes + final_table_bytes)
+    with streaming_mode(True):
+        result = set_biggest_instance_to_zero_task(image=seg)
+    staged = sink.wrap(result.lazy_data, "biggest")
+    assert seg_source.request_count == 0
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        staged.compute(scheduler="single-threaded")
+    assert "sparse label statistics table" in exc_info.value.reason
+    assert "exceeds" in exc_info.value.reason
+    assert sink.writes == []
+
+    # Just below the full old+new+merged transient peak still refuses.
+    low_budget(working_set.total_bytes + merge_peak - 1)
+    with streaming_mode(True):
+        result_at_peak = set_biggest_instance_to_zero_task(image=seg)
+    with pytest.raises(StreamingUnsupportedError):
+        result_at_peak.lazy_data.compute(scheduler="single-threaded")
+
+    # At the transient peak the graph computes and matches eager.
+    low_budget(working_set.total_bytes + merge_peak)
+    with streaming_mode(True):
+        result_at_budget = set_biggest_instance_to_zero_task(image=seg)
+    computed = result_at_budget.lazy_data.compute(scheduler="single-threaded")
+    with streaming_mode(False):
+        expected = set_biggest_instance_to_zero_task(
+            image=_eager_segmentation(segmentation_data, "YX", name="seg")
+        )
+    np.testing.assert_array_equal(computed, expected.get_data())
+
+
+def test_foreground_budget_accounts_for_both_live_lookups(low_budget):
+    budget = _LabelTransformBudget(
+        task_name="remove_false_positives_by_foreground_probability_task",
+        streaming_enabled=True,
+        decoded_input=0,
+        output_buffers=0,
+        block_scratch=0,
+        lookup_count=2,
+    )
+    with streaming_mode(True):
+        low_budget(3 + 2 * 5 - 1)
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            budget.check(
+                table_bytes=3,
+                lookup_bytes=5,
+                context="sparse label lookup table",
+            )
+        assert (
+            exc_info.value.task_name
+            == "remove_false_positives_by_foreground_probability_task"
+        )
+        assert "sparse label lookup table" in exc_info.value.reason
+        assert "exceeds" in exc_info.value.reason
+
+        low_budget(3 + 2 * 5)
+        budget.check(
+            table_bytes=3,
+            lookup_bytes=5,
+            context="sparse label lookup table",
+        )
+
+
+def test_label_postprocessing_headless_serial_runner_streaming(tmp_path):
+    segmentation_data = np.array(
+        [
+            [1, 1, 0, 5],
+            [1, 0, 0, 5],
+            [2, 2, 0, 0],
+            [2, 0, 0, 0],
+        ],
+        dtype=np.uint16,
+    )
+    probability_data = np.array(
+        [
+            [0.9, 0.9, 0.0, 0.2],
+            [0.9, 0.0, 0.0, 0.2],
+            [0.1, 0.1, 0.0, 0.0],
+            [0.1, 0.0, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    seg, seg_source = _lazy_segmentation(
+        segmentation_data, "YX", name="seg", chunks=(2, 2)
+    )
+    fg, fg_source = _lazy_probability(probability_data, "YX", name="fg", chunks=(2, 2))
+    dag_path = tmp_path / "workflow.yaml"
+    dag_path.write_text("infos: {}\ninputs: {}\nlist_tasks: []\n")
+    runner = SerialRunner(dag_path)
+    task = Task(
+        func="remove_false_positives_by_foreground_probability_task",
+        images_inputs={
+            "segmentation": seg.unique_name,
+            "foreground": fg.unique_name,
+        },
+        parameters={"threshold": 0.5},
+        outputs=["seg_fg_filtered", "seg_false_positives"],
+        node_type=NodeType.NODE,
+    )
+    var_space = {seg.unique_name: seg, fg.unique_name: fg}
+    with streaming_mode(True):
+        var_space = runner.run_task(task, var_space)
+    assert seg_source.request_count == fg_source.request_count == 0
+    kept = var_space["seg_fg_filtered"]
+    removed = var_space["seg_false_positives"]
+    assert kept.is_lazy and removed.is_lazy
+    computed_kept, computed_removed = da.compute(
+        kept.lazy_data, removed.lazy_data, scheduler="single-threaded"
+    )
+    with streaming_mode(False):
+        expected_kept, expected_removed = (
+            remove_false_positives_by_foreground_probability_task(
+                segmentation=_eager_segmentation(segmentation_data, "YX", name="seg"),
+                foreground=_eager_probability(probability_data, "YX", name="fg"),
+                threshold=0.5,
+            )
+        )
+    np.testing.assert_array_equal(computed_kept, expected_kept.get_data())
+    np.testing.assert_array_equal(computed_removed, expected_removed.get_data())
 
 
 def test_relabel_and_nuclei_correction_refused_before_reads():

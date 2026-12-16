@@ -18,9 +18,18 @@ from panseg.core.streaming import (
     set_streaming_mode,
     streaming_mode,
 )
+from panseg.core.timepoint_executor import (
+    BoundedTimepointExecutor,
+    TimepointExecutionResult,
+    TimepointPlan,
+    iter_timepoint_frames,
+    plan_timepoint_inputs,
+    run_bounded_timepoints,
+)
 
 __all__ = [
     "BUDGET_ENV_VAR",
+    "BoundedTimepointExecutor",
     "DeviceWorkingSet",
     "ExecutionMode",
     "ImageProperties",
@@ -29,6 +38,8 @@ __all__ = [
     "ResourceOwner",
     "StreamingCapability",
     "StreamingUnsupportedError",
+    "TimepointExecutionResult",
+    "TimepointPlan",
     "WorkingSet",
     "available_memory_bytes",
     "check_device_working_set",
@@ -37,7 +48,10 @@ __all__ = [
     "current_mode",
     "host_memory_budget",
     "is_streaming",
+    "iter_timepoint_frames",
+    "plan_timepoint_inputs",
     "remaining_host_memory",
+    "run_bounded_timepoints",
     "set_streaming_mode",
     "streaming_mode",
 ]

@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from panseg.core.image import (
+    _DEFAULT_IMAGE_NAME,
     PanSegImage,
     import_image,
     plan_streaming_export,
@@ -89,7 +90,13 @@ def import_image_task(
         if isinstance(input_path, Path):
             image_name = input_path.stem
         elif input_path:
-            image_name = min(input_path, key=natural_sort_key).stem
+            if len(input_path) == 1:
+                image_name = min(input_path, key=natural_sort_key).stem
+            else:
+                # Let the sequence import resolve the default name from the
+                # first selected member after any T-axis selection, matching
+                # direct import_image behavior.
+                image_name = _DEFAULT_IMAGE_NAME
         else:
             # a placeholder name: import_image rejects the empty selection
             image_name = "image"

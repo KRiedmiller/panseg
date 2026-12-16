@@ -173,6 +173,18 @@ def read_tiff_shape(path: Path) -> Optional[tuple[int, ...]]:
     return tuple([i for i in shape if i != 1])
 
 
+def read_tiff_series_shape(path: Path) -> tuple[int, ...]:
+    """Read the first TIFF series shape metadata-only (singleton axes dropped).
+
+    Mirrors the singleton squeeze applied by ``load_tiff`` without decoding
+    pixels, for pre-read validation of grouped file sequences.
+    """
+    with tifffile.TiffFile(path) as tiff:
+        if not tiff.series:
+            raise ValueError(f"TIFF file {path} has no image series")
+        return tuple(int(size) for size in tiff.series[0].shape if size != 1)
+
+
 def load_tiff(path: Path) -> np.ndarray:
     """
     Load a dataset from a tiff file and returns some meta info about it.

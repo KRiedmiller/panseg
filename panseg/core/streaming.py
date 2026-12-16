@@ -34,6 +34,11 @@ Extension seams for later streaming tickets
   declared streaming capability are refused by :func:`check_streaming_task`
   with :class:`StreamingUnsupportedError`; there is never a silent eager
   fallback in streaming mode.
+* Bounded timepoint execution: :mod:`panseg.core.timepoint_executor` owns the
+  metadata-only frame-pairing plan, per-admitted-timepoint admission callback,
+  bounded in-flight execution, ordered publication/release, progress and
+  failure/cancellation cleanup used by streaming ``@timepoint_map`` tasks and
+  later streaming algorithms.
 """
 
 from __future__ import annotations

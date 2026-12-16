@@ -287,9 +287,165 @@ def test_dtype_and_solver_label_ids_preserved():
     assert not np.array_equal(unique, np.arange(unique.size))
 
 
-def test_post_minsize_refused_in_streaming_function():
+def test_post_minsize_matches_eager_on_small_clusters():
     boundary, superpixels = _yk_fixture()
+    for post_minsize in (1, 4, 10):
+        eager = gasp(
+            boundary, superpixels=superpixels, beta=0.5, post_minsize=post_minsize
+        )
+        streamed = np.asarray(
+            streaming_gasp(boundary, superpixels, beta=0.5, post_minsize=post_minsize)
+        )
+        assert streamed.dtype == np.uint32
+        assert eager.dtype == np.uint32
+        np.testing.assert_array_equal(streamed, eager)
+        assert not np.any(streamed == 0)
+
+
+def _partitions_equal(left, right):
+    left = np.asarray(left)
+    right = np.asarray(right)
+    assert left.shape == right.shape
+    return np.array_equal(_canonical_partition(left), _canonical_partition(right))
+
+
+def _assert_post_minsize_parity(boundary, superpixels, *, beta, post_minsize):
+    eager_before = gasp(boundary, superpixels=superpixels, beta=beta, post_minsize=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        eager = gasp(
+            boundary,
+            superpixels=superpixels,
+            beta=beta,
+            post_minsize=post_minsize,
+        )
+        streamed = np.asarray(
+            streaming_gasp(
+                boundary,
+                superpixels,
+                beta=beta,
+                post_minsize=post_minsize,
+            )
+        )
+    assert streamed.dtype == np.uint32
+    assert eager.dtype == np.uint32
+    np.testing.assert_array_equal(streamed, eager)
+    assert not np.any(streamed == 0)
+    ids, counts = np.unique(eager_before, return_counts=True)
+    surviving = ids[(counts >= post_minsize) & (ids != 0)]
+    assert surviving.size > 0
+    surviving_mask = np.isin(eager_before, surviving)
+    np.testing.assert_array_equal(
+        streamed[surviving_mask], eager_before[surviving_mask]
+    )
+    removed_mask = ~surviving_mask
+    if np.any(removed_mask):
+        np.testing.assert_array_equal(
+            _canonical_partition(streamed[removed_mask]),
+            _canonical_partition(eager[removed_mask]),
+        )
+    return streamed
+
+
+def _adjacent_removals_fixture():
+    shape = (6, 8)
+    superpixels = np.empty(shape, dtype=np.uint32)
+    superpixels[:, 0:4] = 0
+    superpixels[0:3, 4:6] = 1
+    superpixels[3:6, 4:6] = 2
+    superpixels[:, 6:8] = 3
+    boundary = np.zeros(shape, dtype=np.float32)
+    boundary[:, 3] = 1.0
+    boundary[:, 5] = 1.0
+    boundary[2, 4:6] = 1.0
+    return boundary, superpixels
+
+
+def _border_touching_fixture():
+    shape = (6, 8)
+    superpixels = np.ones(shape, dtype=np.uint32)
+    superpixels[0, 0:2] = 0
+    boundary = np.zeros(shape, dtype=np.float32)
+    boundary[0, 1] = 1.0
+    boundary[1, 0:2] = 1.0
+    return boundary, superpixels
+
+
+def _cross_plane_fixture(z_count=4):
+    shape = (z_count, 8, 8)
+    z, y, x = np.indices(shape)
+    superpixels = (z * 2 + (x >= 3)).astype(np.uint32)
+    boundary = np.zeros(shape, dtype=np.float32)
+    boundary[:, :, 2] = 1.0
+    return boundary, superpixels
+
+
+def _fallback_component_fixture(z_count=8):
+    shape = (z_count, 8, 8)
+    z, y, x = np.indices(shape)
+    superpixels = (z * 2 + (x >= 3)).astype(np.uint32)
+    boundary = np.zeros(shape, dtype=np.float32)
+    boundary[:, :, 2] = 1.0
+    return boundary, superpixels
+
+
+@pytest.mark.parametrize(
+    "fixture, post_minsize",
+    [
+        (_adjacent_removals_fixture, 10),
+        (_border_touching_fixture, 10),
+        (_cross_plane_fixture, 120),
+    ],
+)
+def test_post_minsize_component_fixtures_match_eager(fixture, post_minsize):
+    boundary, superpixels = fixture()
+    streamed = _assert_post_minsize_parity(
+        boundary,
+        superpixels,
+        beta=0.5,
+        post_minsize=post_minsize,
+    )
+    if fixture is _border_touching_fixture:
+        # The removed component touches the top and left image borders.
+        assert np.all(streamed == 1)
+    if fixture is _cross_plane_fixture:
+        assert np.all(streamed == 1)
+        # All planes belong to the one removed cross-plane component.
+        assert streamed.shape[0] == 4
+
+
+def test_post_minsize_surviving_labels_and_removed_partition():
+    boundary, superpixels = _adjacent_removals_fixture()
+    for beta in (0.3, 0.5, 0.8):
+        _assert_post_minsize_parity(
+            boundary,
+            superpixels,
+            beta=beta,
+            post_minsize=10,
+        )
+
+
+def test_post_minsize_all_clusters_filtered_refuses_clearly():
     from panseg.core.streaming import StreamingUnsupportedError
 
-    with pytest.raises(StreamingUnsupportedError, match="ticket 33"):
-        streaming_gasp(boundary, superpixels, beta=0.5, post_minsize=1)
+    boundary, superpixels = _yk_fixture()
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        np.asarray(streaming_gasp(boundary, superpixels, beta=0.5, post_minsize=10_000))
+    assert "no GASP cluster survives" in exc_info.value.reason
+    assert "post_minsize" in exc_info.value.reason
+    assert exc_info.value.task_name == "clustering_segmentation_task"
+
+
+def test_post_minsize_background_pixels_filled_without_zeros():
+    shape = (4, 8, 8)
+    rng = np.random.default_rng(29)
+    superpixels = rng.integers(0, 7, size=shape).astype(np.int64)
+    superpixels[:, :2, -2:] = -1
+    boundary = rng.random(shape).astype(np.float32)
+    for post_minsize in (1, 20):
+        _assert_post_minsize_parity(
+            boundary,
+            superpixels,
+            beta=0.5,
+            post_minsize=post_minsize,
+        )

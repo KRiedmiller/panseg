@@ -6,6 +6,7 @@ import os
 import tempfile
 import threading
 import warnings
+from pathlib import Path
 
 import dask
 import dask.array as da
@@ -26,8 +27,13 @@ from panseg.core.streaming import (
     StreamingUnsupportedError,
     streaming_mode,
 )
+from panseg.functionals.segmentation import aio_streaming as aio_streaming_module
 from panseg.functionals.segmentation import gasp
 from panseg.functionals.segmentation import gasp_streaming as gasp_streaming_module
+from panseg.functionals.segmentation import streaming as streaming_module
+from panseg.functionals.segmentation.aio_streaming import (
+    check_aio_watershed_streaming,
+)
 from panseg.functionals.segmentation.gasp_streaming import (
     _GASP_BBOX_BYTES_PER_NODE,
     _GASP_BBOX_PLANE_BYTES_PER_VOXEL,
@@ -45,7 +51,11 @@ from panseg.io import h5 as h5_module
 from panseg.io import zarr_streaming as zarr_module
 from panseg.io.voxelsize import VoxelSize
 from panseg.tasks.io_tasks import export_image_task, import_image_task
-from panseg.tasks.segmentation_tasks import clustering_segmentation_task
+from panseg.tasks.segmentation_tasks import (
+    aio_watershed_task,
+    clustering_segmentation_task,
+    dt_watershed_task,
+)
 from panseg.tasks.workflow_handler import StreamingFrameContext, workflow_handler
 from tests.streaming.lazy_source import SliceLoggedSource
 from tests.streaming.zarr_fixtures import write_ome_zarr_image
@@ -454,14 +464,14 @@ def test_task_dispatch_lower_bound_refusal_zero_reads_and_ticket33_param(
 
     monkeypatch.setenv(BUDGET_ENV_VAR, str(10**9))
     with streaming_mode(True):
-        with pytest.raises(StreamingUnsupportedError, match="ticket 33"):
-            clustering_segmentation_task(
-                image=boundary_image,
-                over_segmentation=superpixel_image,
-                mode="gasp",
-                beta=0.5,
-                post_min_size=10,
-            )
+        result = clustering_segmentation_task(
+            image=boundary_image,
+            over_segmentation=superpixel_image,
+            mode="gasp",
+            beta=0.5,
+            post_min_size=10,
+        )
+    assert result.is_lazy
     assert boundary_source.request_count == 0
     assert superpixel_source.request_count == 0
 
@@ -595,9 +605,9 @@ def test_task_refuses_unsupported_modes_params_and_shapes_before_reads():
                 "image": boundary_image,
                 "over_segmentation": superpixel_image,
                 "mode": "gasp",
-                "post_min_size": 10,
+                "post_min_size": -1,
             },
-            "ticket 33",
+            "non-negative",
         ),
         (
             {
@@ -2482,3 +2492,739 @@ def test_headless_streaming_gasp_workflow_dispatch(tmp_path, monkeypatch):
             warnings.simplefilter("ignore")
             eager = gasp(boundary, superpixels=superpixels, beta=0.5, post_minsize=0)
         np.testing.assert_array_equal(output_data, eager.astype(np.uint16))
+
+
+def _record_temp_dirs(monkeypatch):
+    created = []
+    real_mkdtemp = streaming_module.tempfile.mkdtemp
+
+    def recording_mkdtemp(*args, **kwargs):
+        path = real_mkdtemp(*args, **kwargs)
+        created.append(Path(path))
+        return path
+
+    monkeypatch.setattr(streaming_module.tempfile, "mkdtemp", recording_mkdtemp)
+    return created
+
+
+def _post_minsize_lazy_fixture(shape=(3, 8, 8), seed=51, layout="ZYX"):
+    rng = np.random.default_rng(seed)
+    boundary = rng.random(shape).astype(np.float32)
+    if layout == "YX":
+        superpixels = _block_labels_2d(shape)
+    else:
+        superpixels = _block_labels_3d(shape)
+    chunks = tuple(1 for _ in shape[:-2]) + tuple(shape[-2:])
+    boundary_image, boundary_source = _make_lazy_image(
+        boundary, layout, name="boundary", chunks=chunks
+    )
+    superpixel_image, superpixel_source = _make_lazy_image(
+        superpixels,
+        layout,
+        name="superpixels",
+        semantic_type=SemanticType.SEGMENTATION,
+        chunks=chunks,
+    )
+    return (
+        boundary,
+        superpixels,
+        boundary_image,
+        boundary_source,
+        superpixel_image,
+        superpixel_source,
+    )
+
+
+def test_post_minsize_task_parity_uint32_metadata_and_cleanup():
+    (
+        boundary,
+        superpixels,
+        boundary_image,
+        boundary_source,
+        superpixel_image,
+        superpixel_source,
+    ) = _post_minsize_lazy_fixture(shape=(3, 8, 8), seed=52)
+    before_staging = _staging_files()
+    with streaming_mode(True):
+        result = clustering_segmentation_task(
+            image=boundary_image,
+            over_segmentation=superpixel_image,
+            mode="gasp",
+            beta=0.5,
+            post_min_size=8,
+        )
+    assert result.is_lazy
+    assert result.dtype == np.dtype("uint32")
+    assert result.shape == (3, 8, 8)
+    assert result.name == "boundary_gasp"
+    assert result.semantic_type == SemanticType.SEGMENTATION
+    assert boundary_source.request_count == 0
+    assert superpixel_source.request_count == 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        computed = np.asarray(result.lazy_data)
+        expected = gasp(boundary, superpixels=superpixels, beta=0.5, post_minsize=8)
+    assert computed.dtype == np.uint32
+    np.testing.assert_array_equal(computed, expected)
+    assert not np.any(computed == 0)
+    _assert_bounded_plane_requests(boundary_source, (3, 8, 8), max_request_volume=64)
+    _assert_bounded_plane_requests(superpixel_source, (3, 8, 8), max_request_volume=64)
+    result.release_runtime_resources()
+    assert _staging_files() == before_staging
+
+
+def test_post_minsize_structural_fixed_xy_plane_while_z_grows():
+    rng = np.random.default_rng(53)
+    yx_shape = (8, 8)
+    base_boundary = rng.random(yx_shape).astype(np.float32)
+    base_superpixels = _block_labels_2d(yx_shape)
+    max_request_volumes = {}
+
+    for z_count in (2, 6):
+        shape = (z_count,) + yx_shape
+        boundary = np.broadcast_to(base_boundary, shape).copy()
+        superpixels = np.empty(shape, dtype=np.uint32)
+        for z in range(z_count):
+            superpixels[z] = base_superpixels + z * 16
+        chunks = (1, 8, 8)
+        boundary_image, boundary_source = _make_lazy_image(
+            boundary, "ZYX", name=f"boundary_p{z_count}", chunks=chunks
+        )
+        superpixel_image, superpixel_source = _make_lazy_image(
+            superpixels,
+            "ZYX",
+            name=f"superpixels_p{z_count}",
+            semantic_type=SemanticType.SEGMENTATION,
+            chunks=chunks,
+        )
+        before_staging = _staging_files()
+        with streaming_mode(True):
+            result = clustering_segmentation_task(
+                image=boundary_image,
+                over_segmentation=superpixel_image,
+                mode="gasp",
+                beta=0.5,
+                post_min_size=8,
+            )
+        assert result.lazy_data.dtype == np.uint32
+        assert all(chunk == 1 for chunk in result.lazy_data.chunks[0])
+        sink = _CountingSink()
+        da.store(result.lazy_data, sink, lock=False)
+        assert sink.total_voxels == int(np.prod(shape))
+        assert sink.max_chunk_voxels == int(np.prod(yx_shape))
+        _assert_bounded_plane_requests(
+            boundary_source, shape, max_request_volume=64, max_z_extent=1
+        )
+        _assert_bounded_plane_requests(
+            superpixel_source, shape, max_request_volume=64, max_z_extent=1
+        )
+        max_request_volumes[z_count] = max(
+            _request_volume(region) for region in boundary_source.requests
+        )
+        result.release_runtime_resources()
+        assert _staging_files() == before_staging
+
+    assert max_request_volumes[2] == max_request_volumes[6] == 64
+
+
+def _fallback_fixture(z_count=8):
+    shape = (z_count, 8, 8)
+    z, y, x = np.indices(shape)
+    superpixels = (z * 2 + (x >= 3)).astype(np.uint32)
+    boundary = np.zeros(shape, dtype=np.float32)
+    boundary[:, :, 2] = 1.0
+    return boundary, superpixels
+
+
+def _fallback_budget(boundary, superpixels, plane_shape=(8, 8)):
+    features = accumulate_streaming_gasp_rag(boundary, superpixels, collect_bboxes=True)
+    return (
+        gasp_graph_working_set(
+            features.node_range,
+            len(features.uv),
+            collect_bboxes=True,
+            plane_shape=plane_shape,
+        ).total_bytes
+        + 100
+    )
+
+
+def test_post_minsize_component_bbox_exceeded_uses_checkerboard_slabs(monkeypatch):
+    boundary, superpixels = _fallback_fixture(z_count=8)
+    budget = _fallback_budget(boundary, superpixels)
+    assert gasp_component_working_set((8, 8, 3), halo=1).total_bytes > budget
+    monkeypatch.setenv(BUDGET_ENV_VAR, str(budget))
+    before_staging = _staging_files()
+
+    def forbid_local(*args, **kwargs):
+        raise AssertionError("component fill should use checkerboard slabs")
+
+    monkeypatch.setattr(gasp_streaming_module, "_fill_component_local", forbid_local)
+    watershed_shapes = []
+    real_watershed = gasp_streaming_module.bic.segmentation.watershed
+
+    def spy_watershed(height, markers):
+        watershed_shapes.append(tuple(np.asarray(height).shape))
+        return real_watershed(height, markers)
+
+    monkeypatch.setattr(
+        gasp_streaming_module.bic.segmentation, "watershed", spy_watershed
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        computed = np.asarray(
+            streaming_gasp(
+                boundary,
+                superpixels,
+                beta=0.5,
+                post_minsize=200,
+                streaming_enabled=True,
+            )
+        )
+        expected = gasp(boundary, superpixels=superpixels, beta=0.5, post_minsize=200)
+    np.testing.assert_array_equal(computed, expected)
+    assert not np.any(computed == 0)
+    assert len(watershed_shapes) >= 2
+    assert all(shape[1:] == (8, 8) for shape in watershed_shapes)
+    assert _staging_files() == before_staging
+
+
+def test_post_minsize_checkerboard_bounded_retries_refuse_and_cleanup(monkeypatch):
+    boundary, superpixels = _fallback_fixture(z_count=8)
+    budget = _fallback_budget(boundary, superpixels)
+    monkeypatch.setenv(BUDGET_ENV_VAR, str(budget))
+    before_staging = _staging_files()
+    monkeypatch.setattr(
+        gasp_streaming_module,
+        "_fill_component_local",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("component fill should use checkerboard slabs")
+        ),
+    )
+
+    def stalled_watershed(_height, markers):
+        # No component pixel is flooded: the bounded checkerboard fill must
+        # detect the lack of progress and refuse instead of looping forever.
+        return np.array(markers, dtype=np.uint32, copy=True)
+
+    monkeypatch.setattr(
+        gasp_streaming_module.bic.segmentation,
+        "watershed",
+        stalled_watershed,
+    )
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        np.asarray(
+            streaming_gasp(
+                boundary,
+                superpixels,
+                beta=0.5,
+                post_minsize=200,
+                streaming_enabled=True,
+            )
+        )
+    assert "checkerboard" in exc_info.value.reason
+    assert (
+        "no progress" in exc_info.value.reason or "zero pixel" in exc_info.value.reason
+    )
+    assert _staging_files() == before_staging
+
+
+def test_post_minsize_component_bbox_refusal_before_fill_reads(monkeypatch):
+    boundary, superpixels = _fallback_fixture(z_count=8)
+    budget = _fallback_budget(boundary, superpixels)
+    monkeypatch.setenv(BUDGET_ENV_VAR, str(budget))
+    monkeypatch.setattr(
+        gasp_streaming_module, "_GASP_COMPONENT_FILL_BYTES_PER_VOXEL", 10**6
+    )
+
+    def forbid_read(*args, **kwargs):
+        raise AssertionError("component fill must not read after bbox refusal")
+
+    monkeypatch.setattr(gasp_streaming_module, "_read_height_roi", forbid_read)
+    before_staging = _staging_files()
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        np.asarray(
+            streaming_gasp(
+                boundary,
+                superpixels,
+                beta=0.5,
+                post_minsize=200,
+                streaming_enabled=True,
+            )
+        )
+    assert "component" in exc_info.value.reason
+    assert "budget" in exc_info.value.reason
+    assert _staging_files() == before_staging
+
+
+def test_clustering_streaming_capability_accepts_post_minsize_metadata_only(
+    monkeypatch,
+):
+    (
+        _boundary,
+        _superpixels,
+        boundary_image,
+        boundary_source,
+        superpixel_image,
+        superpixel_source,
+    ) = _post_minsize_lazy_fixture(shape=(2, 4, 4), seed=54)
+    kwargs = {
+        "image": boundary_image,
+        "over_segmentation": superpixel_image,
+        "mode": "gasp",
+        "beta": 0.5,
+        "post_min_size": 5,
+    }
+    working_set = gasp_streaming_module.check_clustering_segmentation_streaming(kwargs)
+    expected_scratch = gasp_graph_working_set(
+        1, 0, collect_bboxes=True, plane_shape=(4, 4)
+    ).total_bytes
+    assert working_set.task_scratch == expected_scratch
+    assert boundary_source.request_count == 0
+    assert superpixel_source.request_count == 0
+
+    monkeypatch.setenv(BUDGET_ENV_VAR, str(working_set.total_bytes - 1))
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            clustering_segmentation_task(**kwargs)
+    assert "host memory budget" in exc_info.value.reason
+    assert boundary_source.request_count == 0
+    assert superpixel_source.request_count == 0
+
+
+def _aio_lazy_fixture(shape=(3, 8, 8), layout="ZYX", seed=55, t_spacing=None):
+    rng = np.random.default_rng(seed)
+    data = (rng.random(shape) * 0.8 + 0.1).astype(np.float32)
+    chunks = tuple(1 for _ in shape[:-2]) + tuple(shape[-2:])
+    image, source = _make_lazy_image(
+        data,
+        layout,
+        name="boundary",
+        chunks=chunks,
+        t_spacing=t_spacing,
+    )
+    return data, image, source
+
+
+def _eager_aio(data, layout, **kwargs):
+    image = _eager_image(data, layout, name="boundary")
+    with streaming_mode(False):
+        return aio_watershed_task(image=image, nuclei=None, **kwargs).get_data()
+
+
+@pytest.mark.parametrize(
+    "shape,layout,min_size",
+    [
+        ((10, 10), "YX", 2),
+        ((3, 8, 8), "ZYX", 1),
+        ((4, 8, 8), "ZYX", 2),
+    ],
+)
+def test_streaming_aio_watershed_gasp_matches_eager_and_sequential(
+    shape, layout, min_size
+):
+    data, image, source = _aio_lazy_fixture(shape=shape, layout=layout, seed=56)
+    stacked = layout == "ZYX"
+    before_staging = _staging_files()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with streaming_mode(True):
+            composite = aio_watershed_task(
+                image=image,
+                nuclei=None,
+                stacked=stacked,
+                blockwise=False,
+                min_size=min_size,
+                beta=0.5,
+                mode="gasp",
+            )
+            assert composite.is_lazy
+            assert composite.dtype == np.dtype("uint32")
+            assert composite.shape == shape
+            assert composite.name == "boundary_gasp"
+            assert composite.semantic_type == SemanticType.SEGMENTATION
+            assert source.request_count == 0
+            sequence_watershed = dt_watershed_task(
+                image=image,
+                stacked=stacked,
+                blockwise=False,
+                min_size=min_size,
+            )
+            sequence = clustering_segmentation_task(
+                image=image,
+                over_segmentation=sequence_watershed,
+                mode="gasp",
+                beta=0.5,
+                post_min_size=min_size,
+            )
+            computed = np.asarray(composite.lazy_data)
+            computed_sequence = np.asarray(sequence.lazy_data)
+            expected = _eager_aio(
+                data,
+                layout,
+                stacked=stacked,
+                blockwise=False,
+                min_size=min_size,
+                beta=0.5,
+                mode="gasp",
+            )
+    np.testing.assert_array_equal(computed, expected)
+    np.testing.assert_array_equal(computed, computed_sequence)
+    assert not np.any(computed == 0)
+    max_volume = int(np.prod(shape[-2:]))
+    _assert_bounded_plane_requests(source, shape, max_request_volume=max_volume)
+    composite.release_runtime_resources()
+    sequence.release_runtime_resources()
+    sequence_watershed.release_runtime_resources()
+    assert _staging_files() == before_staging
+
+
+def test_streaming_aio_watershed_gasp_store_cleanup_success_and_failure(
+    monkeypatch,
+):
+    data, image, source = _aio_lazy_fixture(seed=57)
+    created_dirs = _record_temp_dirs(monkeypatch)
+    before_staging = _staging_files()
+    with streaming_mode(True):
+        result = aio_watershed_task(
+            image=image,
+            nuclei=None,
+            stacked=True,
+            blockwise=False,
+            min_size=1,
+            beta=0.5,
+            mode="gasp",
+        )
+    assert source.request_count == 0
+    assert created_dirs == []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        computed = np.asarray(result.lazy_data)
+    assert created_dirs
+    assert all(not path.exists() for path in created_dirs)
+    assert _staging_files() == before_staging
+    result.release_runtime_resources()
+
+    # Failure while producing the watershed plane stream into the
+    # task-private store must delete the store and leave no GASP staging behind.
+    created_dirs.clear()
+    original_compute = streaming_module._StackedWatershedState._compute_plane
+    calls = {"count": 0}
+
+    def fail_second_plane(self, index):
+        calls["count"] += 1
+        if index == 1:
+            raise RuntimeError("injected watershed store failure")
+        return original_compute(self, index)
+
+    monkeypatch.setattr(
+        streaming_module._StackedWatershedState,
+        "_compute_plane",
+        fail_second_plane,
+    )
+    with streaming_mode(True):
+        failing = aio_watershed_task(
+            image=image,
+            nuclei=None,
+            stacked=True,
+            blockwise=False,
+            min_size=1,
+            beta=0.5,
+            mode="gasp",
+        )
+    with pytest.raises(RuntimeError, match="injected watershed store failure"):
+        np.asarray(failing.lazy_data)
+    assert calls["count"] == 2
+    assert created_dirs
+    assert all(not path.exists() for path in created_dirs)
+    assert _staging_files() == before_staging
+    assert failing.runtime_resources[0].is_aborted
+    failing.release_runtime_resources()
+
+    # Failure during the GASP projection/fill stage must delete the complete
+    # task-private store and the unpublished GASP staging file.
+    created_dirs.clear()
+    monkeypatch.setattr(
+        streaming_module._StackedWatershedState,
+        "_compute_plane",
+        original_compute,
+    )
+    monkeypatch.setattr(
+        gasp_streaming_module,
+        "_write_projection_staging",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            RuntimeError("injected GASP projection failure")
+        ),
+    )
+    with streaming_mode(True):
+        failing_gasp = aio_watershed_task(
+            image=image,
+            nuclei=None,
+            stacked=True,
+            blockwise=False,
+            min_size=1,
+            beta=0.5,
+            mode="gasp",
+        )
+    with pytest.raises(RuntimeError, match="injected GASP projection failure"):
+        np.asarray(failing_gasp.lazy_data)
+    assert created_dirs
+    assert all(not path.exists() for path in created_dirs)
+    assert _staging_files() == before_staging
+    assert failing_gasp.runtime_resources[0].is_aborted
+    failing_gasp.release_runtime_resources()
+    del data
+
+
+def test_streaming_aio_watershed_gasp_incremental_bounded_superpixel_store(
+    monkeypatch,
+):
+    data, image, source = _aio_lazy_fixture(shape=(4, 8, 8), seed=58)
+    plane_bytes = 8 * 8 * np.dtype(np.uint64).itemsize
+    recorded = []
+    real_write = streaming_module._StagedPlaneStore.write_plane
+
+    def recording_write(self, index, labels):
+        real_write(self, index, labels)
+        directory = self.directory
+        files = sorted(directory.glob("*.bin"))
+        recorded.append(
+            (
+                directory,
+                self.written_planes,
+                len(files),
+                sum(path.stat().st_size for path in files),
+            )
+        )
+
+    monkeypatch.setattr(
+        streaming_module._StagedPlaneStore, "write_plane", recording_write
+    )
+    before_staging = _staging_files()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with streaming_mode(True):
+            result = aio_watershed_task(
+                image=image,
+                nuclei=None,
+                stacked=True,
+                blockwise=False,
+                min_size=1,
+                beta=0.5,
+                mode="gasp",
+            )
+            computed = np.asarray(result.lazy_data)
+    assert computed.shape == (4, 8, 8)
+    assert recorded
+    directories = {path for path, _written, _count, _bytes in recorded}
+    assert directories
+    for _path, written, file_count, total_bytes in recorded:
+        assert file_count == written
+        assert total_bytes == written * plane_bytes
+    # Every staged store grew one plane at a time (no upfront full-volume
+    # allocation), reaching every intermediate plane count.
+    for directory in directories:
+        counts = {
+            count for path, _written, count, _bytes in recorded if path == directory
+        }
+        assert {1, 2, 3, 4}.issubset(counts)
+    assert all(not path.exists() for path in directories)
+    assert _staging_files() == before_staging
+    result.release_runtime_resources()
+    del data
+
+
+def test_streaming_aio_watershed_gasp_timeseries_independent_and_cleanup(
+    monkeypatch,
+):
+    shape = (2, 2, 8, 8)
+    rng = np.random.default_rng(59)
+    data = (rng.random(shape) * 0.8 + 0.1).astype(np.float32)
+    chunks = (1, 1, 8, 8)
+    image, source = _make_lazy_image(
+        data,
+        "TZYX",
+        name="boundary_t",
+        chunks=chunks,
+        t_spacing=2.0,
+    )
+    created_dirs = _record_temp_dirs(monkeypatch)
+    before_staging = _staging_files()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with streaming_mode(True):
+            result = aio_watershed_task(
+                image=image,
+                nuclei=None,
+                stacked=True,
+                blockwise=False,
+                min_size=1,
+                beta=0.5,
+                mode="gasp",
+            )
+            assert result.is_lazy
+            assert result.is_timeseries
+            assert result.image_layout == ImageLayout.TZYX
+            assert result.shape == shape
+            assert result.properties.t_spacing == 2.0
+            assert result.name == "boundary_t_gasp"
+            assert source.request_count == 0
+            computed = np.asarray(result.lazy_data)
+    expected = np.stack(
+        [
+            _eager_aio(
+                data[t],
+                "ZYX",
+                stacked=True,
+                blockwise=False,
+                min_size=1,
+                beta=0.5,
+                mode="gasp",
+            )
+            for t in range(shape[0])
+        ]
+    )
+    np.testing.assert_array_equal(computed, expected)
+    assert not np.any(computed == 0)
+    _assert_bounded_plane_requests(source, shape, max_request_volume=64)
+    assert created_dirs
+    assert all(not path.exists() for path in created_dirs)
+    assert _staging_files() == before_staging
+    result.release_runtime_resources()
+
+
+def test_streaming_aio_watershed_capability_and_refusals_before_reads(
+    monkeypatch,
+):
+    data, image, source = _aio_lazy_fixture(shape=(2, 4, 4), seed=60)
+    before_staging = _staging_files()
+    created_dirs = _record_temp_dirs(monkeypatch)
+    good = {
+        "image": image,
+        "nuclei": None,
+        "stacked": True,
+        "blockwise": False,
+        "min_size": 2,
+        "beta": 0.5,
+        "mode": "gasp",
+    }
+    cases = [
+        ({**good, "mode": "multicut"}, "mode='gasp'"),
+        ({**good, "blockwise": True}, "blockwise"),
+        ({**good, "stacked": False}, "stacked"),
+        ({**good, "beta": 1.5}, "beta"),
+        ({**good, "pixel_pitch": (1.0,)}, "pixel_pitch"),
+    ]
+    with streaming_mode(True):
+        for kwargs, reason_fragment in cases:
+            with pytest.raises(StreamingUnsupportedError) as exc_info:
+                aio_watershed_task(**kwargs)
+            assert reason_fragment in exc_info.value.reason
+            assert exc_info.value.task_name == "aio_watershed_task"
+    assert source.request_count == 0
+    assert created_dirs == []
+    assert _staging_files() == before_staging
+
+    derived_image = image.derive_new(
+        image.lazy_data * 2.0,
+        name="derived_boundary",
+    )
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError, match="seekable materialized"):
+            aio_watershed_task(**{**good, "image": derived_image})
+    assert source.request_count == 0
+    assert created_dirs == []
+
+    working_set = check_aio_watershed_streaming(good)
+    monkeypatch.setenv(BUDGET_ENV_VAR, str(working_set.total_bytes - 1))
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as wrapper_exc:
+            aio_watershed_task(**good)
+        assert "host memory budget" in wrapper_exc.value.reason
+        assert wrapper_exc.value.task_name == "aio_watershed_task"
+        registered = workflow_handler.func_registry.get_func("aio_watershed_task")
+        with pytest.raises(StreamingUnsupportedError) as headless_exc:
+            registered(**good)
+        assert headless_exc.value.task_name == "aio_watershed_task"
+    assert source.request_count == 0
+    assert created_dirs == []
+    assert _staging_files() == before_staging
+    del data
+
+
+def test_streaming_aio_cancellation_cleans_private_store_and_gasp_staging(
+    monkeypatch,
+):
+    data, image, source = _aio_lazy_fixture(shape=(3, 8, 8), seed=61)
+    created_dirs = _record_temp_dirs(monkeypatch)
+    before_staging = _staging_files()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with streaming_mode(True):
+            result = aio_watershed_task(
+                image=image,
+                nuclei=None,
+                stacked=True,
+                blockwise=False,
+                min_size=1,
+                beta=0.5,
+                mode="gasp",
+            )
+    result.lazy_data[0].compute(scheduler="single-threaded")
+    # The task-private superpixel store is deleted as soon as the solve
+    # completes; only the bounded output GASP staging remains for the result.
+    assert created_dirs
+    assert all(not path.exists() for path in created_dirs)
+    assert len(_staging_files() - before_staging) == 1
+    result.cancel_runtime_resources()
+    assert _staging_files() == before_staging
+    with pytest.raises(StreamingUnsupportedError, match="cancelled"):
+        result.lazy_data[1].compute(scheduler="single-threaded")
+    assert source.request_count > 0
+    del data
+
+
+def test_streaming_aio_bounded_export_repeated_plane_chunks(tmp_path):
+    data, image, source = _aio_lazy_fixture(shape=(3, 8, 8), seed=62)
+    before_staging = _staging_files()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with streaming_mode(True):
+            result = aio_watershed_task(
+                image=image,
+                nuclei=None,
+                stacked=True,
+                blockwise=False,
+                min_size=1,
+                beta=0.5,
+                mode="gasp",
+            )
+            export_image_task(
+                image=result,
+                export_directory=tmp_path / "exported",
+                name_pattern="result",
+                key="result",
+                scale_to_origin=False,
+                export_format="h5",
+                data_type="uint32",
+            )
+    with h5py.File(tmp_path / "exported" / "result.h5", "r") as output_file:
+        exported = output_file["result"][...]
+    expected = _eager_aio(
+        data,
+        "ZYX",
+        stacked=True,
+        blockwise=False,
+        min_size=1,
+        beta=0.5,
+        mode="gasp",
+    )
+    np.testing.assert_array_equal(exported, expected)
+    assert exported.dtype == np.uint32
+    assert not np.any(exported == 0)
+    # Sub-plane export chunks requested staged planes repeatedly, so the
+    # seekable staging file stays alive until the result releases it.
+    assert len(_staging_files() - before_staging) == 1
+    _assert_bounded_plane_requests(source, (3, 8, 8), max_request_volume=64)
+    result.release_runtime_resources()
+    assert _staging_files() == before_staging

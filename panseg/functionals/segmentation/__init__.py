@@ -1,3 +1,7 @@
+from panseg.functionals.segmentation.aio_streaming import (
+    check_aio_watershed_streaming,
+    streaming_aio_watershed_gasp,
+)
 from panseg.functionals.segmentation.gasp_streaming import (
     GaspRagFeatures,
     accumulate_streaming_gasp_rag,
@@ -27,6 +31,8 @@ from panseg.functionals.segmentation.streaming import (
 # Use __all__ to let type checkers know what is part of the public API.
 __all__ = [
     "GaspRagFeatures",
+    "check_aio_watershed_streaming",
+    "streaming_aio_watershed_gasp",
     "accumulate_streaming_gasp_rag",
     "build_gasp_projection_lut",
     "check_clustering_segmentation_streaming",

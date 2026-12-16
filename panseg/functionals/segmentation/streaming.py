@@ -219,10 +219,11 @@ class _StagedPlaneStore:
     """Task-private per-plane staged store for one streaming timepoint.
 
     This is the ticket-16 task-specific staged intermediate exception: no
-    generic spill layer exists; only streaming stacked watershed output is
-    staged. Each consumed plane is written to its own file in a private
-    directory created lazily on the first write, so disk use grows exactly
-    with produced planes and no full-volume file/memmap is allocated upfront.
+    generic spill layer exists; streaming stacked watershed output (including
+    the composite aio watershed stage reused by streaming GASP) is staged.
+    Each consumed plane is written to its own file in a private directory
+    created lazily on the first write, so disk use grows exactly with produced
+    planes and no full-volume file/memmap is allocated upfront.
     """
 
     def __init__(self, plane_shape: tuple[int, int], n_planes: int):

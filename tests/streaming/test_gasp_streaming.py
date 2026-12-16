@@ -972,6 +972,298 @@ def test_real_hdf5_and_zarr_coarse_storage_chunks_refused_with_plane_lazy_chunks
     assert zarr_reads == []
 
 
+def _make_coarse_storage_lazy(
+    tmp_path, monkeypatch, backend, reads, *, shape=(3, 4, 4)
+):
+    boundary = np.arange(int(np.prod(shape)), dtype=np.float32).reshape(shape)
+    if backend == "h5":
+        path = tmp_path / "coarse_storage.h5"
+        _write_h5_dataset(path, "boundary", boundary, (2, 4, 4))
+        original_read = h5_module.read_h5_region
+
+        def spy_read(path, key, selection):
+            reads.append(selection)
+            return original_read(path, key, selection)
+
+        spy_read.__module__ = "panseg.io.h5"
+        spy_read.__qualname__ = "read_h5_region"
+        monkeypatch.setattr(h5_module, "read_h5_region", spy_read)
+        reader = h5_module.H5StreamingReader(path, key="boundary", layout="ZYX")
+    else:
+        path = tmp_path / "coarse_storage.ome.zarr"
+        write_ome_zarr_image(
+            path,
+            boundary,
+            layout="zyx",
+            version="0.5",
+            pixel_size=(1.0, 1.0, 1.0),
+            unit=("um", "um", "um"),
+            chunks=(2, 4, 4),
+        )
+        original_read = zarr_module.read_zarr_region
+
+        def spy_read(path, array_path, selection):
+            reads.append(selection)
+            return original_read(path, array_path, selection)
+
+        spy_read.__module__ = "panseg.io.zarr_streaming"
+        spy_read.__qualname__ = "read_zarr_region"
+        monkeypatch.setattr(zarr_module, "read_zarr_region", spy_read)
+        reader = zarr_module.OMEZarrStreamingReader(
+            path, task_name="test_coarse_storage"
+        )
+    return reader.lazy_array(chunks=(1, 4, 4))
+
+
+@pytest.mark.parametrize("backend", ["h5", "zarr"])
+def test_merge_split_propagates_coarse_storage_marker_and_refuses(
+    tmp_path, monkeypatch, backend
+):
+    reads = []
+    coarse = _make_coarse_storage_lazy(tmp_path, monkeypatch, backend, reads)
+    left = PanSegImage(coarse, _properties("ZYX", name="boundary_left"))
+    right = PanSegImage(coarse, _properties("ZYX", name="boundary_right"))
+
+    merged = left.merge_with(right)
+    assert getattr(merged.lazy_data, "_panseg_source_block_shape", None) == (
+        1,
+        2,
+        4,
+        4,
+    )
+    channels = merged.split_channels()
+    assert len(channels) == 2
+    assert getattr(channels[0].lazy_data, "_panseg_source_block_shape", None) == (
+        2,
+        4,
+        4,
+    )
+
+    superpixels = _block_labels_3d((3, 4, 4))
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        streaming_gasp(
+            channels[0].lazy_data,
+            superpixels,
+            beta=0.5,
+            post_minsize=0,
+            streaming_enabled=True,
+        )
+    assert "plane-aligned" in exc_info.value.reason
+    assert "storage block shape (2, 4, 4)" in exc_info.value.reason
+    assert reads == []
+
+
+@pytest.mark.parametrize("backend", ["h5", "zarr"])
+@pytest.mark.parametrize("operation", ["flip", "transpose"])
+def test_direct_dask_flip_and_transpose_drop_marker_and_refuse_coarse_storage(
+    tmp_path, monkeypatch, backend, operation
+):
+    reads = []
+    coarse = _make_coarse_storage_lazy(tmp_path, monkeypatch, backend, reads)
+    if operation == "flip":
+        transformed = da.flip(coarse, axis=0)
+    else:
+        transformed = da.transpose(coarse, axes=(0, 2, 1))
+    assert not hasattr(transformed, "_panseg_source_block_shape")
+
+    superpixels = _block_labels_3d((3, 4, 4))
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        streaming_gasp(
+            transformed,
+            superpixels,
+            beta=0.5,
+            post_minsize=0,
+            streaming_enabled=True,
+        )
+    assert "plane-aligned" in exc_info.value.reason
+    assert reads == []
+
+
+def _known_h5_leaf_spy(tmp_path, monkeypatch, reads):
+    boundary = np.zeros((3, 4, 4), dtype=np.float32)
+    path = tmp_path / "leaf_selection.h5"
+    _write_h5_dataset(path, "boundary", boundary, (1, 4, 4))
+    original_read = h5_module.read_h5_region
+
+    def spy_read(path, key, selection=None, **kwargs):
+        reads.append((selection, kwargs))
+        return original_read(path, key, selection)
+
+    spy_read.__module__ = "panseg.io.h5"
+    spy_read.__qualname__ = "read_h5_region"
+    monkeypatch.setattr(h5_module, "read_h5_region", spy_read)
+    return path, spy_read
+
+
+@pytest.mark.parametrize("case", ["short", "kwargs", "nested_kwargs", "missing"])
+def test_short_kwargs_and_missing_leaf_selections_refused_before_reads(
+    tmp_path, monkeypatch, case
+):
+    reads = []
+    path, spy_read = _known_h5_leaf_spy(tmp_path, monkeypatch, reads)
+    if case == "short":
+        leaf = da.from_delayed(
+            dask.delayed(spy_read)(str(path), "boundary", (slice(0, 2),)),
+            shape=(2, 4, 4),
+            dtype=np.float32,
+        )[0:1]
+    elif case == "kwargs":
+        leaf = da.from_delayed(
+            dask.delayed(spy_read)(
+                str(path),
+                "boundary",
+                selection=(slice(0, 2), slice(0, 4), slice(0, 4)),
+            ),
+            shape=(1, 4, 4),
+            dtype=np.float32,
+        )
+    elif case == "nested_kwargs":
+        leaf = da.from_delayed(
+            dask.delayed(spy_read)(
+                str(path),
+                "boundary",
+                options={"selection": (slice(0, 2), slice(0, 4), slice(0, 4))},
+            ),
+            shape=(1, 4, 4),
+            dtype=np.float32,
+        )
+    else:
+        leaf = da.from_delayed(
+            dask.delayed(spy_read)(str(path), "boundary"),
+            shape=(1, 4, 4),
+            dtype=np.float32,
+        )
+
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        streaming_gasp(
+            leaf,
+            np.zeros((1, 4, 4), dtype=np.uint32),
+            beta=0.5,
+            post_minsize=0,
+            streaming_enabled=True,
+        )
+    assert "plane-aligned" in exc_info.value.reason
+    if case == "missing":
+        assert "no extractable region selection" in exc_info.value.reason
+    else:
+        assert "materialized reader task" in exc_info.value.reason
+    assert reads == []
+
+
+def test_short_zarr_leaf_selection_refused_before_reads(tmp_path, monkeypatch):
+    boundary = np.zeros((3, 4, 4), dtype=np.float32)
+    path = tmp_path / "leaf_selection.ome.zarr"
+    write_ome_zarr_image(
+        path,
+        boundary,
+        layout="zyx",
+        version="0.5",
+        pixel_size=(1.0, 1.0, 1.0),
+        unit=("um", "um", "um"),
+        chunks=(1, 4, 4),
+    )
+    reads = []
+    original_read = zarr_module.read_zarr_region
+
+    def spy_read(path, array_path, selection):
+        reads.append(selection)
+        return original_read(path, array_path, selection)
+
+    spy_read.__module__ = "panseg.io.zarr_streaming"
+    spy_read.__qualname__ = "read_zarr_region"
+    monkeypatch.setattr(zarr_module, "read_zarr_region", spy_read)
+    leaf = da.from_delayed(
+        dask.delayed(spy_read)(str(path), "s0", (slice(0, 2),)),
+        shape=(2, 4, 4),
+        dtype=np.float32,
+    )[0:1]
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        streaming_gasp(
+            leaf,
+            np.zeros((1, 4, 4), dtype=np.uint32),
+            beta=0.5,
+            post_minsize=0,
+            streaming_enabled=True,
+        )
+    assert "plane-aligned" in exc_info.value.reason
+    assert reads == []
+
+
+def test_padded_plane_aligned_zarr_chunks_accepted_and_decoded_footprint_accounted(
+    tmp_path,
+):
+    rng = np.random.default_rng(226)
+    shape = (3, 4, 4)
+    boundary = rng.random(shape).astype(np.float32)
+    superpixels = _block_labels_3d(shape)
+    boundary_path = tmp_path / "padded_boundary.ome.zarr"
+    superpixel_path = tmp_path / "padded_superpixels.ome.zarr"
+    for path, data in (
+        (boundary_path, boundary),
+        (superpixel_path, superpixels),
+    ):
+        write_ome_zarr_image(
+            path,
+            data,
+            layout="zyx",
+            version="0.5",
+            pixel_size=(1.0, 1.0, 1.0),
+            unit=("um", "um", "um"),
+            chunks=(1, 8, 8),
+        )
+    boundary_reader = zarr_module.OMEZarrStreamingReader(
+        boundary_path, task_name="test_padded_boundary"
+    )
+    superpixel_reader = zarr_module.OMEZarrStreamingReader(
+        superpixel_path, task_name="test_padded_superpixels"
+    )
+    boundary_chunk_bytes = 1 * 8 * 8 * np.dtype(np.float32).itemsize
+    superpixel_chunk_bytes = 1 * 8 * 8 * np.dtype(np.uint32).itemsize
+    assert boundary_reader.working_set().decoded_input == boundary_chunk_bytes
+    assert superpixel_reader.working_set().decoded_input == superpixel_chunk_bytes
+    boundary_array = boundary_reader.lazy_array(chunks=(1, 4, 4))
+    superpixel_array = superpixel_reader.lazy_array(chunks=(1, 4, 4))
+
+    dispatch_working_set = (
+        gasp_streaming_module.check_clustering_segmentation_streaming(
+            {
+                "image": PanSegImage(
+                    boundary_array, _properties("ZYX", name="padded_boundary")
+                ),
+                "over_segmentation": PanSegImage(
+                    superpixel_array,
+                    _properties(
+                        "ZYX",
+                        name="padded_superpixels",
+                        semantic_type=SemanticType.SEGMENTATION,
+                    ),
+                ),
+                "mode": "gasp",
+                "beta": 0.5,
+                "post_min_size": 0,
+            }
+        )
+    )
+    assert dispatch_working_set.decoded_input >= (
+        boundary_chunk_bytes + superpixel_chunk_bytes
+    )
+
+    output = streaming_gasp(
+        boundary_array,
+        superpixel_array,
+        beta=0.5,
+        post_minsize=0,
+        streaming_enabled=True,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        computed = np.asarray(output)
+        expected = gasp(boundary, superpixels=superpixels, beta=0.5, post_minsize=0)
+    np.testing.assert_array_equal(computed, expected)
+    for resource in getattr(output, "_panseg_runtime_resources", ()):
+        resource.release()
+
+
 def test_known_reader_allowlist_coarse_leaf_selection_refused_before_reads(tmp_path):
     boundary = np.zeros((3, 4, 4), dtype=np.float32)
     path = tmp_path / "known_reader.h5"

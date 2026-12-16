@@ -52,8 +52,14 @@ probability map and the superpixel layer:
   `dask.array.from_delayed(dask.delayed(lambda: recompute()))`) and derived
   blockwise/reduction expressions are refused before any read because they
   would recompute upstream work per plane. Every accepted leaf reader task is
-  also checked on the bounding selection it reads, so known HDF5/Zarr readers
-  with coarse read regions cannot bypass chunk validation. The validation
+  also checked on the bounding selection it reads (from both positional and
+  keyword arguments, including nested mapping values; short selections are
+  padded with full trailing slices before checking the leading axes), so known
+  HDF5/Zarr readers with coarse read regions cannot bypass chunk validation.
+  Known HDF5/Zarr reader provenance also requires the physical source-storage
+  marker to be present, so a direct Dask `transpose`/`flip`/`stack` that drops
+  runtime attributes cannot hide coarse storage chunks; the ticket-25 staged
+  plane reader remains an unmarked allowlisted exception. The validation
   inspects metadata and the lazy graph only; it cannot prove that an opted-in
   custom reader is efficient, so reader authors must keep region reads
   bounded.
@@ -64,6 +70,11 @@ probability map and the superpixel layer:
   materialize the whole intersecting chunk for each plane read. Coarse
   physical HDF5 storage chunks or Zarr chunks/shards are refused the same way
   even when the lazy read chunks were overridden to plane-aligned slices.
+  Storage chunks padded larger than the dataset extent are accepted on `Y`/`X`
+  when they form a single chunk spanning the plane (for example shape
+  `(3, 4, 4)` with Zarr chunks `(1, 8, 8)` and read chunks `(1, 4, 4)`), while
+  `Z`/`T` storage extent must still be 1; the adapter working set and task
+  admission include the full padded chunk decode footprint.
 
 Staging lifetime is tied to the lazy result: each timepoint's private staging
 file has a non-serialized `ResourceOwner`/`ResourceLease` attached to the

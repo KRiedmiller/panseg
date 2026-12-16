@@ -186,10 +186,14 @@ _STRUCTURAL_LAYER_PREFIXES = frozenset(
 # plane reader and the format adapters' region readers are provenance markers;
 # arbitrary user delayed closures are never accepted just because they have no
 # graph dependencies.
-_KNOWN_MATERIALIZED_READERS = frozenset(
+_HDF5_ZARR_READERS = frozenset(
     {
         ("panseg.io.h5", "read_h5_region"),
         ("panseg.io.zarr_streaming", "read_zarr_region"),
+    }
+)
+_KNOWN_MATERIALIZED_READERS = _HDF5_ZARR_READERS | frozenset(
+    {
         ("panseg.functionals.segmentation.streaming", "_read_staged_plane_task"),
     }
 )
@@ -319,17 +323,27 @@ def check_gasp_component_bounding_box(
     return working_set
 
 
+def _reader_identity(func: Any) -> tuple[Any, Any]:
+    raw = getattr(func, "__func__", func)
+    module = getattr(raw, "__module__", None)
+    qualname = getattr(raw, "__qualname__", None) or getattr(raw, "__name__", None)
+    return module, qualname
+
+
+def _is_hdf5_or_zarr_reader(func: Any) -> bool:
+    """True for known HDF5/Zarr region-reader tasks with physical storage."""
+    return _reader_identity(func) in _HDF5_ZARR_READERS
+
+
 def _is_known_materialized_reader(func: Any) -> bool:
     raw = getattr(func, "__func__", func)
     if getattr(raw, "__panseg_seekable_reader__", None):
         return True
-    module = getattr(raw, "__module__", None)
-    qualname = getattr(raw, "__qualname__", None) or getattr(raw, "__name__", None)
-    return (module, qualname) in _KNOWN_MATERIALIZED_READERS
+    return _reader_identity(raw) in _KNOWN_MATERIALIZED_READERS
 
 
 def _looks_like_region_selection(value: Any) -> bool:
-    if not isinstance(value, (tuple, list)) or len(value) < 2:
+    if not isinstance(value, (tuple, list)) or len(value) < 1:
         return False
     if not any(isinstance(entry, slice) for entry in value):
         return False
@@ -339,17 +353,31 @@ def _looks_like_region_selection(value: Any) -> bool:
     )
 
 
-def _find_region_selection(args: Any) -> tuple[Any, ...] | None:
-    """Find a region selection tuple (slices/ints) in a delayed task's args."""
-    if not isinstance(args, (tuple, list)):
-        return None
-    for arg in args:
-        if _looks_like_region_selection(arg):
-            return tuple(arg)
-        if isinstance(arg, (tuple, list)):
-            nested = _find_region_selection(arg)
+def _find_region_selection(value: Any) -> tuple[Any, ...] | None:
+    """Find a region selection tuple in task args/kwargs, including mappings."""
+    if isinstance(value, Mapping):
+        for nested_value in value.values():
+            nested = _find_region_selection(nested_value)
             if nested is not None:
                 return nested
+        return None
+    if not isinstance(value, (tuple, list)):
+        return None
+    if _looks_like_region_selection(value):
+        return tuple(value)
+    for item in value:
+        nested = _find_region_selection(item)
+        if nested is not None:
+            return nested
+    return None
+
+
+def _find_task_region_selection(task: Any) -> tuple[Any, ...] | None:
+    """Find a leaf reader's region selection in both task args and kwargs."""
+    for attr in ("args", "kwargs"):
+        selection = _find_region_selection(getattr(task, attr, None))
+        if selection is not None:
+            return selection
     return None
 
 
@@ -398,18 +426,23 @@ def _validate_reader_selection_alignment(
     plane-aligned final chunk grid while each leaf reader task still reads a
     coarse region and materializes several planes per plane read.  Validate
     the actual selection arguments carried by every accepted leaf reader task.
+    Short selections are padded with full trailing slices up to the array rank
+    before checking the leading and plane axes.
     """
+    ndim = len(array_shape)
+    entries = list(selection)
+    if len(entries) < ndim:
+        entries.extend([slice(None)] * (ndim - len(entries)))
+    selection = tuple(entries)
     n_entries = len(selection)
-    if n_entries < 2:
-        return
-    hints: tuple[int | None, ...] = (
-        tuple(int(size) for size in array_shape)
-        if n_entries == len(array_shape)
-        else (None,) * n_entries
-    )
+    plane_start = max(0, n_entries - 2)
     # Every axis before the trailing YX plane must read at most one plane.
-    for axis_index in range(n_entries - 2):
-        extent = _selection_extent(selection[axis_index], hints[axis_index])
+    # Leading slices without an explicit stop bound are unbounded: the outer
+    # array shape may have been cropped from a larger leaf read region, and
+    # dropped leading axes (for example a timepoint view) keep their original
+    # selection entries in the leaf task.
+    for axis_index in range(plane_start):
+        extent = _selection_extent(selection[axis_index], None)
         if extent is None or extent > 1:
             detail = "unbounded" if extent is None else str(extent)
             raise StreamingUnsupportedError(
@@ -424,11 +457,8 @@ def _validate_reader_selection_alignment(
     # Leaf reads must also stay within the plane extent used by admission
     # (cropping a larger source plane cannot hide its full read behind a
     # smaller final chunk grid).
-    for offset, axis_index in enumerate(range(n_entries - 2, n_entries)):
-        hint = (
-            hints[axis_index] if hints[axis_index] is not None else plane_shape[offset]
-        )
-        extent = _selection_extent(selection[axis_index], hint)
+    for offset, axis_index in enumerate(range(plane_start, n_entries)):
+        extent = _selection_extent(selection[axis_index], plane_shape[offset])
         if extent is not None and extent > int(plane_shape[offset]):
             raise StreamingUnsupportedError(
                 task_name,
@@ -551,7 +581,8 @@ def _validate_materialized_source(
             )
         func_name = getattr(func, "__name__", type(func).__name__)
         if marked_seekable or _is_known_materialized_reader(func):
-            selection = _find_region_selection(getattr(task, "args", None))
+            hdf5_zarr_reader = _is_hdf5_or_zarr_reader(func)
+            selection = _find_task_region_selection(task)
             if selection is not None:
                 _validate_reader_selection_alignment(
                     selection,
@@ -562,14 +593,33 @@ def _validate_materialized_source(
                     role=role,
                     task_name=task_name,
                 )
+            elif hdf5_zarr_reader:
+                raise StreamingUnsupportedError(
+                    task_name,
+                    f"{role} is not plane-aligned: materialized reader task "
+                    f"{func_name!r} for block {key!r} has no extractable region "
+                    "selection argument, so its physical read extent cannot be "
+                    "verified; refused before any read",
+                )
+            if hdf5_zarr_reader and not hasattr(array, "_panseg_source_block_shape"):
+                raise StreamingUnsupportedError(
+                    task_name,
+                    f"{role} is not plane-aligned: materialized reader task "
+                    f"{func_name!r} for block {key!r} has known HDF5/Zarr "
+                    "reader provenance but no source storage block metadata "
+                    "marker; the physical storage chunk/shard geometry cannot "
+                    "be verified (a direct Dask transpose/flip/stack outside "
+                    "core helpers drops runtime metadata markers), so the "
+                    "source is refused before any read",
+                )
             continue
         raise StreamingUnsupportedError(
             task_name,
-            f"{role} is not a seekable materialized source: dependency-free "
-            f"delayed reader task {func_name!r} for block {key!r} has no "
-            "seekable-source marker or known reader provenance; derived "
-            "delayed closures would recompute upstream work on each plane read "
-            "and are refused",
+            f"{role} is not a seekable materialized plane-aligned source: "
+            f"dependency-free delayed reader task {func_name!r} for block "
+            f"{key!r} has no seekable-source marker or known reader provenance; "
+            "derived delayed closures would recompute upstream work on each "
+            "plane read and are refused",
         )
 
 
@@ -587,32 +637,42 @@ def _validate_source_block_shape(
     storage chunk spans multiple planes still decodes the whole storage chunk
     per plane read, so it is refused exactly like a coarse Dask chunk grid.
     """
-    raw_block_shape = getattr(array, "_panseg_source_block_shape", None)
-    if raw_block_shape is None:
+    if not hasattr(array, "_panseg_source_block_shape"):
         return
+    raw_block_shape = getattr(array, "_panseg_source_block_shape")
+    if raw_block_shape is None:
+        raise StreamingUnsupportedError(
+            task_name,
+            f"{role} is not plane-aligned: source storage block metadata is "
+            "unavailable (mixed or malformed stacked physical chunk metadata), "
+            "so the storage chunk/shard geometry cannot be verified",
+        )
     try:
         block_shape = tuple(int(size) for size in raw_block_shape)
     except (TypeError, ValueError) as error:
         raise StreamingUnsupportedError(
             task_name,
-            f"{role} has malformed source storage block metadata {raw_block_shape!r}",
+            f"{role} is not plane-aligned: malformed source storage block "
+            f"metadata {raw_block_shape!r}",
         ) from error
     if len(block_shape) != array.ndim:
         raise StreamingUnsupportedError(
             task_name,
-            f"{role} source storage block metadata {block_shape!r} does not "
-            f"match array rank {array.ndim}",
+            f"{role} is not plane-aligned: source storage block metadata "
+            f"{block_shape!r} does not match array rank {array.ndim}",
         )
     for axis_index, axis in enumerate(axes):
         length = block_shape[axis_index]
         if axis in ("Y", "X"):
-            if length != int(array.shape[axis_index]):
+            # A storage chunk may be padded beyond the dataset extent on Y/X:
+            # the array still fits in a single chunk spanning the full plane.
+            if length < int(array.shape[axis_index]):
                 raise StreamingUnsupportedError(
                     task_name,
-                    f"{role} is not plane-aligned: streaming GASP requires the "
-                    "source storage chunk to span the full YX plane, got source "
-                    f"storage block shape {block_shape} (required chunk extent "
-                    f"{array.shape[axis_index]} on axis {axis})",
+                    f"{role} is not plane-aligned: streaming GASP requires one "
+                    "source storage chunk spanning the full YX plane, got "
+                    f"source storage block shape {block_shape} (required chunk "
+                    f"extent at least {array.shape[axis_index]} on axis {axis})",
                 )
         elif axis in ("T", "Z"):
             if length != 1:
@@ -673,6 +733,34 @@ def _validate_plane_chunk_alignment(
                 f"layout {axes!r}",
             )
     _validate_source_block_shape(array, axes, role, task_name)
+
+
+def _source_block_decode_bytes(array: Any) -> int:
+    """Decoded byte footprint of a source's physical storage chunk/shard.
+
+    Padded storage chunks (for example Zarr chunks larger than the dataset
+    plane on Y/X) decode their full chunk extent even though the array fits in
+    one chunk, so admission accounts the declared physical block shape rather
+    than the visible plane size.
+    """
+    if not isinstance(array, da.Array):
+        return 0
+    if not hasattr(array, "_panseg_source_block_shape"):
+        return 0
+    raw_block_shape = getattr(array, "_panseg_source_block_shape")
+    if raw_block_shape is None:
+        return 0
+    try:
+        block_shape = tuple(int(size) for size in raw_block_shape)
+    except (TypeError, ValueError):
+        return 0
+    if len(block_shape) != array.ndim or any(size <= 0 for size in block_shape):
+        return 0
+    try:
+        item_size = int(np.dtype(array.dtype).itemsize)
+    except TypeError:
+        return 0
+    return int(math.prod(block_shape)) * item_size
 
 
 class _PlaneSource:
@@ -1849,6 +1937,7 @@ def check_clustering_segmentation_streaming(
             task_name,
             f"beta must be in [0, 1], got {beta!r}",
         )
+    decoded_source_bytes = 0
     for role, source_image in (
         ("boundary probability map", image),
         ("superpixel layer", over_segmentation),
@@ -1856,13 +1945,16 @@ def check_clustering_segmentation_streaming(
         array = getattr(source_image, "lazy_data", source_image)
         _validate_materialized_source(array, role, task_name)
         _validate_plane_chunk_alignment(array, role, task_name, layout=layout_value)
+        decoded_source_bytes += _source_block_decode_bytes(array)
     plane_shape = tuple(int(size) for size in image.shape[-2:])
     lower_bound = gasp_graph_working_set(1, 0, plane_shape=plane_shape)
     return WorkingSet(
         unit_name=(
-            "streaming GASP superpixel graph lower bound (one superpixel node "
-            f"and one {plane_shape[0]}x{plane_shape[1]} plane scratch)"
+            "streaming GASP superpixel graph lower bound (one superpixel node, "
+            f"one {plane_shape[0]}x{plane_shape[1]} plane scratch and decoded "
+            "source storage blocks)"
         ),
+        decoded_input=decoded_source_bytes,
         task_scratch=lower_bound.total_bytes,
     )
 

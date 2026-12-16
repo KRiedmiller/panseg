@@ -671,13 +671,25 @@ class H5StreamingReader(FormatReader):
             raise RuntimeError("HDF5 reader has no resolved dataset key")
         chosen_chunks = self._read_chunk_shape if chunks is None else chunks
         self._validate_lazy_chunks(chosen_chunks)
-        return build_lazy_blocks(
+        lazy = build_lazy_blocks(
             self.metadata.shape,
             self.metadata.dtype,
             chosen_chunks,
             delayed_region_reader(read_h5_region, str(self.path), key),
             source_block_shape=self._storage_chunk_shape,
         )
+        if self._storage_chunk_shape is None:
+            # Contiguous datasets have no hidden physical storage chunk: a
+            # region read touches only the requested selection.  Attach an
+            # explicit plane-aligned marker so provenance validation can
+            # distinguish a known contiguous reader from a chunked reader
+            # whose runtime storage metadata was dropped by a direct Dask
+            # transpose/flip/stack outside the core helpers.
+            lazy._panseg_source_block_shape = tuple(
+                1 if index < lazy.ndim - 2 else int(size)
+                for index, size in enumerate(lazy.shape)
+            )
+        return lazy
 
     def close(self) -> None:
         # Every operation opens and closes its own short-lived handle.

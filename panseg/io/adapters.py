@@ -612,12 +612,17 @@ def build_lazy_blocks(
     dtype: np.dtype,
     chunks: Sequence[int] | tuple[tuple[int, ...], ...],
     block_factory: Callable[[tuple[slice, ...]], Any],
+    *,
+    source_block_shape: Sequence[int] | None = None,
 ) -> da.Array:
     """Build a Dask array from a grid of region-reading delayed blocks.
 
     ``block_factory`` receives each region selection and must return a Dask
     delayed object whose task is top-level picklable (path/key/selection only,
-    never a live format handle).
+    never a live format handle).  ``source_block_shape`` records the physical
+    storage chunk/shard extent so downstream admission checks can refuse a
+    coarse physical block even when the Dask read chunks were overridden to
+    plane-aligned slices.
     """
     shape = tuple(int(size) for size in shape)
     dtype = np.dtype(dtype)
@@ -646,6 +651,10 @@ def build_lazy_blocks(
     # block is an independent bounded region read from a seekable backing
     # store, never a derived lazy expression that recomputes upstream work.
     result._panseg_seekable_source = "materialized-region-reader"
+    if source_block_shape is not None:
+        result._panseg_source_block_shape = tuple(
+            int(size) for size in source_block_shape
+        )
     return result
 
 

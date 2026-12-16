@@ -39,23 +39,31 @@ Streaming GASP (`clustering_segmentation_task`, `mode="gasp"`,
 probability map and the superpixel layer:
 
 - A Dask source must be made of materialized region-reader blocks plus
-  metadata-only structural layers (slicing, stacking/concatenation, transpose,
-  rechunk). Streaming import adapters (HDF5, OME-Zarr) and the streaming
-  stacked watershed stage mark their lazy output with the seekable-source
-  contract. Custom readers must opt in through the explicit marker protocol:
-  set `_panseg_seekable_source` on the lazy array, or
+  metadata-only structural layers (slicing, stacking/concatenation, transpose).
+  Rechunk/rechunk_merge layers are refused because changing block granularity
+  (for example coarse `Z=2` blocks rechunked to plane-aligned `Z=1` chunks)
+  would still materialize the original coarse source block on every plane
+  read. Streaming import adapters (HDF5, OME-Zarr) and the streaming stacked
+  watershed stage mark their lazy output with the seekable-source contract.
+  Custom readers must opt in through the explicit marker protocol: set
+  `_panseg_seekable_source` on the lazy array, or
   `__panseg_seekable_reader__` on the top-level region-reader function.
   Dependency-free delayed closures without that provenance (for example
   `dask.array.from_delayed(dask.delayed(lambda: recompute()))`) and derived
   blockwise/reduction expressions are refused before any read because they
-  would recompute upstream work per plane. The validation inspects metadata
-  and the lazy graph only; it cannot prove that an opted-in custom reader is
-  efficient, so reader authors must keep region reads bounded.
+  would recompute upstream work per plane. Every accepted leaf reader task is
+  also checked on the bounding selection it reads, so known HDF5/Zarr readers
+  with coarse read regions cannot bypass chunk validation. The validation
+  inspects metadata and the lazy graph only; it cannot prove that an opted-in
+  custom reader is efficient, so reader authors must keep region reads
+  bounded.
 - Chunks must be plane aligned: chunk extent 1 along every `Z` chunk for 3D
   (and along `T` at task dispatch for a timeseries), with one chunk spanning
   the full `YX` plane; 2D `YX` input is a single chunk. Coarser multi-plane
   chunks are refused structurally before any read because Dask would
-  materialize the whole intersecting chunk for each plane read.
+  materialize the whole intersecting chunk for each plane read. Coarse
+  physical HDF5 storage chunks or Zarr chunks/shards are refused the same way
+  even when the lazy read chunks were overridden to plane-aligned slices.
 
 Staging lifetime is tied to the lazy result: each timepoint's private staging
 file has a non-serialized `ResourceOwner`/`ResourceLease` attached to the
@@ -76,9 +84,11 @@ The GASP admission model charges the superpixel node range, edge count and the
 per-plane accumulation scratch (edge-deduplication arrays and, for ticket 33,
 cross-plane bounding-box sort/coordinate arrays). Calibration evidence lives in
 `tests/streaming/test_gasp_calibration.py`: deterministic `tracemalloc` peaks
-of about 62 B/voxel for plane edge scratch, 83 B/voxel for bounding-box union
-updates, and 195 B/edge including Python accumulation dictionaries, plus
-subprocess RSS checks of the ELF graph and GASP solver below 192 B/node and
-320 B/edge. The declared constants (192 B/node, 320 B/edge, 128 B/voxel plane
-scratch, plus 48 B/node and 96 B/voxel when collecting bounding boxes) round
-those measurements up.
+of about 58 B/voxel for plane edge scratch, 83 B/voxel for bounding-box union
+updates, and 193 B/edge including Python accumulation dictionaries on
+512x512 labels, plus a fresh-subprocess `resource.ru_maxrss` measurement of
+the ELF graph and GASP solver on a 512x512 synthetic graph (262144 nodes,
+523264 grid edges) measuring about 150 B/node and 197 B/edge incremental. The
+declared constants (192 B/node, 320 B/edge, 128 B/voxel plane scratch, plus
+48 B/node and 96 B/voxel when collecting bounding boxes) round those
+measurements up.

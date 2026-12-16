@@ -4,7 +4,7 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal, Optional, Self, Sequence, TypeGuard
+from typing import Any, Callable, Literal, Optional, Self, Sequence, TypeGuard
 from uuid import UUID, uuid4
 
 import dask
@@ -62,13 +62,21 @@ def _is_lazy_array(data) -> TypeGuard[da.Array]:
     return isinstance(data, da.Array)
 
 
-def _inherit_array_runtime_attrs(source: ArrayLike, target: ArrayLike) -> ArrayLike:
+def _inherit_array_runtime_attrs(
+    source: ArrayLike,
+    target: ArrayLike,
+    *,
+    block_shape_transform: Callable[[tuple[int, ...]], tuple[int, ...] | None]
+    | None = None,
+) -> ArrayLike:
     """Carry non-serialized runtime attributes across derived lazy arrays.
 
     Runtime resources keep backing stores and staged intermediates alive for
     lazy graphs; the seekable-source marker states the reader provenance
-    contract. Neither attribute ever enters image properties or serialized
-    workflow metadata.
+    contract, and the source-block-shape marker records the physical storage
+    chunk/shard extent so admission checks survive view transformations.
+    Neither attribute ever enters image properties or serialized workflow
+    metadata.
     """
     if not (_is_lazy_array(source) and _is_lazy_array(target)):
         return target
@@ -77,6 +85,15 @@ def _inherit_array_runtime_attrs(source: ArrayLike, target: ArrayLike) -> ArrayL
         target._panseg_runtime_resources = list(resources)
     if hasattr(source, "_panseg_seekable_source"):
         target._panseg_seekable_source = getattr(source, "_panseg_seekable_source")
+    if hasattr(source, "_panseg_source_block_shape"):
+        marker = tuple(getattr(source, "_panseg_source_block_shape"))
+        transformed = (
+            block_shape_transform(marker)
+            if block_shape_transform is not None
+            else marker
+        )
+        if transformed is not None:
+            target._panseg_source_block_shape = transformed
     return target
 
 
@@ -84,7 +101,17 @@ def _moveaxis(data: ArrayLike, source: int, destination: int) -> ArrayLike:
     """Move an axis without computing lazy arrays."""
     if _is_lazy_array(data):
         moved = da.moveaxis(data, source, destination)
-        return _inherit_array_runtime_attrs(data, moved)
+
+        def _transform(marker: tuple[int, ...]) -> tuple[int, ...] | None:
+            if len(marker) != data.ndim:
+                return None
+            values = list(marker)
+            values.insert(destination, values.pop(source))
+            return tuple(values)
+
+        return _inherit_array_runtime_attrs(
+            data, moved, block_shape_transform=_transform
+        )
     return np.moveaxis(data, source, destination)
 
 
@@ -94,7 +121,15 @@ def _take_axis(data: ArrayLike, index: int, axis: int) -> ArrayLike:
         key: list[slice | int] = [slice(None)] * data.ndim
         key[axis] = index
         selected = data[tuple(key)]
-        return _inherit_array_runtime_attrs(data, selected)
+
+        def _transform(marker: tuple[int, ...]) -> tuple[int, ...] | None:
+            if len(marker) != data.ndim:
+                return None
+            return marker[:axis] + marker[axis + 1 :]
+
+        return _inherit_array_runtime_attrs(
+            data, selected, block_shape_transform=_transform
+        )
     return np.take(data, index, axis=axis)
 
 
@@ -123,8 +158,17 @@ def _stack_arrays(arrays: Sequence[ArrayLike], axis: int) -> ArrayLike:
 def _transpose_array(data: ArrayLike, axes: Sequence[int]) -> ArrayLike:
     """Transpose an array without computing lazy data."""
     if _is_lazy_array(data):
-        transposed = da.transpose(data, axes=tuple(int(axis) for axis in axes))
-        return _inherit_array_runtime_attrs(data, transposed)
+        normalized_axes = tuple(int(axis) for axis in axes)
+        transposed = da.transpose(data, axes=normalized_axes)
+
+        def _transform(marker: tuple[int, ...]) -> tuple[int, ...] | None:
+            if len(marker) != len(normalized_axes):
+                return None
+            return tuple(marker[axis] for axis in normalized_axes)
+
+        return _inherit_array_runtime_attrs(
+            data, transposed, block_shape_transform=_transform
+        )
     return np.transpose(data, axes=tuple(int(axis) for axis in axes))
 
 

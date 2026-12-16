@@ -785,6 +785,229 @@ def test_plane_chunk_alignment_refused_before_reads(shape, layout, chunks):
     assert superpixel_source.request_count == 0
 
 
+def test_coarse_materialized_source_rechunked_refused_before_reads():
+    rng = np.random.default_rng(221)
+    shape = (4, 4, 4)
+    boundary = rng.random(shape).astype(np.float32)
+    superpixels = _block_labels_3d(shape)
+    boundary_image, boundary_source = _make_lazy_image(
+        boundary, "ZYX", name="boundary", chunks=(2, 4, 4)
+    )
+    superpixel_image, superpixel_source = _make_lazy_image(
+        superpixels,
+        "ZYX",
+        name="superpixels",
+        semantic_type=SemanticType.SEGMENTATION,
+        chunks=(1, 4, 4),
+    )
+    # Rechunking the coarse Z=2 source to a plane-aligned Z=1 grid must not
+    # pass: every plane read would still materialize the original coarse block.
+    rechunked_boundary = boundary_image.derive_new(
+        boundary_image.lazy_data.rechunk((1, 4, 4)),
+        name="boundary_rechunked",
+    )
+
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            clustering_segmentation_task(
+                image=rechunked_boundary,
+                over_segmentation=superpixel_image,
+                mode="gasp",
+                beta=0.5,
+                post_min_size=0,
+            )
+    assert "rechunk" in exc_info.value.reason or "granularity" in exc_info.value.reason
+    assert boundary_source.request_count == 0
+    assert superpixel_source.request_count == 0
+
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        streaming_gasp(
+            boundary_image.lazy_data.rechunk((1, 4, 4)),
+            superpixel_image.lazy_data,
+            beta=0.5,
+            post_minsize=0,
+            streaming_enabled=True,
+        )
+    assert "rechunk" in exc_info.value.reason or "granularity" in exc_info.value.reason
+    assert boundary_source.request_count == 0
+    assert superpixel_source.request_count == 0
+
+
+def test_sliced_coarse_materialized_leaf_refused_before_reads():
+    rng = np.random.default_rng(222)
+    shape = (4, 4, 4)
+    boundary = rng.random(shape).astype(np.float32)
+    superpixels = _block_labels_3d(shape)
+    boundary_source = SliceLoggedSource(boundary)
+    coarse_boundary = boundary_source.to_dask(chunks=(2, 4, 4))
+    # Slicing down to one plane makes the final Dask chunk grid look
+    # plane-aligned while the leaf delayed task still reads the coarse Z=2
+    # source block.
+    sliced_boundary = coarse_boundary[0:1]
+
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        streaming_gasp(
+            sliced_boundary,
+            superpixels[0:1],
+            beta=0.5,
+            post_minsize=0,
+            streaming_enabled=True,
+        )
+    assert "plane-aligned" in exc_info.value.reason
+    assert "materialized reader task" in exc_info.value.reason
+    assert boundary_source.request_count == 0
+
+
+def test_t_spanning_chunk_refused_at_dispatch_before_reads():
+    rng = np.random.default_rng(223)
+    shape = (2, 2, 4, 4)
+    boundary = rng.random(shape).astype(np.float32)
+    superpixels = rng.integers(0, 3, size=shape).astype(np.uint32)
+    chunks = (2, 1, 4, 4)
+    boundary_image, boundary_source = _make_lazy_image(
+        boundary, "TZYX", name="boundary", chunks=chunks
+    )
+    superpixel_image, superpixel_source = _make_lazy_image(
+        superpixels,
+        "TZYX",
+        name="superpixels",
+        semantic_type=SemanticType.SEGMENTATION,
+        chunks=chunks,
+    )
+
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            clustering_segmentation_task(
+                image=boundary_image,
+                over_segmentation=superpixel_image,
+                mode="gasp",
+                beta=0.5,
+                post_min_size=0,
+            )
+    assert "plane-aligned" in exc_info.value.reason
+    assert "chunk" in exc_info.value.reason
+    assert "axis 0" in exc_info.value.reason or "T" in exc_info.value.reason
+    assert boundary_source.request_count == 0
+    assert superpixel_source.request_count == 0
+
+
+def test_real_hdf5_and_zarr_coarse_storage_chunks_refused_with_plane_lazy_chunks(
+    tmp_path, monkeypatch
+):
+    rng = np.random.default_rng(224)
+    shape = (3, 4, 4)
+    boundary = rng.random(shape).astype(np.float32)
+    z, y, x = np.indices(shape)
+    superpixels = (z * 4 + (y // 2) * 2 + x // 2).astype(np.uint32)
+    h5_reads = []
+    zarr_reads = []
+    original_h5_read = h5_module.read_h5_region
+    original_zarr_read = zarr_module.read_zarr_region
+
+    def spy_h5_read(path, key, selection):
+        h5_reads.append(selection)
+        return original_h5_read(path, key, selection)
+
+    def spy_zarr_read(path, array_path, selection):
+        zarr_reads.append(selection)
+        return original_zarr_read(path, array_path, selection)
+
+    monkeypatch.setattr(h5_module, "read_h5_region", spy_h5_read)
+    monkeypatch.setattr(zarr_module, "read_zarr_region", spy_zarr_read)
+
+    h5_path = tmp_path / "coarse.h5"
+    _write_h5_dataset(h5_path, "boundary", boundary, (2, 4, 4))
+    _write_h5_dataset(h5_path, "superpixels", superpixels, (2, 4, 4))
+    h5_boundary_reader = h5_module.H5StreamingReader(
+        h5_path, key="boundary", layout="ZYX"
+    )
+    h5_superpixel_reader = h5_module.H5StreamingReader(
+        h5_path, key="superpixels", layout="ZYX"
+    )
+    h5_boundary = h5_boundary_reader.lazy_array(chunks=(1, 4, 4))
+    h5_superpixels = h5_superpixel_reader.lazy_array(chunks=(1, 4, 4))
+
+    zarr_boundary_path = tmp_path / "boundary.ome.zarr"
+    zarr_superpixels_path = tmp_path / "superpixels.ome.zarr"
+    for path, data in (
+        (zarr_boundary_path, boundary),
+        (zarr_superpixels_path, superpixels),
+    ):
+        write_ome_zarr_image(
+            path,
+            data,
+            layout="zyx",
+            version="0.5",
+            pixel_size=(1.0, 1.0, 1.0),
+            unit=("um", "um", "um"),
+            chunks=(2, 4, 4),
+        )
+    zarr_boundary_reader = zarr_module.OMEZarrStreamingReader(
+        zarr_boundary_path, task_name="test_zarr_boundary"
+    )
+    zarr_superpixel_reader = zarr_module.OMEZarrStreamingReader(
+        zarr_superpixels_path, task_name="test_zarr_superpixels"
+    )
+    zarr_boundary = zarr_boundary_reader.lazy_array(chunks=(1, 4, 4))
+    zarr_superpixels = zarr_superpixel_reader.lazy_array(chunks=(1, 4, 4))
+
+    for boundary_array, superpixel_array in (
+        (h5_boundary, h5_superpixels),
+        (zarr_boundary, zarr_superpixels),
+    ):
+        # Final Dask chunks are plane aligned, but the physical storage chunk
+        # is Z=2 and would decode two planes per plane read.
+        assert all(length == 1 for length in boundary_array.chunks[0])
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            streaming_gasp(
+                boundary_array,
+                superpixel_array,
+                beta=0.5,
+                post_minsize=0,
+                streaming_enabled=True,
+            )
+        assert "plane-aligned" in exc_info.value.reason
+        assert "storage block shape (2, 4, 4)" in exc_info.value.reason
+    assert h5_reads == []
+    assert zarr_reads == []
+
+
+def test_known_reader_allowlist_coarse_leaf_selection_refused_before_reads(tmp_path):
+    boundary = np.zeros((3, 4, 4), dtype=np.float32)
+    path = tmp_path / "known_reader.h5"
+    _write_h5_dataset(path, "boundary", boundary, (1, 4, 4))
+    reads = []
+    original_read = h5_module.read_h5_region
+
+    def reader(path, key, selection):
+        reads.append(selection)
+        return original_read(path, key, selection)
+
+    # Match the HDF5 known-reader allowlist provenance without adding the
+    # explicit seekable-source marker to the Dask array.
+    reader.__module__ = "panseg.io.h5"
+    reader.__qualname__ = "read_h5_region"
+    coarse_selection = (slice(0, 2), slice(0, 4), slice(0, 4))
+    coarse_boundary = da.from_delayed(
+        dask.delayed(reader)(str(path), "boundary", coarse_selection),
+        shape=(1, 4, 4),
+        dtype=np.float32,
+    )
+    assert not hasattr(coarse_boundary, "_panseg_seekable_source")
+
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        streaming_gasp(
+            coarse_boundary,
+            np.zeros((1, 4, 4), dtype=np.uint32),
+            beta=0.5,
+            post_minsize=0,
+            streaming_enabled=True,
+        )
+    assert "plane-aligned" in exc_info.value.reason
+    assert "materialized reader task" in exc_info.value.reason
+    assert reads == []
+
+
 def test_dependency_free_delayed_closure_and_unmarked_reader_refused_before_reads():
     shape = (2, 4, 4)
     rng = np.random.default_rng(202)

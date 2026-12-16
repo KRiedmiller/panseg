@@ -37,13 +37,20 @@ tasks.  Any other dependency-free delayed closure, such as
 ``da.from_delayed(delayed(lambda: recompute()))``, is refused metadata-only
 before reads because it would recompute upstream work per plane.  Arbitrary
 custom Dask readers must opt in through the explicit marker protocol; derived
-blockwise/reduction expressions are always refused.
+blockwise/reduction expressions and rechunk/rechunk_merge layers (which can
+change source block granularity behind a plane-aligned final chunk grid) are
+always refused.  Every accepted leaf reader task's selection arguments are
+also checked for the bounding region so a coarse reader block cannot hide
+behind a smaller declared Dask block.
 
 Sources must additionally provide one bounded XY chunk per plane: for 3D,
 chunk extent 1 along every Z chunk (and along T at task dispatch for a
 timeseries) and a single chunk spanning Y and X; for 2D a single YX chunk.
 Coarse multi-plane chunks are refused structurally before any read because
-Dask would materialize the whole intersecting chunk per plane.
+Dask would materialize the whole intersecting chunk per plane.  Format
+readers attach their physical storage chunk/shard shape so coarse HDF5 or
+Zarr storage chunks are refused just like coarse Dask chunks even when the
+lazy read chunks were overridden to plane-aligned slices.
 
 Timepoints are sequenced explicitly: for each timepoint the planes are read
 through a serialized plane-read/barrier chain, and the next timepoint's solve
@@ -112,12 +119,13 @@ logger = logging.getLogger(__name__)
 #
 # Calibration evidence is recorded in
 # ``tests/streaming/test_gasp_calibration.py`` and the streaming docs:
-# deterministic tracemalloc peaks measured ~62 B/voxel for one plane's edge
-# segmentation scratch, ~83 B/voxel for cross-plane bounding-box union
-# updates, and ~195 B/edge including the Python accumulation dictionaries on
-# all-unique 512x512 labels.  Subprocess RSS measurements of the
-# ELF/bioimage-cpp graph plus GASP solver stayed below the per-node/per-edge
-# constants for synthetic graphs up to 10k nodes/edges.  The constants below
+# deterministic tracemalloc peaks measured ~58 B/voxel for one 512x512 plane's
+# edge segmentation scratch (16 periodic labels), ~83 B/voxel for cross-plane
+# bounding-box union updates, and ~193 B/edge including the Python
+# accumulation dictionaries on all-unique 512x512 labels.  Subprocess
+# ``ru_maxrss`` measurements of the ELF/bioimage-cpp graph plus GASP solver on
+# 512x512 synthetic graphs (262144 nodes, node-only and 523264 grid edges)
+# measured ~150 B/node and ~197 B/edge incremental.  The constants below
 # deliberately round those measured peaks up so the shared admission check is
 # conservative for graph nodes, edges and the per-plane accumulation scratch
 # allocated before the incremental edge cap can trigger.  The per-node bbox
@@ -147,8 +155,6 @@ _STRUCTURAL_TASK_FUNCTIONS = frozenset(
         "stack",
         "concatenate",
         "concatenate_shaped",
-        "rechunk",
-        "rechunk_merge",
         "partition",
         "transpose",
         "flip",
@@ -156,9 +162,12 @@ _STRUCTURAL_TASK_FUNCTIONS = frozenset(
     }
 )
 # Safe metadata-only Dask layer prefixes allowed alongside MaterializedLayer:
-# axis views, slicing, stacking/concatenation and rechunking never recompute
-# upstream work.  Any other layer (blockwise arithmetic, reductions, custom
-# delayed map_blocks, ...) is refused.
+# axis views, slicing, and stacking/concatenation preserve source block
+# granularity and never recompute upstream work.  Rechunk/rechunk_merge layers
+# are deliberately not structural: rechunking a coarse materialized source to
+# plane-aligned chunks would still materialize the original coarse source block
+# per plane read, so they are refused metadata-only.  Any other layer
+# (blockwise arithmetic, reductions, custom delayed map_blocks, ...) is refused.
 _STRUCTURAL_LAYER_PREFIXES = frozenset(
     {
         "getitem",
@@ -166,8 +175,6 @@ _STRUCTURAL_LAYER_PREFIXES = frozenset(
         "stack",
         "concatenate",
         "concatenate_shaped",
-        "rechunk",
-        "rechunk_merge",
         "partition",
         "transpose",
         "flip",
@@ -321,6 +328,140 @@ def _is_known_materialized_reader(func: Any) -> bool:
     return (module, qualname) in _KNOWN_MATERIALIZED_READERS
 
 
+def _looks_like_region_selection(value: Any) -> bool:
+    if not isinstance(value, (tuple, list)) or len(value) < 2:
+        return False
+    if not any(isinstance(entry, slice) for entry in value):
+        return False
+    return all(
+        isinstance(entry, (slice, int, np.integer)) and not isinstance(entry, bool)
+        for entry in value
+    )
+
+
+def _find_region_selection(args: Any) -> tuple[Any, ...] | None:
+    """Find a region selection tuple (slices/ints) in a delayed task's args."""
+    if not isinstance(args, (tuple, list)):
+        return None
+    for arg in args:
+        if _looks_like_region_selection(arg):
+            return tuple(arg)
+        if isinstance(arg, (tuple, list)):
+            nested = _find_region_selection(arg)
+            if nested is not None:
+                return nested
+    return None
+
+
+def _selection_extent(entry: Any, extent_hint: int | None) -> int | None:
+    """Return the number of elements a selection entry reads, if known."""
+    if isinstance(entry, (int, np.integer)) and not isinstance(entry, bool):
+        return 1
+    if not isinstance(entry, slice):
+        return None
+    if entry.start is None and entry.stop is None and entry.step is None:
+        return None if extent_hint is None else int(extent_hint)
+    step = 1 if entry.step is None else int(entry.step)
+    if step <= 0:
+        return None
+    if entry.start is None:
+        start = 0
+    else:
+        start = int(entry.start)
+    if entry.stop is None:
+        if extent_hint is None:
+            return None
+        stop = int(extent_hint)
+    else:
+        stop = int(entry.stop)
+    if start < 0 or stop < 0:
+        return None
+    if stop <= start:
+        return 0
+    return (stop - start + step - 1) // step
+
+
+def _validate_reader_selection_alignment(
+    selection: tuple[Any, ...],
+    array_shape: tuple[int, ...],
+    plane_shape: tuple[int, int],
+    *,
+    func_name: str,
+    key: Any,
+    role: str,
+    task_name: str,
+) -> None:
+    """Reject materialized reader tasks whose own read spans multiple planes.
+
+    Final ``array.chunks`` alone is not enough: slicing a coarse multi-plane
+    materialized block (or stacking/concat of such blocks) can produce a
+    plane-aligned final chunk grid while each leaf reader task still reads a
+    coarse region and materializes several planes per plane read.  Validate
+    the actual selection arguments carried by every accepted leaf reader task.
+    """
+    n_entries = len(selection)
+    if n_entries < 2:
+        return
+    hints: tuple[int | None, ...] = (
+        tuple(int(size) for size in array_shape)
+        if n_entries == len(array_shape)
+        else (None,) * n_entries
+    )
+    # Every axis before the trailing YX plane must read at most one plane.
+    for axis_index in range(n_entries - 2):
+        extent = _selection_extent(selection[axis_index], hints[axis_index])
+        if extent is None or extent > 1:
+            detail = "unbounded" if extent is None else str(extent)
+            raise StreamingUnsupportedError(
+                task_name,
+                f"{role} is not plane-aligned: materialized reader task "
+                f"{func_name!r} for block {key!r} reads a region with extent "
+                f"{detail} on leading axis {axis_index} (selection "
+                f"{selection!r}); a plane read would materialize multiple "
+                "planes/chunks, so rechunked or resliced coarse sources are "
+                "refused before any read",
+            )
+    # Leaf reads must also stay within the plane extent used by admission
+    # (cropping a larger source plane cannot hide its full read behind a
+    # smaller final chunk grid).
+    for offset, axis_index in enumerate(range(n_entries - 2, n_entries)):
+        hint = (
+            hints[axis_index] if hints[axis_index] is not None else plane_shape[offset]
+        )
+        extent = _selection_extent(selection[axis_index], hint)
+        if extent is not None and extent > int(plane_shape[offset]):
+            raise StreamingUnsupportedError(
+                task_name,
+                f"{role} is not plane-aligned: materialized reader task "
+                f"{func_name!r} for block {key!r} reads a {extent}-voxel plane "
+                f"extent on axis {axis_index}, larger than the {role} plane "
+                f"extent {plane_shape[offset]} (selection {selection!r}); a "
+                "plane read would materialize more than the admitted plane "
+                "chunk",
+            )
+
+
+def _resolve_layout_axes(
+    array: Any,
+    role: str,
+    task_name: str,
+    layout: str | None,
+) -> str:
+    if layout is not None:
+        axes = str(layout).upper()
+        if len(axes) == array.ndim:
+            return axes
+    if array.ndim == 2:
+        return "YX"
+    if array.ndim == 3:
+        return "ZYX"
+    raise StreamingUnsupportedError(
+        task_name,
+        f"streaming GASP supports only YX and ZYX sources for {role}, "
+        f"got shape {tuple(array.shape)}",
+    )
+
+
 def _validate_materialized_source(
     array: Any,
     role: str,
@@ -330,10 +471,14 @@ def _validate_materialized_source(
 
     A seekable materialized layer is either an eager NumPy array or a Dask
     array made only of materialized read/structural layers (``from_delayed``
-    read blocks, aliases, slicing, concatenation/stacking and rechunking).
-    Dask reduction/blockwise/elementwise layers or tasks depending on other
-    lazy computations are refused before any pixel read: slicing a plane out
-    of such a source would recompute the upstream work on every plane read.
+    read blocks, aliases, slicing and concatenation/stacking).  Rechunk and
+    rechunk_merge layers are refused: changing the block granularity of a
+    materialized source (for example coarse Z=2 blocks rechunked to plane
+    aligned Z=1 chunks) would still materialize the original coarse block on
+    every plane read.  Dask reduction/blockwise/elementwise layers or tasks
+    depending on other lazy computations are also refused before any pixel
+    read: slicing a plane out of such a source would recompute the upstream
+    work on every plane read.
 
     Provenance is explicit: a dependency-free delayed reader task is accepted
     only when the array carries the ``_panseg_seekable_source`` contract marker
@@ -341,7 +486,9 @@ def _validate_materialized_source(
     reader function (HDF5/Zarr region readers, ticket-25 staged plane reader).
     Arbitrary dependency-free delayed closures are refused.  Custom streaming
     readers must opt in through the marker protocol; derived Dask expressions
-    are never accepted.
+    are never accepted.  Accepted reader tasks are additionally checked for
+    the bounding region recorded in their selection arguments so known HDF5
+    and Zarr readers with coarse blocks cannot bypass chunk validation.
     """
     if isinstance(array, np.ndarray):
         return
@@ -368,9 +515,11 @@ def _validate_materialized_source(
         preview = ", ".join(non_materialized[:3])
         raise StreamingUnsupportedError(
             task_name,
-            f"{role} is not a seekable materialized source: lazy graph layer(s) "
-            f"[{preview}] would recompute upstream work on each plane read; "
-            "materialize or stage the source before streaming GASP",
+            f"{role} is not a seekable materialized plane-aligned source: "
+            f"lazy graph layer(s) [{preview}] would recompute upstream work or "
+            "change source block/chunk granularity on each plane read "
+            "(rechunk/rechunk_merge layers are refused); materialize or stage "
+            "the source before streaming GASP",
         )
 
     try:
@@ -383,6 +532,7 @@ def _validate_materialized_source(
         ) from error
 
     marked_seekable = bool(getattr(array, "_panseg_seekable_source", False))
+    plane_shape = tuple(int(size) for size in array.shape[-2:])
     for key, task in tasks.items():
         func = getattr(task, "func", None)
         if func is None:
@@ -399,9 +549,20 @@ def _validate_materialized_source(
                 "would recompute it on each plane read; materialize or stage the "
                 "source before streaming GASP",
             )
-        if marked_seekable or _is_known_materialized_reader(func):
-            continue
         func_name = getattr(func, "__name__", type(func).__name__)
+        if marked_seekable or _is_known_materialized_reader(func):
+            selection = _find_region_selection(getattr(task, "args", None))
+            if selection is not None:
+                _validate_reader_selection_alignment(
+                    selection,
+                    tuple(int(size) for size in array.shape),
+                    plane_shape,
+                    func_name=func_name,
+                    key=key,
+                    role=role,
+                    task_name=task_name,
+                )
+            continue
         raise StreamingUnsupportedError(
             task_name,
             f"{role} is not a seekable materialized source: dependency-free "
@@ -410,6 +571,65 @@ def _validate_materialized_source(
             "delayed closures would recompute upstream work on each plane read "
             "and are refused",
         )
+
+
+def _validate_source_block_shape(
+    array: da.Array,
+    axes: str,
+    role: str,
+    task_name: str,
+) -> None:
+    """Reject physical storage chunks that are not plane-aligned.
+
+    Format adapters attach the physical read boundary (HDF5 storage chunk or
+    Zarr chunk/shard shape) after building the lazy graph.  A reader whose
+    Dask blocks were overridden to plane-aligned slices but whose physical
+    storage chunk spans multiple planes still decodes the whole storage chunk
+    per plane read, so it is refused exactly like a coarse Dask chunk grid.
+    """
+    raw_block_shape = getattr(array, "_panseg_source_block_shape", None)
+    if raw_block_shape is None:
+        return
+    try:
+        block_shape = tuple(int(size) for size in raw_block_shape)
+    except (TypeError, ValueError) as error:
+        raise StreamingUnsupportedError(
+            task_name,
+            f"{role} has malformed source storage block metadata {raw_block_shape!r}",
+        ) from error
+    if len(block_shape) != array.ndim:
+        raise StreamingUnsupportedError(
+            task_name,
+            f"{role} source storage block metadata {block_shape!r} does not "
+            f"match array rank {array.ndim}",
+        )
+    for axis_index, axis in enumerate(axes):
+        length = block_shape[axis_index]
+        if axis in ("Y", "X"):
+            if length != int(array.shape[axis_index]):
+                raise StreamingUnsupportedError(
+                    task_name,
+                    f"{role} is not plane-aligned: streaming GASP requires the "
+                    "source storage chunk to span the full YX plane, got source "
+                    f"storage block shape {block_shape} (required chunk extent "
+                    f"{array.shape[axis_index]} on axis {axis})",
+                )
+        elif axis in ("T", "Z"):
+            if length != 1:
+                raise StreamingUnsupportedError(
+                    task_name,
+                    f"{role} is not plane-aligned: streaming GASP requires "
+                    f"source storage chunk extent 1 along axis {axis} so a "
+                    "plane read never decodes multiple planes, got source "
+                    f"storage block shape {block_shape} (chunk extent {length} "
+                    f"on axis {axis})",
+                )
+        else:
+            raise StreamingUnsupportedError(
+                task_name,
+                f"streaming GASP does not support axis {axis!r} in {role} "
+                f"layout {axes!r}",
+            )
 
 
 def _validate_plane_chunk_alignment(
@@ -422,23 +642,7 @@ def _validate_plane_chunk_alignment(
     """Metadata-only refusal of chunks that materialize more than one plane."""
     if not isinstance(array, da.Array):
         return
-    if layout is not None:
-        axes = str(layout).upper()
-        if len(axes) != array.ndim:
-            axes = None
-    else:
-        axes = None
-    if axes is None:
-        if array.ndim == 2:
-            axes = "YX"
-        elif array.ndim == 3:
-            axes = "ZYX"
-        else:
-            raise StreamingUnsupportedError(
-                task_name,
-                f"streaming GASP supports only YX and ZYX sources for {role}, "
-                f"got shape {tuple(array.shape)}",
-            )
+    axes = _resolve_layout_axes(array, role, task_name, layout)
     chunks = tuple(tuple(int(length) for length in axis) for axis in array.chunks)
     for axis_index, axis in enumerate(axes):
         axis_chunks = chunks[axis_index]
@@ -468,6 +672,7 @@ def _validate_plane_chunk_alignment(
                 f"streaming GASP does not support axis {axis!r} in {role} "
                 f"layout {axes!r}",
             )
+    _validate_source_block_shape(array, axes, role, task_name)
 
 
 class _PlaneSource:

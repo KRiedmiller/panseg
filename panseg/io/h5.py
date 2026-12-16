@@ -676,6 +676,7 @@ class H5StreamingReader(FormatReader):
             self.metadata.dtype,
             chosen_chunks,
             delayed_region_reader(read_h5_region, str(self.path), key),
+            source_block_shape=self._storage_chunk_shape,
         )
 
     def close(self) -> None:

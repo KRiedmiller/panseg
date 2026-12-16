@@ -1006,6 +1006,155 @@ def test_stale_split_merge_worker_cannot_append_new_session_history(viewer, mock
     assert tab.handler._state.history_redo[0] is redo_before[0]
 
 
+@pytest.mark.parametrize("direction", ["undo", "redo"])
+def test_undo_redo_history_is_resolved_under_lock_across_session_replacement(
+    viewer, mocker, direction
+):
+    """A stale undo/redo must not pop old history and restore it into a new session."""
+    old_data = np.zeros((3, 4, 4), dtype=np.uint16)
+    old_data[0] = 1
+    old_eager = make_eager_labels(old_data, name="undo_history_race_shared")
+    utils.add_ps_image_to_viewer(old_eager, replace=False, streaming=False)
+    old_layer = viewer.layers["undo_history_race_shared"]
+    handler = ProofreadingHandler()
+    handler.setup(PanSegImage.from_napari_layer(old_layer))
+    assert handler.active
+    handler.save_to_history()
+    if direction == "redo":
+        handler.undo()
+        assert len(handler._state.history_redo) == 1
+    else:
+        assert len(handler._state.history_undo) == 1
+
+    entered, release = threading.Event(), threading.Event()
+    real_perform = handler._perform_undo_redo
+
+    def blocked_perform(*args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=30)
+        return real_perform(*args, **kwargs)
+
+    mocker.patch.object(handler, "_perform_undo_redo", side_effect=blocked_perform)
+    errors: list[BaseException] = []
+
+    def run_undo_redo():
+        try:
+            getattr(handler, direction)()
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+
+    worker_thread = threading.Thread(target=run_undo_redo)
+    worker_thread.start()
+    try:
+        assert entered.wait(timeout=10)
+
+        # Replace the segmentation and initialize a new session while the old
+        # undo/redo call is paused before entering its locked critical section.
+        new_data = np.zeros((3, 4, 4), dtype=np.uint16)
+        new_data[0] = 6
+        new_eager = make_eager_labels(new_data, name="undo_history_race_shared")
+        utils.add_ps_image_to_viewer(new_eager, replace=True, streaming=False)
+        new_layer = viewer.layers["undo_history_race_shared"]
+        assert new_layer is not old_layer
+        handler.setup(PanSegImage.from_napari_layer(new_layer))
+        assert handler.active
+        assert not handler._state.history_undo
+        assert not handler._state.history_redo
+        stable_data = new_layer.data.copy()
+
+        release.set()
+        worker_thread.join(timeout=30)
+        assert not worker_thread.is_alive()
+    finally:
+        release.set()
+        worker_thread.join(timeout=30)
+
+    assert not errors
+    np.testing.assert_array_equal(new_layer.data, stable_data)
+    assert not handler._state.history_undo
+    assert not handler._state.history_redo
+
+
+@pytest.mark.parametrize("direction", ["undo", "redo"])
+def test_stale_undo_redo_presentation_does_not_touch_replacement_canvases(
+    viewer, mocker, direction
+):
+    """A stale presentation must not overwrite/zero a replacement session's helpers."""
+    old_data = np.zeros((3, 4, 4), dtype=np.uint16)
+    old_data[0] = 4
+    old_eager = make_eager_labels(old_data, name="undo_presentation_race_shared")
+    utils.add_ps_image_to_viewer(old_eager, replace=False, streaming=False)
+    old_layer = viewer.layers["undo_presentation_race_shared"]
+    handler = ProofreadingHandler()
+    handler.setup(PanSegImage.from_napari_layer(old_layer))
+    assert handler.active
+    old_corrected = viewer.layers[CORRECTED_CELLS_LAYER_NAME]
+    old_scribbles = viewer.layers[SCRIBBLES_LAYER_NAME]
+    old_corrected.data[0, 0, 0] = 1
+    old_scribbles.data[0, 0, 1] = 1
+    handler.save_to_history()
+    if direction == "redo":
+        handler.undo()
+        assert len(handler._state.history_redo) == 1
+    else:
+        assert len(handler._state.history_undo) == 1
+
+    entered, release = threading.Event(), threading.Event()
+    real_present = handler._present_restored_state
+
+    def blocked_present(presentation):
+        entered.set()
+        assert release.wait(timeout=30)
+        return real_present(presentation)
+
+    mocker.patch.object(handler, "_present_restored_state", side_effect=blocked_present)
+    errors: list[BaseException] = []
+
+    def run_undo_redo():
+        try:
+            getattr(handler, direction)()
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+
+    worker_thread = threading.Thread(target=run_undo_redo)
+    worker_thread.start()
+    try:
+        assert entered.wait(timeout=10)
+
+        # Replace the segmentation and start a new session while the old
+        # undo/redo presentation is paused after its locked state restore.
+        new_data = np.zeros((3, 4, 4), dtype=np.uint16)
+        new_data[0] = 6
+        new_eager = make_eager_labels(new_data, name="undo_presentation_race_shared")
+        utils.add_ps_image_to_viewer(new_eager, replace=True, streaming=False)
+        new_layer = viewer.layers["undo_presentation_race_shared"]
+        assert new_layer is not old_layer
+        handler.setup(PanSegImage.from_napari_layer(new_layer))
+        assert handler.active
+
+        # Seed the new session's helper canvases with distinct content that a
+        # stale presentation would overwrite/reset.
+        new_corrected = viewer.layers[CORRECTED_CELLS_LAYER_NAME]
+        new_scribbles = viewer.layers[SCRIBBLES_LAYER_NAME]
+        new_corrected.data[1, 1, 1] = 5
+        new_scribbles.data[2, 2, 2] = 7
+        stable_segmentation = new_layer.data.copy()
+        stable_corrected = new_corrected.data.copy()
+        stable_scribbles = new_scribbles.data.copy()
+
+        release.set()
+        worker_thread.join(timeout=30)
+        assert not worker_thread.is_alive()
+    finally:
+        release.set()
+        worker_thread.join(timeout=30)
+
+    assert not errors
+    np.testing.assert_array_equal(new_layer.data, stable_segmentation)
+    np.testing.assert_array_equal(new_corrected.data, stable_corrected)
+    np.testing.assert_array_equal(new_scribbles.data, stable_scribbles)
+
+
 def test_pending_corrected_labels_worker_cannot_add_layer_after_new_session(
     viewer, mocker
 ):

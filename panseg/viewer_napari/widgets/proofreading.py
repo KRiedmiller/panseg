@@ -81,14 +81,28 @@ class ProofreadingData:
 
 @dataclass()
 class _RestoredStatePresentation:
-    """Viewer presentation work deferred until after the state lock is released."""
+    """Viewer presentation work deferred until after the state lock is released.
 
+    The captured session generation, state identity and exact helper layer
+    objects let presentation detect that a reset/replacement happened after
+    the locked restore: a stale presentation skips instead of mutating the
+    replacement session's canvases.
+    """
+
+    generation: int
+    state: ProofreadingState
     layer: Any
     scale: tuple[float, ...]
     corrected_data: np.ndarray
+    corrected_layer: Any | None
     corrected_layer_name: str
     corrected_scale: tuple[float, ...]
     corrected_units: tuple[str | None, ...]
+    scribbles_data: np.ndarray
+    scribbles_layer: Any | None
+    scribbles_layer_name: str
+    scribbles_scale: tuple[float, ...]
+    scribbles_units: tuple[str | None, ...]
 
 
 @dataclass(frozen=True)
@@ -910,35 +924,126 @@ class ProofreadingHandler:
             presentation = self._restore_state_locked(state)
         self._present_restored_state(presentation)
 
+    def _live_helper_layer_locked(self, layer_name: str) -> Any | None:
+        """Resolve a helper layer by name; caller holds the session state lock."""
+        viewer = napari.current_viewer()
+        if viewer is None:
+            return None
+        try:
+            if layer_name not in viewer.layers:
+                return None
+            return viewer.layers[layer_name]
+        except (KeyError, ValueError):
+            return None
+
     def _restore_state_locked(
         self, state: ProofreadingData
     ) -> _RestoredStatePresentation:
         """Restore state and data writes; caller holds the session state lock."""
         layer = self._write_segmentation_locked(state.segmentation)
         scale = self.scale
+        corrected_layer_name = self.corrected_layer_name
+        scribbles_layer_name = self.scribbles_layer_name
+        helper_scale = self.helper_scale
+        helper_units = self.helper_units
         presentation = _RestoredStatePresentation(
+            generation=self._session_generation,
+            state=self._state,
             layer=layer,
             scale=scale,
             corrected_data=state.corrected_cells_mask,
-            corrected_layer_name=self.corrected_layer_name,
-            corrected_scale=self.helper_scale,
-            corrected_units=self.helper_units,
+            corrected_layer=self._live_helper_layer_locked(corrected_layer_name),
+            corrected_layer_name=corrected_layer_name,
+            corrected_scale=helper_scale,
+            corrected_units=helper_units,
+            scribbles_data=np.zeros_like(state.segmentation),
+            scribbles_layer=self._live_helper_layer_locked(scribbles_layer_name),
+            scribbles_layer_name=scribbles_layer_name,
+            scribbles_scale=helper_scale,
+            scribbles_units=helper_units,
         )
         self._state.corrected_cells = state.corrected_cells
         self._state.bboxes = state.bboxes
         return presentation
 
-    def _present_restored_state(self, presentation: _RestoredStatePresentation) -> None:
-        """Apply viewer/Qt presentation for a restored state outside the lock."""
-        presentation.layer.scale = presentation.scale  # type: ignore
-        presentation.layer.refresh()
-        self.update_layer(
-            data=presentation.corrected_data,
-            layer_name=presentation.corrected_layer_name,
-            scale=presentation.corrected_scale,
-            units=presentation.corrected_units,
+    def _presentation_is_current_locked(
+        self, presentation: _RestoredStatePresentation
+    ) -> bool:
+        """Whether ``presentation`` still belongs to the live session; lock held."""
+        return (
+            self._session_generation == presentation.generation
+            and self._state is presentation.state
+            and self.corrected_layer_name == presentation.corrected_layer_name
+            and self.scribbles_layer_name == presentation.scribbles_layer_name
         )
-        self.reset_scribbles()
+
+    def _apply_restored_helper_layer_locked(
+        self,
+        layer: Any | None,
+        data: np.ndarray,
+        layer_name: str,
+        scale: tuple[float, ...],
+        units: tuple[str | None, ...],
+    ) -> Any | None:
+        """Apply restored helper canvas data; caller holds the session state lock.
+
+        Only the helper layer captured for the still-current session is
+        written. If that layer no longer exists (for example it was removed
+        while the session stayed active), the fallback recreates it under the
+        same lock after the caller verified the session identity.
+        """
+        viewer = napari.current_viewer()
+        if viewer is not None and layer is not None:
+            try:
+                live = viewer.layers[layer_name]
+            except (KeyError, ValueError):
+                live = None
+            if live is layer:
+                layer.data = data
+                layer.scale = scale  # type: ignore
+                return layer
+        self.update_layer(data, layer_name, scale=scale, units=units)
+        if viewer is None:
+            return None
+        try:
+            return viewer.layers[layer_name]
+        except (KeyError, ValueError):
+            return None
+
+    def _present_restored_state(self, presentation: _RestoredStatePresentation) -> None:
+        """Apply viewer/Qt presentation for a restored state outside the lock.
+
+        Data mutations are re-validated against the captured session identity
+        and helper layer objects under the lock, so a presentation from a
+        reset/replaced session skips instead of touching the new session's
+        canvases. Layer refresh/Qt presentation runs after releasing the lock.
+        """
+        layers_to_refresh: list[Any] = []
+        with self._state_lock:
+            if not self._presentation_is_current_locked(presentation):
+                return
+            presentation.layer.scale = presentation.scale  # type: ignore
+            layers_to_refresh.append(presentation.layer)
+            corrected_layer = self._apply_restored_helper_layer_locked(
+                presentation.corrected_layer,
+                presentation.corrected_data,
+                presentation.corrected_layer_name,
+                presentation.corrected_scale,
+                presentation.corrected_units,
+            )
+            if corrected_layer is not None:
+                layers_to_refresh.append(corrected_layer)
+            scribbles_layer = self._apply_restored_helper_layer_locked(
+                presentation.scribbles_layer,
+                presentation.scribbles_data,
+                presentation.scribbles_layer_name,
+                presentation.scribbles_scale,
+                presentation.scribbles_units,
+            )
+            if scribbles_layer is not None:
+                layers_to_refresh.append(scribbles_layer)
+        for layer in layers_to_refresh:
+            layer.refresh()
 
     def _write_segmentation_locked(self, data: np.ndarray) -> Any:
         """Write segmentation data to the validated live layer.
@@ -975,14 +1080,23 @@ class ProofreadingHandler:
         layer.scale = scale  # type: ignore
         layer.refresh()
 
-    def _perform_undo_redo(
-        self,
-        history_pop: deque,
-        history_append: deque,
-        action_name: str,
-    ):
-        """Generalized function to handle undo and redo actions."""
+    def _perform_undo_redo(self, action_name: str):
+        """Generalized function to handle undo and redo actions.
+
+        The history stacks are resolved from the live state while holding the
+        session lock, so a reset/replacement between ``undo()``/``redo()``
+        invocation and the locked critical section cannot pop old deques and
+        restore their snapshot into the replacement session.
+        """
         with self._state_lock:
+            if action_name == "undo":
+                history_pop = self._state.history_undo
+                history_append = self._state.history_redo
+            elif action_name == "redo":
+                history_pop = self._state.history_redo
+                history_append = self._state.history_undo
+            else:
+                raise ValueError(f"Unknown undo/redo action: {action_name}")
             if not history_pop:
                 presentation = None
             else:
@@ -1002,19 +1116,11 @@ class ProofreadingHandler:
 
     def undo(self):
         """Restores the previous state from the history stack."""
-        self._perform_undo_redo(
-            history_pop=self._state.history_undo,
-            history_append=self._state.history_redo,
-            action_name="undo",
-        )
+        self._perform_undo_redo("undo")
 
     def redo(self):
         """Restores the next state from the redo history."""
-        self._perform_undo_redo(
-            history_pop=self._state.history_redo,
-            history_append=self._state.history_undo,
-            action_name="redo",
-        )
+        self._perform_undo_redo("redo")
 
     def save_state_to_disk(
         self, filepath: Path, raw: Image | None, pmap: Image | None = None

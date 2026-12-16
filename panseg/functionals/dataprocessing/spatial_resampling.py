@@ -1,11 +1,37 @@
 """Shared streaming spatial resampling planner and block evaluator.
 
 The planner is pure and metadata-only: it computes the SciPy ``zoom`` legacy
-output grid for spatial axes, partitions each output axis by anchor-chunk
-ownership, and derives the exact clipped input crop of every output block.
-The evaluator applies one planned block to its already-cropped source data.
-``resample_lazy_array`` uses both to construct a lazy block graph over a Dask
-source without reading pixels while the graph is built.
+output grid for spatial axes and derives the exact clipped input crop of every
+output block. The evaluator applies one planned block to its already-cropped
+source data. ``resample_lazy_array`` uses both to construct a lazy block graph
+over a Dask source without reading pixels while the graph is built.
+
+Block geometry
+--------------
+
+Source chunks partition the input axes. Each output sample ``j`` is anchored to
+the source chunk containing ``floor(src(j))`` (clamped to the input bounds and
+chunk 0 for a singleton output axis); a source chunk that receives no samples is
+skipped. The planner keeps that source-chunk anchor ownership per output sample
+(``SpatialResampleAxisPlan.anchors``). Task plans derive their output blocks
+from it: when ``output_block_chunks`` is omitted, output axes are partitioned at
+anchor-chunk transitions with no gaps or overlap. Export plans pass explicit
+``output_block_chunks`` (the writer's physical chunk/tile unit) validated against
+``output_shape`` instead; those blocks partition the output independently of the
+source anchor transitions, while crops still clip exactly to the input image.
+
+For an output interval ``[start, stop)`` the crop starts at
+``max(0, floor(min_coordinate))``. For order 1 the crop stop is
+``min(N, floor(max_coordinate) + order + 1)`` as in the design spec. For order 0
+the crop stop deliberately uses ``min(N, ceil(max_coordinate) + 1)`` rather than
+the literal order-1 expression ``floor(max_coordinate) + 1``: SciPy
+``map_coordinates(..., order=0, mode="constant")`` validates the continuous
+coordinate against the crop extent ``[0, crop_length - 1]``, not only against the
+nearest selected pixel. A fractional maximum coordinate (for example ``N=2``,
+factor ``1.3``, ``M=3`` gives coordinate ``0.5``) therefore needs the next pixel
+in the crop or the boundary check returns ``cval`` instead of matching
+``scipy.ndimage.zoom``. ``ceil(max_coordinate) + 1`` is the smallest crop stop
+at least ``max_coordinate + 1`` and keeps bit-exact parity with eager zoom.
 """
 
 from __future__ import annotations
@@ -24,7 +50,15 @@ SUPPORTED_STREAMING_RESAMPLE_ORDERS = (0, 1)
 
 @dataclass(frozen=True)
 class SpatialResampleAxisBlock:
-    """One contiguous output interval owned by an anchor source chunk."""
+    """One contiguous output interval with its exact source footprint.
+
+    For task blocks derived from anchor ownership every output sample in the
+    block shares ``anchor_chunk``. For an explicit ``output_block_chunks``
+    partition a writer-unit block may span several source anchors;
+    ``anchor_chunk`` then records the owner of the block's first output sample
+    and the full per-sample ownership remains on
+    :attr:`SpatialResampleAxisPlan.anchors`.
+    """
 
     output_slice: slice
     input_crop: slice
@@ -49,7 +83,12 @@ class SpatialResampleAxisBlock:
 
 @dataclass(frozen=True)
 class SpatialResampleAxisPlan:
-    """Metadata-only resampling plan for one spatial axis."""
+    """Metadata-only resampling plan for one spatial axis.
+
+    ``chunks`` is the source chunk partition; ``anchors`` records the source
+    chunk owning each output sample; ``blocks`` is the output block partition
+    (source-anchor runs by default or explicit ``output_block_chunks``).
+    """
 
     input_size: int
     output_size: int
@@ -57,6 +96,7 @@ class SpatialResampleAxisPlan:
     factor: float
     chunks: tuple[int, ...]
     blocks: tuple[SpatialResampleAxisBlock, ...]
+    anchors: tuple[int, ...] = ()
 
     @property
     def N(self) -> int:  # noqa: N802 - mirrors the ticket's (N, M, step) form
@@ -166,29 +206,47 @@ class SpatialResamplePlan:
         )
 
 
+def _normalize_axis_partition(
+    shape: tuple[int, ...],
+    partition,
+    *,
+    name: str,
+    expected_label: str,
+) -> tuple[tuple[int, ...], ...] | None:
+    """Validate a per-axis positive chunk partition summing to ``shape``."""
+    if partition is None:
+        return None
+    try:
+        normalized = tuple(
+            tuple(int(chunk) for chunk in axis_chunks) for axis_chunks in partition
+        )
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"invalid {name}: {error}") from error
+    if len(normalized) != len(shape):
+        raise ValueError(f"{name} has {len(normalized)} axes, expected {len(shape)}")
+    for axis, (size, axis_chunks) in enumerate(zip(shape, normalized)):
+        if not axis_chunks or any(chunk <= 0 for chunk in axis_chunks):
+            raise ValueError(f"{name} axis {axis} must contain positive chunk lengths")
+        if sum(axis_chunks) != size:
+            raise ValueError(
+                f"{name} axis {axis} sums to {sum(axis_chunks)}, "
+                f"expected {expected_label} {size}"
+            )
+    return normalized
+
+
 def _normalize_spatial_chunks(
     input_shape: tuple[int, ...],
     spatial_chunks,
 ) -> tuple[tuple[int, ...], ...]:
-    if spatial_chunks is None:
-        return tuple((size,) for size in input_shape)
-    normalized = tuple(
-        tuple(int(chunk) for chunk in axis_chunks) for axis_chunks in spatial_chunks
+    normalized = _normalize_axis_partition(
+        input_shape,
+        spatial_chunks,
+        name="spatial_chunks",
+        expected_label="input size",
     )
-    if len(normalized) != len(input_shape):
-        raise ValueError(
-            f"spatial_chunks has {len(normalized)} axes, expected {len(input_shape)}"
-        )
-    for axis, (size, axis_chunks) in enumerate(zip(input_shape, normalized)):
-        if not axis_chunks or any(chunk <= 0 for chunk in axis_chunks):
-            raise ValueError(
-                f"spatial_chunks axis {axis} must contain positive chunk lengths"
-            )
-        if sum(axis_chunks) != size:
-            raise ValueError(
-                f"spatial_chunks axis {axis} sums to {sum(axis_chunks)}, "
-                f"expected input size {size}"
-            )
+    if normalized is None:
+        return tuple((size,) for size in input_shape)
     return normalized
 
 
@@ -223,10 +281,10 @@ def _crop_for_interval(
     max_coordinate = _source_coordinate(axis, output_stop - 1)
     crop_start = max(0, int(math.floor(min_coordinate)))
     if order == 0:
-        # Nearest selection needs the rounded pixel and, for a fractional
-        # maximum coordinate, the next pixel so that SciPy's constant-mode
-        # boundary check sees the coordinate inside the crop rather than
-        # treating the cropped boundary as out of bounds.
+        # Deliberately differs from floor(max) + 1: SciPy's order-0
+        # map_coordinates with constant mode checks the continuous coordinate
+        # against the crop extent [0, crop_length - 1], so a fractional
+        # maximum coordinate needs ceil(max) + 1. See the module docstring.
         crop_stop = min(
             axis.input_size,
             int(math.ceil(max_coordinate)) + 1,
@@ -245,6 +303,7 @@ def plan_spatial_resample(
     order: int,
     *,
     spatial_chunks=None,
+    output_block_chunks=None,
 ) -> SpatialResamplePlan:
     """Plan spatial resampling metadata-only over spatial axes.
 
@@ -253,14 +312,23 @@ def plan_spatial_resample(
         spatial_factors: Positive finite factors matching ``input_shape``.
         order: Interpolation order; streaming supports only 0 (nearest) and
             1 (linear).
-        spatial_chunks: Optional per-axis source chunk length sequences. For
-            lazy task output blocks this is the source spatial chunk grid; for
-            export it is the writer's physical chunk/tile unit. When omitted,
-            each axis is one full-extent chunk.
+        spatial_chunks: Optional per-axis source chunk length sequences summing
+            to each ``input_shape`` axis. These chunks define source-anchor
+            ownership of output samples and, when ``output_block_chunks`` is
+            omitted, the task output block boundaries. When omitted, each axis
+            is one full-extent source chunk.
+        output_block_chunks: Optional per-axis output block length sequences
+            summing to each rounded output size. Use this for export to
+            partition output blocks at the writer's physical chunk/tile unit,
+            independent of the source spatial chunks (pass ``spatial_chunks``
+            too if source-anchor metadata is needed). When omitted, output axes
+            are partitioned at source-anchor chunk transitions, skipping source
+            chunks that receive no output samples.
 
     Returns:
         A metadata-only :class:`SpatialResamplePlan` with per-axis
-        ``(N, M, step)`` and per-block output slices and input crops.
+        ``(N, M, step)``, per-output-sample anchor ownership on
+        ``axes[i].anchors``, and per-block output slices and exact input crops.
 
     Raises:
         ValueError: For unsupported orders, negative/non-finite factors,
@@ -288,10 +356,9 @@ def plan_spatial_resample(
             f"only, got order {order}"
         )
 
-    chunks = _normalize_spatial_chunks(input_shape_tuple, spatial_chunks)
-    axis_plans: list[SpatialResampleAxisPlan] = []
-    for axis_index, (input_size, factor, axis_chunks) in enumerate(
-        zip(input_shape_tuple, spatial_factors_tuple, chunks)
+    output_sizes: list[int] = []
+    for axis_index, (input_size, factor) in enumerate(
+        zip(input_shape_tuple, spatial_factors_tuple)
     ):
         if not math.isfinite(factor):
             raise ValueError(
@@ -310,6 +377,25 @@ def plan_spatial_resample(
                 f"axis {axis_index}: input size {input_size} times factor "
                 f"{factor!r} rounds to {output_size}"
             )
+        output_sizes.append(output_size)
+    output_shape_tuple = tuple(output_sizes)
+
+    chunks = _normalize_spatial_chunks(input_shape_tuple, spatial_chunks)
+    explicit_output_chunks = _normalize_axis_partition(
+        output_shape_tuple,
+        output_block_chunks,
+        name="output_block_chunks",
+        expected_label="output size",
+    )
+    axis_plans: list[SpatialResampleAxisPlan] = []
+    for axis_index, (input_size, factor, axis_chunks, output_size) in enumerate(
+        zip(
+            input_shape_tuple,
+            spatial_factors_tuple,
+            chunks,
+            output_shape_tuple,
+        )
+    ):
         step = 0.0 if output_size == 1 else float((input_size - 1) / (output_size - 1))
         provisional_axis = SpatialResampleAxisPlan(
             input_size=input_size,
@@ -336,28 +422,40 @@ def plan_spatial_resample(
                 )
             anchors.append(anchor)
 
-        axis_blocks: list[SpatialResampleAxisBlock] = []
-        run_start = 0
-        current_anchor = anchors[0]
-        for output_index in range(1, output_size + 1):
-            if output_index == output_size or anchors[output_index] != current_anchor:
-                output_slice = slice(run_start, output_index)
-                input_crop = _crop_for_interval(
+        if explicit_output_chunks is None:
+            intervals: list[tuple[int, int]] = []
+            run_start = 0
+            current_anchor = anchors[0]
+            for output_index in range(1, output_size + 1):
+                if (
+                    output_index == output_size
+                    or anchors[output_index] != current_anchor
+                ):
+                    intervals.append((run_start, output_index))
+                    if output_index < output_size:
+                        run_start = output_index
+                        current_anchor = anchors[output_index]
+        else:
+            intervals = []
+            run_start = 0
+            for chunk_length in explicit_output_chunks[axis_index]:
+                run_stop = run_start + chunk_length
+                intervals.append((run_start, run_stop))
+                run_start = run_stop
+
+        axis_blocks = [
+            SpatialResampleAxisBlock(
+                output_slice=slice(run_start, run_stop),
+                input_crop=_crop_for_interval(
                     provisional_axis,
                     run_start,
-                    output_index,
+                    run_stop,
                     order,
-                )
-                axis_blocks.append(
-                    SpatialResampleAxisBlock(
-                        output_slice=output_slice,
-                        input_crop=input_crop,
-                        anchor_chunk=current_anchor,
-                    )
-                )
-                if output_index < output_size:
-                    run_start = output_index
-                    current_anchor = anchors[output_index]
+                ),
+                anchor_chunk=anchors[run_start],
+            )
+            for run_start, run_stop in intervals
+        ]
 
         axis_plans.append(
             SpatialResampleAxisPlan(
@@ -367,6 +465,7 @@ def plan_spatial_resample(
                 factor=factor,
                 chunks=axis_chunks,
                 blocks=tuple(axis_blocks),
+                anchors=tuple(anchors),
             )
         )
 

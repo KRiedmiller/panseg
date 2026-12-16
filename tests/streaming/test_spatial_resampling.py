@@ -8,6 +8,10 @@ admission, and CZYX/TZYX metadata preservation through the timepoint executor.
 """
 
 import math
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -153,6 +157,30 @@ def evaluate_plan(data, plan):
     return output
 
 
+def assert_blocks_cover_without_overlap(plan):
+    covered = np.zeros(plan.output_shape, dtype=int)
+    for block in plan.blocks:
+        slices = tuple(slice(*ranges) for ranges in block.output_ranges)
+        covered[slices] += 1
+    assert np.all(covered == 1)
+
+
+def expected_axis_crop(axis_plan, output_slice, order):
+    if axis_plan.output_size == 1:
+        min_coordinate = max_coordinate = 0.0
+    else:
+        min_coordinate = output_slice.start * axis_plan.step
+        max_coordinate = (output_slice.stop - 1) * axis_plan.step
+    crop_start = max(0, int(math.floor(min_coordinate)))
+    if order == 0:
+        crop_stop = min(axis_plan.input_size, int(math.ceil(max_coordinate)) + 1)
+    else:
+        crop_stop = min(
+            axis_plan.input_size, int(math.floor(max_coordinate)) + order + 1
+        )
+    return slice(crop_start, crop_stop)
+
+
 def assert_zoom_parity(data, factors, order):
     plan = plan_spatial_resample(
         data.shape,
@@ -258,6 +286,109 @@ def test_planner_partition_skips_empty_chunks_and_blocks_cover_without_overlap()
     assert [b.anchor_chunk for b in blocks] == [0, 1]
     assert [b.crop_start for b in blocks] == [0, 2]
     assert [b.crop_stop for b in blocks] == [3, 4]
+    assert plan_up.axes[0].anchors == (0, 0, 0, 0, 1, 1)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"spatial_chunks": ((10,), (14,))},
+        {"spatial_chunks": ((2, 3), (2, 2))},
+        {"output_block_chunks": ((10,),)},
+        {"output_block_chunks": ((6, 5), (14,))},
+        {"output_block_chunks": ((0, 10), (14,))},
+        {"output_block_chunks": ((), (14,))},
+    ],
+)
+def test_planner_rejects_invalid_source_and_output_chunk_partitions(kwargs):
+    with pytest.raises(ValueError):
+        plan_spatial_resample((5, 7), (2.0, 2.0), 1, **kwargs)
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_planner_explicit_output_block_chunks_cover_output_and_match_zoom(order):
+    data = deterministic_data((5, 7), "float32", seed=14)
+
+    # A single writer-unit output block covering the whole resampled output.
+    full_plan = plan_spatial_resample(
+        (5, 7),
+        (2.0, 2.0),
+        order,
+        output_block_chunks=((10,), (14,)),
+    )
+    assert full_plan.output_shape == (10, 14)
+    assert len(full_plan.blocks) == 1
+    assert full_plan.blocks[0].output_ranges == ((0, 10), (0, 14))
+    assert full_plan.blocks[0].input_crop_ranges == ((0, 5), (0, 7))
+    assert_blocks_cover_without_overlap(full_plan)
+    np.testing.assert_array_equal(
+        evaluate_plan(data, full_plan), zoom(data, 2.0, order=order)
+    )
+
+    # Writer-unit output chunks that differ from both the input and source grid.
+    plan = plan_spatial_resample(
+        (5, 7),
+        (2.0, 2.0),
+        order,
+        spatial_chunks=((2, 3), (2, 2, 3)),
+        output_block_chunks=((3, 4, 3), (5, 4, 5)),
+    )
+    assert plan.output_shape == (10, 14)
+    assert [
+        (block.output_start, block.output_stop) for block in plan.axes[0].blocks
+    ] == [(0, 3), (3, 7), (7, 10)]
+    assert [
+        (block.output_start, block.output_stop) for block in plan.axes[1].blocks
+    ] == [(0, 5), (5, 9), (9, 14)]
+    assert len(plan.blocks) == 9
+    assert_blocks_cover_without_overlap(plan)
+
+    # Source-anchor ownership remains independent of the explicit output blocks:
+    # y block [3, 7) spans source anchor chunks 0 and 1.
+    assert plan.axes[0].anchors == (0, 0, 0, 0, 0, 1, 1, 1, 1, 1)
+    assert plan.axes[0].blocks[1].anchor_chunk == 0
+    assert set(plan.axes[0].anchors[3:7]) == {0, 1}
+
+    for axis_plan in plan.axes:
+        for axis_block in axis_plan.blocks:
+            assert axis_block.input_crop == expected_axis_crop(
+                axis_plan, axis_block.output_slice, order
+            )
+    result = evaluate_plan(data, plan)
+    expected = zoom(data, 2.0, order=order)
+    assert result.dtype == expected.dtype == data.dtype
+    np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_order_zero_and_one_fractional_edge_crop_footprint_and_parity(order):
+    # N=2, factor=1.3 -> M=round(2.6)=3, step=0.5, coordinates (0, 0.5, 1).
+    # With source chunks (1, 1), output interval [0, 2) has fractional maximum
+    # coordinate 0.5. Order 0 needs crop stop ceil(0.5)+1=2 (not floor+1=1)
+    # because map_coordinates constant mode validates the continuous coordinate.
+    data = deterministic_data((2, 3), "float32", seed=16)
+    plan = plan_spatial_resample(
+        (2, 3),
+        (1.3, 1.0),
+        order,
+        spatial_chunks=((1, 1), (3,)),
+    )
+    assert plan.output_shape == (3, 3)
+    assert plan.axes[0].anchors == (0, 0, 1)
+    assert [
+        (
+            block.output_start,
+            block.output_stop,
+            block.crop_start,
+            block.crop_stop,
+        )
+        for block in plan.axes[0].blocks
+    ] == [(0, 2, 0, 2), (2, 3, 1, 2)]
+    assert_blocks_cover_without_overlap(plan)
+    result = evaluate_plan(data, plan)
+    expected = zoom(data, zoom=(1.3, 1.0), order=order)
+    assert result.dtype == expected.dtype == data.dtype
+    np.testing.assert_array_equal(result, expected)
 
 
 # --- Bit-exact planner/evaluator parity ---
@@ -667,11 +798,14 @@ def test_streaming_all_ones_voxel_factors_return_metadata_only_identity(low_budg
 
 def test_streaming_all_ones_timeseries_stays_lazy_without_reads(low_budget):
     data = deterministic_data((2, 4, 5, 7), "float32", seed=83)
+    voxel_size = VoxelSize(voxels_size=(2.0, 3.0, 4.0))
     lazy, source = make_lazy_image(
         data,
         "TZYX",
         chunks=((1, 1), (2, 2), (2, 3), (2, 2, 3)),
         name="series",
+        voxel_size=voxel_size,
+        original_voxel_size=voxel_size,
         t_spacing=1.5,
     )
     low_budget(0)
@@ -679,9 +813,43 @@ def test_streaming_all_ones_timeseries_stays_lazy_without_reads(low_budget):
         identity = image_rescale_to_shape_task(image=lazy, new_shape=(4, 5, 7), order=0)
     assert source.request_count == 0
     assert identity.is_lazy
+    assert identity.dtype == data.dtype
     assert identity.shape == (2, 4, 5, 7)
     assert identity.image_layout == ImageLayout.TZYX
+    assert identity.semantic_type == lazy.semantic_type
+    assert identity.voxel_size == voxel_size
     assert identity.properties.t_spacing == 1.5
+    assert identity.properties.t_unit == "s"
+    # The accepted timeseries metadata path is a zero-read lazy restack of the
+    # unchanged per-frame lazy views, so reads happen only on compute.
+    np.testing.assert_array_equal(
+        identity.lazy_data.compute(scheduler="single-threaded"),
+        data,
+    )
+    assert source.request_count > 0
+
+
+def test_streaming_all_ones_tc_series_preserves_channels_and_time(low_budget):
+    data = deterministic_data((2, 2, 3, 4, 5), "uint16", seed=84)
+    chunks = ((1, 1), (1, 1), (2, 1), (2, 2), (2, 1, 2))
+    lazy, source = make_lazy_image(
+        data,
+        "TCZYX",
+        chunks=chunks,
+        name="series",
+        t_spacing=2.5,
+    )
+    low_budget(0)
+    with streaming_mode(True):
+        identity = image_rescale_to_shape_task(image=lazy, new_shape=(3, 4, 5), order=1)
+    assert source.request_count == 0
+    assert identity.is_lazy
+    assert identity.shape == (2, 2, 3, 4, 5)
+    assert identity.dtype == data.dtype
+    assert identity.image_layout == ImageLayout.TCZYX
+    assert identity.properties.t_spacing == 2.5
+    assert identity.properties.t_unit == "s"
+    assert identity.semantic_type == lazy.semantic_type
     np.testing.assert_array_equal(
         identity.lazy_data.compute(scheduler="single-threaded"),
         data,
@@ -838,3 +1006,95 @@ def test_streaming_working_set_checks_largest_crop_plus_output_block(low_budget)
         )
     assert admitted.is_lazy
     assert source.request_count == 0
+
+
+_RSS_GUARD_SCRIPT = r"""
+import resource
+import sys
+
+import dask.array as da
+
+from panseg.core.image import (
+    ImageLayout,
+    ImageProperties,
+    PanSegImage,
+    SemanticType,
+)
+from panseg.core.streaming import streaming_mode
+from panseg.io.voxelsize import VoxelSize
+from panseg.tasks.dataprocessing_tasks import image_rescale_to_shape_task
+
+extent_z = int(sys.argv[1])
+plane = 512
+chunks = (1, plane, plane)
+array = da.zeros((extent_z, plane, plane), chunks=chunks, dtype="float32")
+properties = ImageProperties(
+    name="series",
+    semantic_type=SemanticType.RAW,
+    voxel_size=VoxelSize(voxels_size=(1.0, 1.0, 1.0)),
+    image_layout=ImageLayout.ZYX,
+    original_voxel_size=VoxelSize(voxels_size=(1.0, 1.0, 1.0)),
+)
+image = PanSegImage(array, properties)
+with streaming_mode(True):
+    out = image_rescale_to_shape_task(
+        image=image,
+        new_shape=(extent_z, 768, 768),
+        order=1,
+    )
+assert out.is_lazy
+assert out.shape == (extent_z, 768, 768)
+for z_index in range(extent_z):
+    block = out.lazy_data[z_index].compute(scheduler="single-threaded")
+    assert block.shape == (768, 768)
+    del block
+peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+if sys.platform != "darwin":
+    peak *= 1024
+print(peak)
+"""
+
+
+def _fresh_process_peak_rss_bytes(extent_z: int) -> int:
+    root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = (
+        str(root) if not pythonpath else f"{root}{os.pathsep}{pythonpath}"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", _RSS_GUARD_SCRIPT, str(extent_z)],
+        cwd=root,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return int(completed.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.slow
+def test_streaming_spatial_resample_peak_rss_bounded_as_extent_grows():
+    small_extent = 8
+    large_extent = 32
+    small_peak = _fresh_process_peak_rss_bytes(small_extent)
+    large_peak = _fresh_process_peak_rss_bytes(large_extent)
+
+    # Fixed source chunk/work unit per z plane: crop 512x512 + output 768x768
+    # at float32, independent of the z extent.
+    working_plan = plan_spatial_resample(
+        (1, 512, 512),
+        (1.0, 1.5, 1.5),
+        1,
+        spatial_chunks=((1,), (512,), (512,)),
+    )
+    working_bytes = (working_plan.crop_voxels + working_plan.output_voxels) * np.dtype(
+        "float32"
+    ).itemsize
+    noise_margin = 16 * 1024 * 1024
+    growth_bytes = large_peak - small_peak
+    assert growth_bytes < working_bytes + noise_margin, (
+        f"peak RSS grew by {growth_bytes / 1e6:.2f} MB from Z={small_extent} to "
+        f"Z={large_extent}; working block is {working_bytes / 1e6:.2f} MB "
+        f"(noise margin {noise_margin / 1e6:.2f} MB)"
+    )

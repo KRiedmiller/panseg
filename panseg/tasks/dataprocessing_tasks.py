@@ -291,7 +291,14 @@ def _rescale_task_data(
     spatial_factors: tuple[float, ...],
     order: int,
 ):
-    """Shared streaming lazy / eager spatial rescale data path."""
+    """Shared streaming lazy / eager spatial rescale data path.
+
+    Streaming all-ones spatial factors return the input lazy array unchanged
+    for a still image. For a timeseries the frame-mapped ``@timepoint_map``
+    path still runs per frame and restacks those unchanged lazy frame views
+    into a new lazy array graph; this metadata-only path reads no pixels and
+    recomputes nothing while preserving ``T``/``C`` layout and timing metadata.
+    """
     if is_streaming() and image.is_lazy:
         if all(factor == 1.0 for factor in spatial_factors):
             return image.lazy_data
@@ -685,6 +692,10 @@ def image_rescale_to_shape_task(
 ) -> PanSegImage:
     """Rescale an image to a new shape.
 
+    In streaming mode all-ones spatial factors avoid pixel reads: still images
+    return the input lazy array unchanged, while timeseries take the
+    frame-mapped lazy restack metadata path.
+
     Args:
         image (PanSegImage): input image
         new_shape (tuple[int, ...]): new shape of the image
@@ -722,6 +733,10 @@ def image_rescale_to_voxel_size_task(
     """Rescale an image to a new voxel size.
 
     If the voxel size is not defined in the input image, use the set voxel size task to set the voxel size.
+
+    In streaming mode all-ones spatial factors avoid pixel reads: still images
+    return the input lazy array unchanged, while timeseries take the
+    frame-mapped lazy restack metadata path.
 
     Args:
         image (PanSegImage): input image

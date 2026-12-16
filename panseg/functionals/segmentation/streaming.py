@@ -50,7 +50,7 @@ import dask.array as da
 import numpy as np
 from elf.segmentation.watershed import distance_transform_watershed
 
-from panseg.core.image import PanSegImage
+from panseg.core.image import PanSegImage, _source_dropped_chunk_spans
 from panseg.core.lifetime import ResourceOwner
 from panseg.core.streaming import (
     StreamingUnsupportedError,
@@ -77,6 +77,9 @@ def _source_chunk_metadata(raw: Any, layout: str) -> tuple[int, int]:
     Coarse chunks along ``Z`` (and ``T`` when inspecting a full timeseries
     image at dispatch) are therefore read in full, so the footprint is the
     product of the largest ``T``/``Z`` chunk spans and the full ``XY`` plane.
+    A timepoint view sliced from a timeseries drops its ``T`` axis but keeps
+    the runtime-only dropped-axis chunk spans, which are multiplied in here so
+    frame admission still accounts the full spanning source chunk.
     NumPy inputs are converted to lazy data with one bounded plane per chunk.
     No pixels are read.
     """
@@ -94,6 +97,9 @@ def _source_chunk_metadata(raw: Any, layout: str) -> tuple[int, int]:
                 axis_chunks = raw.chunks[axis_index]
                 if axis_chunks:
                     span *= int(max(axis_chunks))
+        for dropped_span in _source_dropped_chunk_spans(raw):
+            if dropped_span > 0:
+                span *= dropped_span
         plane_voxels = int(raw.shape[axes.index("Y")]) * int(raw.shape[axes.index("X")])
         return span * plane_voxels, dtype_bytes
     shape = tuple(int(extent) for extent in raw.shape)
@@ -360,6 +366,22 @@ class _StackedWatershedState:
 
     def __dask_tokenize__(self):
         return ("panseg-stacked-watershed-state", id(self))
+
+    def _refuse_serialization(self):
+        raise TypeError(
+            "streaming stacked watershed state owns runtime-only staged "
+            "resources (staged-store lease and lock) and cannot be pickled or "
+            "deep-copied; release runtime resources and rebuild the result"
+        )
+
+    def __getstate__(self):
+        self._refuse_serialization()
+
+    def __reduce__(self):
+        self._refuse_serialization()
+
+    def __reduce_ex__(self, protocol):
+        self._refuse_serialization()
 
     @property
     def _store(self) -> _StagedPlaneStore | None:

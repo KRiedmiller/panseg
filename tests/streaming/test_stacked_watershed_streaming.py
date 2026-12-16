@@ -7,7 +7,9 @@ reuse, working-unit admission/refusal before reads, blockwise/3D mode refusal,
 and 2D flag/singleton behavior.
 """
 
+import copy
 import gc
+import pickle
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -669,6 +671,86 @@ def test_streaming_stacked_watershed_z_spanning_chunk_accounting_and_refusal(
     assert large_source.request_count == 0
 
 
+def test_streaming_stacked_watershed_t_spanning_chunk_accounting_and_lowered_budget_refusal(
+    monkeypatch, low_budget
+):
+    rng = np.random.default_rng(27)
+    shape = (4, 2, 12, 14)
+    data = (rng.random(shape) * 0.8 + 0.1).astype("float32")
+    lazy, source = _make_lazy_image(data, "TZYX", chunks=(2, 1, 6, 7), t_spacing=2.5)
+    plane_voxels = shape[2] * shape[3]
+    t_span = 2
+    chunk_plane_voxels = t_span * plane_voxels
+    plane_ws = stacked_watershed_streaming_working_set((shape[2], shape[3]), np.float32)
+    chunk_ws = stacked_watershed_streaming_working_set(
+        (shape[2], shape[3]),
+        np.float32,
+        source_chunk=(chunk_plane_voxels, np.dtype(np.float32).itemsize),
+    )
+    # The timepoint view drops T, but frame admission still accounts the full
+    # T-spanning source chunk materialized by each plane read.
+    timepoint_ws = check_dt_watershed_streaming(
+        {
+            "image": lazy.timepoint_view(0),
+            "stacked": True,
+            "blockwise": False,
+            "pixel_pitch": (1.0, 2.0, 3.0),
+        }
+    )
+    assert chunk_ws.total_bytes > plane_ws.total_bytes
+    assert timepoint_ws.total_bytes == chunk_ws.total_bytes
+    assert timepoint_ws.decoded_input == (
+        plane_voxels * np.dtype(np.float32).itemsize
+        + chunk_plane_voxels * np.dtype(np.float32).itemsize
+    )
+
+    created_dirs = _record_temp_dirs(monkeypatch)
+    low_budget(chunk_ws.total_bytes)
+    with streaming_mode(True):
+        result = dt_watershed_task(
+            image=lazy,
+            stacked=True,
+            min_size=3,
+            pixel_pitch=(1.0, 2.0, 3.0),
+        )
+        assert source.request_count == 0
+        assert created_dirs == []
+
+        # Lowering the budget after dispatch to the plane-only estimate must
+        # still refuse before any T-spanning source chunk is read.
+        low_budget(plane_ws.total_bytes)
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            result.lazy_data[0, 0].compute(scheduler="single-threaded")
+        assert exc_info.value.task_name == "dt_watershed_task"
+        assert "host memory budget" in exc_info.value.reason
+        assert source.request_count == 0
+        assert created_dirs == []
+
+        # Restoring the T-chunk-accounted budget recovers and reads the full
+        # spanning source chunk for every plane request.
+        low_budget(chunk_ws.total_bytes)
+        got = result.lazy_data.compute(scheduler="single-threaded")
+        assert created_dirs and all(path.exists() for path in created_dirs)
+        assert source.requests
+        assert all(
+            region[0].stop - region[0].start == t_span for region in source.requests
+        )
+        assert sum(_region_volume(region) for region in source.requests[:4]) == (
+            chunk_plane_voxels
+        )
+        result.release_runtime_resources()
+    assert all(not path.exists() for path in created_dirs)
+    expected = _eager_parity(
+        data,
+        "TZYX",
+        stacked=True,
+        min_size=3,
+        pixel_pitch=(1.0, 2.0, 3.0),
+        t_spacing=2.5,
+    )
+    assert got.tobytes() == expected.tobytes()
+
+
 def test_streaming_stacked_watershed_lowered_budget_refuses_staged_plane(
     monkeypatch, low_budget
 ):
@@ -906,6 +988,46 @@ def test_streaming_stacked_watershed_preserves_full_metadata(monkeypatch):
     assert result.lazy_data.dtype == np.uint64
     assert "runtime_resources" not in result.properties.model_dump()
     _assert_bounded_requests(source, data.shape)
+
+
+def test_streaming_stacked_watershed_runtime_resources_refuse_pickle_and_deepcopy():
+    rng = np.random.default_rng(28)
+    data = (rng.random((3, 12, 14)) * 0.8 + 0.1).astype("float32")
+    lazy, _source = _make_lazy_image(data, "ZYX", chunks=(1, 6, 7))
+    with streaming_mode(True):
+        result = dt_watershed_task(
+            image=lazy,
+            stacked=True,
+            min_size=3,
+            pixel_pitch=(1.0, 2.0, 3.0),
+        )
+        assert result.runtime_resources
+        assert "runtime_resources" not in result.properties.model_dump()
+        assert "runtime_resources" not in result.properties.model_dump_json()
+        derived = result.derive_new(result.lazy_data, name=f"{result.name}_derived")
+        assert derived.name == f"{result.name}_derived"
+        assert derived.runtime_resources == result.runtime_resources
+        shallow = copy.copy(result)
+        assert shallow.name == result.name
+        assert shallow.properties == result.properties
+        assert shallow.lazy_data is result.lazy_data
+        assert shallow.runtime_resources == result.runtime_resources
+        assert copy.copy(result.lazy_data) is not None
+
+        for operation in (
+            lambda: pickle.dumps(result),
+            lambda: pickle.dumps(result.lazy_data),
+            lambda: pickle.dumps(result.lazy_data.__dask_graph__()),
+            lambda: copy.deepcopy(result),
+            lambda: copy.deepcopy(result.lazy_data.__dask_graph__()),
+        ):
+            with pytest.raises(TypeError, match="runtime-only") as exc_info:
+                operation()
+            assert "cannot be pickled or deep-copied" in str(exc_info.value)
+
+        result.release_runtime_resources()
+        derived.release_runtime_resources()
+        shallow.release_runtime_resources()
 
 
 def test_headless_streaming_dt_watershed_task_success():

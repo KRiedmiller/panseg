@@ -69,12 +69,33 @@ def _moveaxis(data: ArrayLike, source: int, destination: int) -> ArrayLike:
     return np.moveaxis(data, source, destination)
 
 
+# Runtime-only metadata on a lazy view recording the maximal chunk spans of
+# axes removed by integer indexing (``_take_axis``). Dask still materializes
+# those chunks whole, so lazy admission metadata multiplies them back in.
+_SOURCE_DROPPED_CHUNK_SPANS_ATTR = "_panseg_source_dropped_chunk_spans"
+
+
+def _source_dropped_chunk_spans(data: ArrayLike) -> tuple[int, ...]:
+    """Maximal chunk spans of axes dropped from a lazy source view."""
+    if not _is_lazy_array(data):
+        return ()
+    spans = getattr(data, _SOURCE_DROPPED_CHUNK_SPANS_ATTR, ())
+    return tuple(int(span) for span in spans)
+
+
 def _take_axis(data: ArrayLike, index: int, axis: int) -> ArrayLike:
     """Select one index along an axis without computing lazy arrays."""
     if _is_lazy_array(data):
         key: list[slice | int] = [slice(None)] * data.ndim
         key[axis] = index
-        return data[tuple(key)]
+        sliced = data[tuple(key)]
+        dropped_spans = list(_source_dropped_chunk_spans(data))
+        axis_chunks = data.chunks[axis]
+        if axis_chunks:
+            dropped_spans.append(int(max(axis_chunks)))
+        if dropped_spans:
+            setattr(sliced, _SOURCE_DROPPED_CHUNK_SPANS_ATTR, tuple(dropped_spans))
+        return sliced
     return np.take(data, index, axis=axis)
 
 

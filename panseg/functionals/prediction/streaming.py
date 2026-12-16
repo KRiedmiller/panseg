@@ -47,6 +47,7 @@ import dask.array as da
 import numpy as np
 import torch
 
+from panseg.core.image import _source_dropped_chunk_spans
 from panseg.core.streaming import (
     StreamingUnsupportedError,
     WorkingSet,
@@ -189,6 +190,9 @@ def _source_chunk_metadata(
         max_voxels = math.prod(
             max(axis_chunks) for axis_chunks in raw.chunks if len(axis_chunks)
         )
+        for dropped_span in _source_dropped_chunk_spans(raw):
+            if dropped_span > 0:
+                max_voxels *= dropped_span
         return max_voxels, int(np.dtype(raw.dtype).itemsize)
     shape = tuple(int(extent) for extent in raw.shape)
     chunks = _numpy_input_chunks(layout, shape, plan.patch)

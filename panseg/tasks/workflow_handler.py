@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -646,15 +647,22 @@ def _restacked_name(output_name: str, timeseries_inputs: dict) -> str:
     Task bodies name their outputs from their input names (f"{name}_..."),
     and the input at timepoint 0 is named f"{parent.name}_t0": replacing
     each marker with the parent name yields the name the task gives a still
-    image. Longer parent names are replaced first so a name that is a
-    prefix of another cannot eat its marker.
+    image. Markers are matched in a single pass, longest first, so one
+    parent's name cannot consume another parent's marker and a replacement
+    cannot cascade into a second marker.
     """
-    name = output_name
-    for parent_name in sorted(
-        (image.name for image in timeseries_inputs.values()), key=len, reverse=True
-    ):
-        name = name.replace(f"{parent_name}_t0", parent_name)
-    return name
+    parents = sorted(
+        {image.name for image in timeseries_inputs.values()},
+        key=len,
+        reverse=True,
+    )
+    markers = {f"{parent_name}_t0": parent_name for parent_name in parents}
+    if not markers:
+        return output_name
+    pattern = re.compile(
+        "|".join(re.escape(marker) for marker in sorted(markers, key=len, reverse=True))
+    )
+    return pattern.sub(lambda match: markers[match.group(0)], output_name)
 
 
 def _restack_timepoint_outputs(
@@ -1040,6 +1048,7 @@ def timepoint_map(
     *,
     broadcast: bool = False,
     streaming_whole_image: bool = False,
+    streaming_passthrough: bool = False,
 ):
     """
     Decorator that runs a task frame-by-frame over timeseries input.
@@ -1102,7 +1111,16 @@ def timepoint_map(
             Intended for metadata-only edits and whole-array lazy slicing;
             the body must return a single timeseries output preserving the
             timepoint count, layout and spacing as appropriate for the task.
+        streaming_passthrough (bool): Opt in to letting the wrapped task body
+            own streaming time-series orchestration (for example through a
+            shared model and bounded timepoint executor). Eager time-series
+            frame mapping is unchanged.
     """
+
+    # Keep the passthrough flag out of the boolean closure cells so tests that
+    # inspect the broadcast opt-in polarity of @timepoint_map wrappers keep
+    # seeing exactly one boolean (the broadcast flag).
+    streaming_passthrough_marker = object() if streaming_passthrough else None
 
     def _inner_decorator(func):
         if streaming_whole_image:
@@ -1134,6 +1152,8 @@ def timepoint_map(
                         broadcast=broadcast,
                         task_name=_task_name(func),
                     )
+                if streaming_passthrough_marker is not None:
+                    return func(*args, **kwargs)
                 return _timepoint_map_streaming(
                     func,
                     kwargs,

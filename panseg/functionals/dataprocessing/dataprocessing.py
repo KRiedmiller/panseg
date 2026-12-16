@@ -3,6 +3,7 @@ from collections.abc import Iterator, Sequence
 from itertools import product
 from typing import Any, Literal
 
+import dask
 import dask.array as da
 import numpy as np
 from scipy.ndimage import zoom
@@ -123,6 +124,63 @@ def image_median(image: np.ndarray, radius: int) -> np.ndarray:
         )
 
 
+def plan_gaussian_sigma(shape: Sequence[int], sigma: float) -> np.ndarray:
+    """Plan the per-axis effective Gaussian sigma from the full frame shape.
+
+    Metadata-only: validates ``sigma`` and clamps it against every axis of the
+    full frame, without reading pixels. Negative and NaN sigma values are
+    rejected; ``+inf`` clamps to the shape maximum, and singleton axes clamp
+    to zero.
+    """
+    try:
+        sigma_value = float(sigma)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            f"Gaussian smoothing sigma must be a non-negative scalar, got {sigma!r}"
+        ) from error
+    if math.isnan(sigma_value) or sigma_value < 0:
+        raise ValueError(
+            f"Gaussian smoothing sigma must be non-negative and not NaN, got {sigma!r}"
+        )
+    frame_shape = tuple(int(extent) for extent in shape)
+    max_sigma = (np.array(frame_shape) - 1) / 3
+    return np.minimum(max_sigma, np.ones(max_sigma.ndim) * sigma_value)
+
+
+def gaussian_halo(sigma_array: np.ndarray) -> tuple[int, ...]:
+    """Exact VIGRA kernel radius per axis for an effective sigma vector."""
+    return tuple(
+        0
+        if float(axis_sigma) == 0
+        else max(1, math.floor(3.0 * float(axis_sigma) + 0.5))
+        for axis_sigma in sigma_array
+    )
+
+
+def gaussian_overlap_chunks(
+    source_chunks: Sequence[Sequence[int]], halo: Sequence[int]
+) -> tuple[tuple[int, ...], ...]:
+    """Output chunk geometry Dask's overlap mapping forms for a given halo."""
+    output_chunks = []
+    for axis_chunks, axis_halo in zip(source_chunks, halo, strict=True):
+        if not axis_chunks:
+            output_chunks.append(tuple(axis_chunks))
+            continue
+        try:
+            combined = da.overlap.ensure_minimum_chunksize(
+                int(axis_halo), tuple(int(extent) for extent in axis_chunks)
+            )
+        except ValueError as error:
+            raise ValueError(f"cannot form Gaussian block: {error}") from error
+        output_chunks.append(tuple(int(size) for size in combined))
+    return tuple(output_chunks)
+
+
+def apply_gaussian(block: np.ndarray, sigma_array: np.ndarray) -> np.ndarray:
+    """Apply VIGRA's Gaussian smoothing to one block with a planned sigma vector."""
+    return gaussianSmoothing(block.astype("float32"), sigma_array)
+
+
 def image_gaussian_smoothing(image: np.ndarray, sigma: float) -> np.ndarray:
     """
     Apply gaussian smoothing on an image with a given sigma.
@@ -134,10 +192,36 @@ def image_gaussian_smoothing(image: np.ndarray, sigma: float) -> np.ndarray:
     Returns:
         smoothed_image (np.ndarray): Gaussian smoothed image as numpy array
     """
-    image = image.astype("float32")
-    max_sigma = (np.array(image.shape) - 1) / 3
-    sigma_array = np.minimum(max_sigma, np.ones(max_sigma.ndim) * sigma)
-    return gaussianSmoothing(image, sigma_array)
+    sigma_array = plan_gaussian_sigma(image.shape, sigma)
+    return apply_gaussian(image, sigma_array)
+
+
+def image_gaussian_smoothing_lazy(
+    data: np.ndarray | da.Array, sigma: float
+) -> da.Array:
+    """Lazily smooth a frame with VIGRA on padded blocks.
+
+    The effective sigma vector is planned once from the full frame shape and
+    passed unchanged to every padded block. Each block receives its real
+    neighbors inside the image through a per-axis halo; at the true image
+    border no synthetic padding is added and VIGRA's own whole-sample
+    reflection is used. The output is element-exact to
+    :func:`image_gaussian_smoothing`.
+    """
+    if not isinstance(data, da.Array):
+        data = da.from_array(np.asarray(data))
+    sigma_array = plan_gaussian_sigma(data.shape, sigma)
+    depth = gaussian_halo(sigma_array)
+    return da.map_overlap(
+        apply_gaussian,
+        data,
+        depth=depth,
+        boundary="none",
+        dtype=np.float32,
+        meta=np.empty((0,), dtype=np.float32),
+        allow_rechunk=True,
+        sigma_array=sigma_array,
+    )
 
 
 ImageLayout = Literal["ZYX", "YX", "CZYX", "CYX"]
@@ -311,6 +395,57 @@ def fix_layout(
         raise ValueError(f"Unsupported output layout {output_layout}")
 
 
+def normalization_bounds(
+    data: np.ndarray | da.Array,
+) -> tuple[np.generic | da.Array, np.generic | da.Array]:
+    """Return the global min/max normalization operands of ``data``.
+
+    NumPy inputs return scalar min/max values; Dask inputs return lazy scalar
+    reductions so callers can compose normalization without reading pixels.
+    This is the shared metadata/bounds seam used by ``normalize_01`` and
+    streaming algorithms that cache bounds once for a multi-pass reduction.
+    """
+    if isinstance(data, da.Array):
+        return da.min(data), da.max(data)
+    return np.min(data), np.max(data)
+
+
+def normalization_denominator(minimum, maximum, eps=1e-12) -> np.generic | da.Array:
+    """Return the float32 denominator matching ``normalize_01`` arithmetic."""
+    if isinstance(minimum, da.Array) or isinstance(maximum, da.Array):
+        return (maximum - minimum + eps).astype("float32")
+    return np.asarray(maximum - minimum + eps, dtype=np.float32)
+
+
+def normalize_01_with_bounds(
+    data: np.ndarray | da.Array, minimum, maximum, eps=1e-12
+) -> np.ndarray | da.Array:
+    """Normalize ``data`` with precomputed bounds and the shared arithmetic.
+
+    This matches ``normalize_01(data, eps)`` for every dtype without rescanning
+    the data for min/max; streaming callers compute the bounds once in a
+    bounded first pass and reuse them per plane.
+    """
+    return (data - minimum) / normalization_denominator(minimum, maximum, eps)
+
+
+def compute_normalization_bounds(
+    data: np.ndarray | da.Array,
+    *,
+    scheduler: str | None = None,
+) -> tuple[object, object]:
+    """Compute global min/max once for a concrete or lazy array.
+
+    For Dask input both reductions are computed together with the requested
+    scheduler so shared source chunks are read once for the bounds pass.
+    """
+    minimum, maximum = normalization_bounds(data)
+    if isinstance(data, da.Array):
+        kwargs = {} if scheduler is None else {"scheduler": scheduler}
+        minimum, maximum = dask.compute(minimum, maximum, **kwargs)
+    return minimum, maximum
+
+
 def normalize_01(data: np.ndarray | da.Array, eps=1e-12) -> np.ndarray | da.Array:
     """
     Normalize an array between 0 and 1 and converts it to float32.
@@ -326,11 +461,8 @@ def normalize_01(data: np.ndarray | da.Array, eps=1e-12) -> np.ndarray | da.Arra
     Returns:
         normalized_data (np.ndarray | da.Array): Normalized array
     """
-    if isinstance(data, da.Array):
-        return (data - da.min(data)) / (da.max(data) - da.min(data) + eps).astype(
-            "float32"
-        )
-    return (data - np.min(data)) / (np.max(data) - np.min(data) + eps).astype("float32")
+    minimum, maximum = normalization_bounds(data)
+    return normalize_01_with_bounds(data, minimum, maximum, eps=eps)
 
 
 def select_channel(data: np.ndarray, channel: int, channel_axis: int = 0) -> np.ndarray:

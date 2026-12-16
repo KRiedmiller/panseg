@@ -518,7 +518,7 @@ def _forbid(monkeypatch, target: str, label: str, calls: list[str]) -> None:
     monkeypatch.setattr(target, _raise)
 
 
-def test_dispatch_refuses_timeseries_and_biio_before_reads(tmp_path):
+def test_dispatch_allows_timeseries_and_refuses_biio_before_reads(tmp_path):
     torch.manual_seed(10)
     model = UNet2D(1, 2, final_sigmoid=True, f_maps=[8, 16], num_groups=4)
     config, weights = _write_model(tmp_path, model, "UNet2D", 1, 2)
@@ -526,20 +526,21 @@ def test_dispatch_refuses_timeseries_and_biio_before_reads(tmp_path):
     series_raw = np.random.default_rng(12).random((2, 4, 8, 8)).astype(np.float32)
     series, series_source = _lazy_image(series_raw, "TZYX", (1, 2, 4, 4))
     with streaming_mode(True):
-        with pytest.raises(StreamingUnsupportedError) as exc_info:
-            unet_prediction_task(
-                image=series,
-                model_name=None,
-                model_id=None,
-                patch=(1, 8, 8),
-                patch_halo=(0, 2, 2),
-                device="cpu",
-                config_path=config,
-                model_weights_path=weights,
-            )
-        assert exc_info.value.task_name == "unet_prediction_task"
-        assert exc_info.value.reason
+        series_results = unet_prediction_task(
+            image=series,
+            model_name=None,
+            model_id=None,
+            patch=(1, 8, 8),
+            patch_halo=(0, 2, 2),
+            device="cpu",
+            config_path=config,
+            model_weights_path=weights,
+            disable_tqdm=True,
+        )
     assert series_source.request_count == 0
+    assert len(series_results) == 2
+    assert all(result.is_lazy for result in series_results)
+    assert all(result.image_layout == ImageLayout.TZYX for result in series_results)
 
     raw = np.random.default_rng(13).random((8, 8)).astype(np.float32)
     biio_image, biio_source = _lazy_image(raw, "YX", (4, 4))

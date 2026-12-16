@@ -188,7 +188,14 @@ def _projection_itemsize(dtype: np.dtype, projection_mode: Any) -> int:
 
 
 class _GuardedSliceRequest:
-    """Callable adapter around the pinned napari scalar-field slice request."""
+    """Callable adapter around the pinned napari scalar-field slice request.
+
+    The wrapper owns its own shared lease from the moment the request is
+    created until the request finishes, is cancelled, or is garbage collected.
+    A request queued by napari's async slicer therefore keeps the layer's
+    runtime resources alive even if the layer is retired or replaced before
+    the request starts.
+    """
 
     def __init__(
         self,
@@ -198,6 +205,8 @@ class _GuardedSliceRequest:
         self._request = request
         self._guard = guard
         self.id = getattr(request, "id", -1)
+        self._resource_lock = threading.Lock()
+        self._resources: RuntimeResources | None = guard.retain_request_resources()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._request, name)
@@ -206,8 +215,29 @@ class _GuardedSliceRequest:
     def request(self) -> Any:
         return self._request
 
+    def release_resources(self) -> None:
+        """Drop this request's shared lease on the guard's runtime resources."""
+        with self._resource_lock:
+            resources = self._resources
+            self._resources = None
+        if resources is not None:
+            resources.release()
+
+    def cancel(self) -> None:
+        """Cancel this request and release its runtime resource lease."""
+        self.release_resources()
+
     def __call__(self):
-        return self._guard.handle_request(self._request)
+        try:
+            return self._guard.handle_request(self._request)
+        finally:
+            self.release_resources()
+
+    def __del__(self) -> None:
+        try:
+            self.release_resources()
+        except Exception:  # noqa: BLE001
+            return
 
 
 class _StreamingDisplayGuard:
@@ -231,34 +261,45 @@ class _StreamingDisplayGuard:
         self.last_decision: ViewDecision | None = None
         self.decisions: list[ViewDecision] = []
         self._help_before_block: str | None = None
+        self._help_blocked = False
         self._installed_seam: Any = None
         self._original_make_slice_request_internal: Any = None
+        self._original_update_slice_response: Any = None
+        self._original_reset_contrast_limits: Any = None
+        self._original_reset_contrast_limits_range: Any = None
+        self._original_calc_data_range: Any = None
         self._contrast_init_pending = False
         self._initial_contrast_limits: tuple[float, float] | None = None
+        self._last_admitted_raw: np.ndarray | None = None
+        self._pending_updates: dict[int, ViewDecision] = {}
         self._installed = False
         self._admitted_count = 0
         self._denied_count = 0
-        self._request_lock = threading.Lock()
+        self._request_lock = threading.RLock()
         self._active_requests = 0
         self._retired = False
         self._resources_released = False
 
     @property
     def installed(self) -> bool:
-        return self._installed
+        with self._request_lock:
+            return self._installed
 
     @property
     def admitted_count(self) -> int:
-        return self._admitted_count
+        with self._request_lock:
+            return self._admitted_count
 
     @property
     def denied_count(self) -> int:
-        return self._denied_count
+        with self._request_lock:
+            return self._denied_count
 
     def install(self) -> None:
-        """Install the guard on the layer's slice-request seam, idempotently."""
-        if self._installed:
-            return
+        """Install the guard on the layer's slice-request and update seams."""
+        with self._request_lock:
+            if self._installed:
+                return
         state = getattr(self.layer, "_slicing_state", None)
         original = getattr(state, "_make_slice_request_internal", None)
         if state is None or not callable(original):
@@ -276,6 +317,32 @@ class _StreamingDisplayGuard:
 
         _make_guarded_request._panseg_display_guard = self  # type: ignore[attr-defined]
         state._make_slice_request_internal = _make_guarded_request
+
+        # The response-update seam runs on the main thread for both sync
+        # slicing and napari's async slicer (its ready event is marshalled to
+        # the Qt main thread before _update_slice_response is called).  Apply
+        # layer presentation and contrast-state transitions here instead of
+        # mutating layer/UI state from the slicing worker thread.
+        original_update = state._update_slice_response
+        self._original_update_slice_response = original_update
+
+        def _guarded_update_slice_response(response):
+            self._apply_slice_response(response, original_update)
+
+        state._update_slice_response = _guarded_update_slice_response
+
+        if not self.is_label:
+            original_reset = self.layer.reset_contrast_limits
+            original_reset_range = self.layer.reset_contrast_limits_range
+            original_calc = self.layer._calc_data_range
+            self._original_reset_contrast_limits = original_reset
+            self._original_reset_contrast_limits_range = original_reset_range
+            self._original_calc_data_range = original_calc
+            self.layer.reset_contrast_limits = self._guarded_reset_contrast_limits
+            self.layer.reset_contrast_limits_range = (
+                self._guarded_reset_contrast_limits_range
+            )
+            self.layer._calc_data_range = self._guarded_calc_data_range
 
         self.layer._panseg_streaming_display = self
         self.layer._panseg_runtime_resources = self.runtime_resources
@@ -295,7 +362,8 @@ class _StreamingDisplayGuard:
                     self._initial_contrast_limits = (limits[0], limits[1])
             except Exception:  # noqa: BLE001
                 self._initial_contrast_limits = None
-        self._installed = True
+        with self._request_lock:
+            self._installed = True
 
     def _validate_axes(self, request: Any) -> None:
         letters = self.layout_letters
@@ -367,6 +435,22 @@ class _StreamingDisplayGuard:
         dtype = np.dtype(getattr(data, "dtype", np.float32))
         itemsize = int(dtype.itemsize)
         lengths, slices = self._request_slices(request, shape)
+
+        # Multichannel images keep C as a non-projected slider axis.  A slab
+        # or projection that would combine channels through napari's default
+        # mean/max projection is refused metadata-only before any read.
+        if "C" in self.layout_letters:
+            channel_axis = self.layout_letters.index("C")
+            projection = str(
+                getattr(request.projection_mode, "value", request.projection_mode)
+            ).lower()
+            if projection != "none" and lengths[channel_axis] > 1:
+                raise StreamingUnsupportedError(
+                    DISPLAY_TASK_NAME,
+                    f"channel axis C must stay a single non-projected slider "
+                    f"slice; projecting across C is not supported (layout "
+                    f"{self.layout_letters})",
+                )
 
         displayed = [int(axis) for axis in request.slice_input.displayed]
         ndisplay = int(request.slice_input.ndisplay)
@@ -452,7 +536,15 @@ class _StreamingDisplayGuard:
                 context=context,
             )
 
+    def retain_request_resources(self) -> RuntimeResources:
+        """Return a shared lease collection for one slice request's lifetime."""
+        with self._request_lock:
+            if self._resources_released:
+                return RuntimeResources()
+            return self.runtime_resources.copy()
+
     def admit_request(self, request: Any) -> ViewDecision:
+        request_id = getattr(request, "id", None)
         try:
             estimate = self.estimate_request(request)
             self._enforce_admission(
@@ -467,7 +559,7 @@ class _StreamingDisplayGuard:
                 estimate=None,
                 ndisplay=int(request.slice_input.ndisplay),
             )
-            self._record_denied(decision)
+            self._record_denied(decision, request_id)
             return decision
         decision = ViewDecision(
             admitted=True,
@@ -475,36 +567,31 @@ class _StreamingDisplayGuard:
             estimate=estimate,
             ndisplay=int(request.slice_input.ndisplay),
         )
-        self._record_admitted(decision)
+        self._record_admitted(decision, request_id)
         return decision
 
-    def _record_denied(self, decision: ViewDecision) -> None:
-        self._denied_count += 1
-        if self.blocked_reason is None:
-            self._help_before_block = getattr(self.layer, "help", "")
-        self.blocked_reason = decision.reason
-        self.last_decision = decision
-        self.decisions.append(decision)
-        try:
-            self.layer.help = f"Streaming display blocked: {decision.reason}"
-        except Exception:
-            logger.debug("Could not set blocked layer help", exc_info=True)
-        if not self.is_label and self._contrast_init_pending:
-            # Do not initialize contrast from the blocked blank placeholder.
-            self.layer._should_calc_clims = False
+    def _record_denied(
+        self, decision: ViewDecision, request_id: int | None = None
+    ) -> None:
+        with self._request_lock:
+            self._denied_count += 1
+            self.blocked_reason = decision.reason
+            self.last_decision = decision
+            self.decisions.append(decision)
+            if request_id is not None:
+                self._pending_updates[request_id] = decision
 
-    def _record_admitted(self, decision: ViewDecision) -> None:
-        self._admitted_count += 1
-        if self.blocked_reason is not None:
-            previous_help = self._help_before_block
-            self._help_before_block = None
-            self.blocked_reason = None
-            try:
-                self.layer.help = previous_help if previous_help is not None else ""
-            except Exception:
-                logger.debug("Could not restore layer help", exc_info=True)
-        self.last_decision = decision
-        self.decisions.append(decision)
+    def _record_admitted(
+        self, decision: ViewDecision, request_id: int | None = None
+    ) -> None:
+        with self._request_lock:
+            self._admitted_count += 1
+            if self.blocked_reason is not None:
+                self.blocked_reason = None
+            self.last_decision = decision
+            self.decisions.append(decision)
+            if request_id is not None:
+                self._pending_updates[request_id] = decision
 
     def _blank_response(self, request: Any) -> Any:
         from napari.layers._scalar_field._slice import _ScalarFieldSliceResponse
@@ -516,12 +603,135 @@ class _StreamingDisplayGuard:
             dtype=request.dtype,
         )
 
-    def handle_request(self, request: Any) -> Any:
-        with self._runtime_resources_lease():
-            decision = self.admit_request(request)
-            if not decision.admitted:
-                return self._blank_response(request)
+    @staticmethod
+    def _response_is_valid(response: Any) -> bool:
+        if response is None or bool(getattr(response, "empty", False)):
+            return False
+        image = getattr(response, "image", None)
+        raw = getattr(image, "raw", None)
+        if raw is None:
+            return False
+        try:
+            shape = tuple(int(size) for size in np.shape(raw))
+        except Exception:  # noqa: BLE001
+            return False
+        return bool(shape) and all(size > 0 for size in shape)
+
+    def _current_slice_is_blank(self) -> bool:
+        with self._request_lock:
+            blocked = self.blocked_reason is not None
+        if blocked:
+            return True
+        response = getattr(self.layer, "_slice", None)
+        return bool(getattr(response, "empty", False))
+
+    def _last_admitted_contrast_range(self) -> tuple[float, float] | None:
+        with self._request_lock:
+            raw = self._last_admitted_raw
+        if raw is None:
+            return None
+        from napari.layers.utils.layer_utils import calc_data_range
+
+        try:
+            limits = calc_data_range(
+                raw,
+                rgb=bool(getattr(self.layer, "rgb", False)),
+                dtype=self.layer.dtype,
+            )
+        except Exception:  # noqa: BLE001
+            return None
+        return (float(limits[0]), float(limits[1]))
+
+    def _guarded_reset_contrast_limits(self, mode: str | None = None):
+        resolved_mode = mode or getattr(self.layer, "_auto_contrast_source", "slice")
+        if resolved_mode == "data" or self._current_slice_is_blank():
+            limits = self._last_admitted_contrast_range()
+            if limits is None:
+                # No valid admitted slice yet: never compute from the blank
+                # placeholder or materialize the whole lazy image.
+                return
+            self.layer.contrast_limits = limits
+            return
+        return self._original_reset_contrast_limits(mode)
+
+    def _guarded_reset_contrast_limits_range(self, mode: str | None = None):
+        from napari.utils._dtype import normalize_dtype
+
+        dtype = np.dtype(getattr(self.layer, "dtype", np.float32))
+        if np.issubdtype(normalize_dtype(dtype), np.integer):
+            return self._original_reset_contrast_limits_range(mode)
+        resolved_mode = mode or getattr(self.layer, "_auto_contrast_source", "slice")
+        if resolved_mode == "data" or self._current_slice_is_blank():
+            limits = self._last_admitted_contrast_range()
+            if limits is None:
+                return
+            self.layer.contrast_limits_range = limits
+            return
+        return self._original_reset_contrast_limits_range(mode)
+
+    def _guarded_calc_data_range(self, mode: str = "data"):
+        if mode == "data" or self._current_slice_is_blank():
+            limits = self._last_admitted_contrast_range()
+            if limits is not None:
+                return limits
+            try:
+                return tuple(float(value) for value in self.layer.contrast_limits)
+            except Exception:  # noqa: BLE001
+                return (0.0, 0.0)
+        return self._original_calc_data_range(mode)
+
+    def _call_update_slice_response(
+        self, response: Any, original_update: Any, *, suppress_auto_contrast: bool
+    ) -> None:
+        if suppress_auto_contrast and not self.is_label:
+            previous = getattr(self.layer, "_auto_contrast", False)
+            self.layer._auto_contrast = False
+            try:
+                original_update(response)
+            finally:
+                self.layer._auto_contrast = previous
+            return
+        original_update(response)
+
+    def _apply_slice_response(self, response: Any, original_update: Any) -> None:
+        request_id = getattr(response, "request_id", None)
+        with self._request_lock:
+            decision = self._pending_updates.pop(request_id, None)
+        if decision is None:
+            original_update(response)
+            return
+        valid_response = self._response_is_valid(response)
+        if not decision.admitted:
+            with self._request_lock:
+                if not self._help_blocked:
+                    self._help_before_block = getattr(self.layer, "help", "")
+                    self._help_blocked = True
+            try:
+                self.layer.help = f"Streaming display blocked: {decision.reason}"
+            except Exception:
+                logger.debug("Could not set blocked layer help", exc_info=True)
             if not self.is_label and self._contrast_init_pending:
+                self.layer._should_calc_clims = False
+            self._call_update_slice_response(
+                response,
+                original_update,
+                suppress_auto_contrast=not valid_response,
+            )
+            return
+        with self._request_lock:
+            was_blocked = self._help_blocked
+            previous_help = self._help_before_block
+            self._help_blocked = False
+            self._help_before_block = None
+        if was_blocked:
+            try:
+                self.layer.help = previous_help if previous_help is not None else ""
+            except Exception:
+                logger.debug("Could not restore layer help", exc_info=True)
+        if not self.is_label:
+            with self._request_lock:
+                pending = self._contrast_init_pending
+            if pending:
                 current_limits = tuple(
                     float(value) for value in self.layer.contrast_limits
                 )
@@ -531,14 +741,45 @@ class _StreamingDisplayGuard:
                 ):
                     # The user set contrast manually before the first admitted
                     # slice: preserve those controls instead of overwriting.
-                    self._contrast_init_pending = False
+                    with self._request_lock:
+                        self._contrast_init_pending = False
                     self.layer._should_calc_clims = False
-                else:
+                elif valid_response:
                     self.layer._should_calc_clims = True
-            response = request()
-            if not self.is_label and self._contrast_init_pending:
-                self._contrast_init_pending = False
-            return response
+                else:
+                    # Never initialize or reset contrast from an empty /
+                    # out-of-bounds placeholder response.
+                    self.layer._should_calc_clims = False
+            else:
+                self.layer._should_calc_clims = False
+        try:
+            self._call_update_slice_response(
+                response,
+                original_update,
+                suppress_auto_contrast=not valid_response,
+            )
+        finally:
+            if not self.is_label:
+                if valid_response:
+                    raw = getattr(getattr(response, "image", None), "raw", None)
+                    with self._request_lock:
+                        self._last_admitted_raw = raw
+                        self._contrast_init_pending = False
+                self.layer._should_calc_clims = False
+
+    def handle_request(self, request: Any) -> Any:
+        request_id = getattr(request, "id", None)
+        with self._runtime_resources_lease():
+            decision = self.admit_request(request)
+            if not decision.admitted:
+                return self._blank_response(request)
+            try:
+                return request()
+            except BaseException:
+                with self._request_lock:
+                    if request_id is not None:
+                        self._pending_updates.pop(request_id, None)
+                raise
 
     @contextmanager
     def _runtime_resources_lease(self):
@@ -564,11 +805,12 @@ class _StreamingDisplayGuard:
     def retire(self) -> None:
         """Drop the layer's own display lease after it leaves the viewer.
 
-        In-flight requests and dependent images/tasks hold their own shared
-        handles, so retiring the removed layer never closes a backing resource
-        that still has dependents or outstanding reads; it only stops the
-        removed layer itself from pinning the resource indefinitely (for
-        example while Qt still retains the removed layer object).
+        In-flight requests hold their own shared handles and queued requests
+        retain a shared lease from creation through call/cancel/GC, so retiring
+        the removed layer never closes a backing resource that still has
+        dependents or outstanding reads; it only stops the removed layer itself
+        from pinning the resource indefinitely (for example while Qt still
+        retains the removed layer object).
         """
         release_resources = False
         with self._request_lock:
@@ -584,7 +826,9 @@ class _StreamingDisplayGuard:
         state = self.layer._slicing_state
         request = state._make_slice_request(dims)
         if isinstance(request, _GuardedSliceRequest):
-            request = request.request
+            guarded_request = request
+            request = guarded_request.request
+            guarded_request.release_resources()
         try:
             estimate = self.estimate_request(request)
             self._enforce_admission(
@@ -660,17 +904,25 @@ def prepare_guarded_layer(
         layer = Labels(data, **meta)
     else:
         raise ValueError(f"unsupported PanSeg layer type {layer_type!r}")
-    guard = _StreamingDisplayGuard(
-        layer=layer,
-        layout_letters=layout_letters,
-        runtime_resources=image.retain_runtime_resources(),
-        storage_decode_bytes=image.storage_decode_bytes,
-        is_label=layer_type == "labels",
-    )
-    guard.install()
-    if initial_dims is not None and getattr(initial_dims, "ndim", None) == layer.ndim:
-        # Metadata-only validation of the current view (including denied views).
-        guard.preflight_dims(initial_dims)
+    resources = image.retain_runtime_resources()
+    try:
+        guard = _StreamingDisplayGuard(
+            layer=layer,
+            layout_letters=layout_letters,
+            runtime_resources=resources,
+            storage_decode_bytes=image.storage_decode_bytes,
+            is_label=layer_type == "labels",
+        )
+        guard.install()
+        if (
+            initial_dims is not None
+            and getattr(initial_dims, "ndim", None) == layer.ndim
+        ):
+            # Metadata-only validation of the current view (including denied views).
+            guard.preflight_dims(initial_dims)
+    except BaseException:
+        resources.release()
+        raise
     return GuardedLayer(layer=layer, guard=guard)
 
 
@@ -690,15 +942,26 @@ def publish_guarded_layer(
     if replace and layer.name in viewer.layers:
         old_layer = viewer.layers[layer.name]
         old_guard = display_guard(old_layer)
-    if old_layer is not None:
-        # Removal is not permission to retire the old backing resources: any
-        # dependent image/task and in-flight read keep their own runtime
-        # leases.  The removed layer's own display lease is retired below.
-        viewer.layers.remove(old_layer)
+    removed_old = False
     try:
+        if old_layer is not None:
+            # Removal is not permission to retire the old backing resources:
+            # any dependent image/task and in-flight read keep their own
+            # runtime leases.  The removed layer's own display lease is
+            # retired below.
+            viewer.layers.remove(old_layer)
+            removed_old = True
         viewer.add_layer(layer)
     except BaseException:
-        if old_layer is not None:
+        # Release the newly prepared layer's retained resources and restore
+        # any old layer removed for replacement.
+        prepared.guard.retire()
+        try:
+            if layer in viewer.layers:
+                viewer.layers.remove(layer)
+        except Exception:
+            logger.debug("Could not remove failed new layer", exc_info=True)
+        if removed_old and old_layer is not None:
             try:
                 viewer.add_layer(old_layer)
                 old_layer.visible = True
@@ -751,7 +1014,9 @@ def estimate_view_working_set(layer: Any, dims: Dims) -> WorkingSet:
     state = layer._slicing_state
     request = state._make_slice_request(dims)
     if isinstance(request, _GuardedSliceRequest):
-        request = request.request
+        guarded_request = request
+        request = guarded_request.request
+        guarded_request.release_resources()
     return guard.estimate_request(request).working_set
 
 

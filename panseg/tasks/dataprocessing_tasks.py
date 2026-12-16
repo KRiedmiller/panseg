@@ -1,4 +1,6 @@
 import logging
+import math
+import numbers
 from collections.abc import Mapping
 from typing import Any
 
@@ -21,8 +23,11 @@ from panseg.core.streaming import (
 from panseg.functionals.dataprocessing import (
     ImagePairOperation,
     fix_over_under_segmentation_from_nuclei,
+    gaussian_halo,
     image_gaussian_smoothing,
+    image_gaussian_smoothing_lazy,
     image_rescale,
+    plan_gaussian_sigma,
     process_images,
     process_images_lazy,
     relabel_segmentation,
@@ -33,6 +38,7 @@ from panseg.functionals.dataprocessing.dataprocessing import (
     _normalized_block_dtype,
     _pair_aligned_block_voxels,
     _pair_output_dtype,
+    gaussian_overlap_chunks,
 )
 from panseg.io.voxelsize import VoxelSize
 from panseg.tasks import task_tracker, timepoint_map
@@ -235,7 +241,109 @@ def _check_image_pair_operation_streaming(kwargs: Mapping[str, Any]):
     )
 
 
-@task_tracker
+_GAUSSIAN_TASK_NAME = "gaussian_smoothing_task"
+_GAUSSIAN_SUPPORTED_SPATIAL_LAYOUTS = frozenset({"YX", "ZYX"})
+
+
+def _gaussian_frame_shape(image: PanSegImage) -> tuple[int, ...]:
+    """Spatial frame shape without the time axis, from metadata only."""
+    return tuple(
+        int(image.shape[axis]) for axis in image.image_layout.spatial_axis_indices
+    )
+
+
+def _gaussian_frame_chunks(
+    image: PanSegImage,
+) -> tuple[tuple[int, ...], ...]:
+    """Spatial source chunk extents of one frame, from metadata only."""
+    data = image.lazy_data
+    lazy_chunks = getattr(data, "chunks", None)
+    if lazy_chunks is not None:
+        raw_chunks = tuple(
+            lazy_chunks[axis] for axis in image.image_layout.spatial_axis_indices
+        )
+    else:
+        raw_chunks = tuple((extent,) for extent in _gaussian_frame_shape(image))
+    chunks = []
+    for axis_chunks in raw_chunks:
+        validated_axis: list[int] = []
+        for extent in axis_chunks:
+            if isinstance(extent, bool) or not isinstance(extent, numbers.Integral):
+                raise ValueError(
+                    "chunk metadata contains unknown or non-integer chunk size "
+                    f"{extent!r}"
+                )
+            chunk_extent = int(extent)
+            if chunk_extent < 0:
+                raise ValueError(
+                    f"chunk metadata contains a negative chunk size {chunk_extent}"
+                )
+            validated_axis.append(chunk_extent)
+        chunks.append(tuple(validated_axis))
+    return tuple(chunks)
+
+
+def _gaussian_working_set(image: PanSegImage, sigma: Any) -> WorkingSet:
+    frame_shape = _gaussian_frame_shape(image)
+    sigma_array = plan_gaussian_sigma(frame_shape, sigma)
+    halo = gaussian_halo(sigma_array)
+    source_chunks = _gaussian_frame_chunks(image)
+    output_chunks = gaussian_overlap_chunks(source_chunks, halo)
+    output_shape = tuple(
+        max(axis_chunks) if axis_chunks else 0 for axis_chunks in output_chunks
+    )
+    padded_shape = tuple(
+        min(frame_extent, block_extent + 2 * axis_halo)
+        for frame_extent, block_extent, axis_halo in zip(
+            frame_shape, output_shape, halo, strict=True
+        )
+    )
+    output_voxels = math.prod(output_shape)
+    padded_voxels = math.prod(padded_shape)
+    input_bytes = int(np.dtype(image.lazy_data.dtype).itemsize)
+    output_bytes = int(np.dtype(np.float32).itemsize)
+    halo_voxels = max(0, padded_voxels - output_voxels)
+    return WorkingSet(
+        unit_name="one padded Gaussian block and output",
+        decoded_input=output_voxels * input_bytes,
+        halos=halo_voxels * input_bytes,
+        output_buffers=output_voxels * output_bytes,
+    )
+
+
+def _check_gaussian_smoothing_streaming(kwargs: Mapping[str, Any]) -> WorkingSet:
+    image = kwargs.get("image")
+    if not isinstance(image, PanSegImage):
+        raise StreamingUnsupportedError(_GAUSSIAN_TASK_NAME, "image input is required")
+    if image.is_multichannel:
+        raise StreamingUnsupportedError(
+            _GAUSSIAN_TASK_NAME,
+            "Gaussian smoothing is not supported for multichannel images.",
+        )
+    spatial_layout = image.image_layout.spatial_axes
+    if spatial_layout not in _GAUSSIAN_SUPPORTED_SPATIAL_LAYOUTS:
+        raise StreamingUnsupportedError(
+            _GAUSSIAN_TASK_NAME,
+            f"unsupported spatial image layout {spatial_layout!r}; supported "
+            f"layouts are: {', '.join(sorted(_GAUSSIAN_SUPPORTED_SPATIAL_LAYOUTS))}",
+        )
+    try:
+        return _gaussian_working_set(image, kwargs.get("sigma"))
+    except StreamingUnsupportedError:
+        raise
+    except (TypeError, ValueError, OverflowError) as error:
+        raise StreamingUnsupportedError(
+            _GAUSSIAN_TASK_NAME,
+            f"cannot estimate Gaussian smoothing working set metadata-only: {error}",
+        ) from error
+
+
+@task_tracker(
+    streaming=StreamingCapability(
+        axes=frozenset({"YX", "ZYX"}),
+        check=_check_gaussian_smoothing_streaming,
+    )
+)
 @timepoint_map
 def gaussian_smoothing_task(image: PanSegImage, sigma: float) -> PanSegImage:
     """
@@ -249,8 +357,11 @@ def gaussian_smoothing_task(image: PanSegImage, sigma: float) -> PanSegImage:
     if image.is_multichannel:
         raise ValueError("Gaussian smoothing is not supported for multichannel images.")
 
-    data = image.get_data()
-    smoothed_data = image_gaussian_smoothing(data, sigma=sigma)
+    if image.is_lazy:
+        smoothed_data = image_gaussian_smoothing_lazy(image.lazy_data, sigma=sigma)
+    else:
+        data = image.get_data()
+        smoothed_data = image_gaussian_smoothing(data, sigma=sigma)
     new_image = image.derive_new(smoothed_data, name=f"{image.name}_smoothed")
     return new_image
 

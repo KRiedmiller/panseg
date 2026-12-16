@@ -15,6 +15,7 @@ import pytest
 from napari.components import Dims
 from napari.layers import Image, Labels
 
+import panseg.viewer_napari.streaming_display as streaming_display
 from panseg.core.image import (
     ImageLayout,
     ImageProperties,
@@ -717,3 +718,593 @@ def test_scheduled_streaming_open_publishes_guarded_layer(viewer, qtbot, low_bud
     assert is_guarded_streaming_layer(layer)
     assert layer.metadata["id"] == image.id
     assert source.request_count > 0
+
+
+def test_queued_request_retains_resources_through_replacement(viewer, low_budget):
+    low_budget(400)
+    releases: list[str] = []
+    owner = ResourceOwner(lambda: releases.append("closed"))
+    old_image, old_source = make_lazy_image(
+        zyx_volume(), name="queued", chunks=(1, 2, 2)
+    )
+    old_image.attach_runtime_resource(owner)
+    old_layer = publish_guarded_layer(viewer, old_image)
+    owner.release()
+    assert releases == []
+
+    # Create a slice request (queued, not started) and then replace and
+    # release the old layer/image before executing it.
+    viewer.dims.point = (1.0, 2.0, 2.0)
+    request = old_layer._slicing_state._make_slice_request(
+        Dims(ndim=3, ndisplay=2, point=(0.0, 2.0, 2.0))
+    )
+    assert isinstance(request, streaming_display._GuardedSliceRequest)
+    old_source.reset()
+
+    new_image, _new_source = make_lazy_image(
+        np.ones((3, 4, 4), dtype=np.float32),
+        name="queued",
+        chunks=(1, 2, 2),
+    )
+    publish_guarded_layer(viewer, new_image, replace=True)
+    old_image.release_runtime_resources()
+    gc.collect()
+    assert releases == []
+
+    response = request()
+    assert response.empty is False
+    assert old_source.request_count > 0
+    assert releases == ["closed"]
+
+
+def test_queued_request_cancel_releases_resources(viewer, low_budget):
+    low_budget(400)
+    releases: list[str] = []
+    owner = ResourceOwner(lambda: releases.append("closed"))
+    image, _source = make_lazy_image(zyx_volume(), name="cancel", chunks=(1, 2, 2))
+    image.attach_runtime_resource(owner)
+    layer = publish_guarded_layer(viewer, image)
+    guard = display_guard(layer)
+    assert guard is not None
+    owner.release()
+
+    request = layer._slicing_state._make_slice_request(
+        Dims(ndim=3, ndisplay=2, point=(0.0, 2.0, 2.0))
+    )
+    guard.retire()
+    image.release_runtime_resources()
+    gc.collect()
+    assert releases == []
+    request.cancel()
+    assert releases == ["closed"]
+    request.cancel()
+    gc.collect()
+    assert releases == ["closed"]
+
+
+def test_prepare_install_failure_releases_retained_resources(monkeypatch, low_budget):
+    low_budget(400)
+    releases: list[str] = []
+    owner = ResourceOwner(lambda: releases.append("closed"))
+    image, _source = make_lazy_image(
+        zyx_volume(), name="install_fail", chunks=(1, 2, 2)
+    )
+    image.attach_runtime_resource(owner)
+    owner.release()
+
+    def fail_install(self):
+        raise RuntimeError("install failed")
+
+    monkeypatch.setattr(
+        streaming_display._StreamingDisplayGuard, "install", fail_install
+    )
+    with pytest.raises(RuntimeError, match="install failed"):
+        prepare_guarded_layer(
+            image, initial_dims=Dims(ndim=3, ndisplay=2, point=(1.0, 2.0, 2.0))
+        )
+    image.release_runtime_resources()
+    assert releases == ["closed"]
+
+
+def test_prepare_preflight_failure_releases_retained_resources(monkeypatch, low_budget):
+    low_budget(400)
+    releases: list[str] = []
+    owner = ResourceOwner(lambda: releases.append("closed"))
+    image, _source = make_lazy_image(
+        zyx_volume(), name="preflight_fail", chunks=(1, 2, 2)
+    )
+    image.attach_runtime_resource(owner)
+    owner.release()
+
+    def fail_preflight(self, dims):
+        raise RuntimeError("preflight failed")
+
+    monkeypatch.setattr(
+        streaming_display._StreamingDisplayGuard, "preflight_dims", fail_preflight
+    )
+    with pytest.raises(RuntimeError, match="preflight failed"):
+        prepare_guarded_layer(
+            image, initial_dims=Dims(ndim=3, ndisplay=2, point=(1.0, 2.0, 2.0))
+        )
+    image.release_runtime_resources()
+    assert releases == ["closed"]
+
+
+def test_publish_add_layer_failure_releases_new_resources(
+    viewer, monkeypatch, low_budget
+):
+    low_budget(400)
+    releases: list[str] = []
+    owner = ResourceOwner(lambda: releases.append("closed"))
+    image, _source = make_lazy_image(zyx_volume(), name="add_fail", chunks=(1, 2, 2))
+    image.attach_runtime_resource(owner)
+    owner.release()
+
+    viewer_type = type(viewer)
+
+    def fail_add(self, layer, *args, **kwargs):
+        raise RuntimeError("add failed")
+
+    monkeypatch.setattr(viewer_type, "add_layer", fail_add)
+    with pytest.raises(RuntimeError, match="add failed"):
+        publish_guarded_layer(viewer, image)
+    assert len(viewer.layers) == 0
+    image.release_runtime_resources()
+    assert releases == ["closed"]
+
+
+def test_publish_replace_add_layer_failure_restores_old_layer_and_cleans_new(
+    viewer, monkeypatch, low_budget
+):
+    low_budget(400)
+    old_releases: list[str] = []
+    new_releases: list[str] = []
+    old_owner = ResourceOwner(lambda: old_releases.append("old"))
+    new_owner = ResourceOwner(lambda: new_releases.append("new"))
+
+    old_image, old_source = make_lazy_image(
+        zyx_volume(), name="replace_add_fail", chunks=(1, 2, 2)
+    )
+    old_image.attach_runtime_resource(old_owner)
+    old_layer = publish_guarded_layer(viewer, old_image)
+    old_owner.release()
+
+    new_image, _new_source = make_lazy_image(
+        np.ones((3, 4, 4), dtype=np.float32),
+        name="replace_add_fail",
+        chunks=(1, 2, 2),
+    )
+    new_image.attach_runtime_resource(new_owner)
+    new_owner.release()
+
+    viewer_type = type(viewer)
+    real_add = viewer_type.add_layer
+
+    def fail_new_layer(self, layer, *args, **kwargs):
+        if layer is not old_layer:
+            raise RuntimeError("new add failed")
+        return real_add(self, layer, *args, **kwargs)
+
+    monkeypatch.setattr(viewer_type, "add_layer", fail_new_layer)
+    with pytest.raises(RuntimeError, match="new add failed"):
+        publish_guarded_layer(viewer, new_image, replace=True)
+
+    assert len(viewer.layers) == 1
+    assert viewer.layers["replace_add_fail"] is old_layer
+    assert old_layer.visible is True
+    assert old_releases == []
+    old_count = old_source.request_count
+    layer = viewer.layers["replace_add_fail"]
+    layer.set_view_slice()
+    assert old_source.request_count >= old_count
+
+    new_image.release_runtime_resources()
+    assert new_releases == ["new"]
+
+    old_image.release_runtime_resources()
+    gc.collect()
+    assert old_releases == []
+    guard = display_guard(old_layer)
+    assert guard is not None
+    guard.retire()
+    gc.collect()
+    assert old_releases == ["old"]
+
+
+def test_publish_replace_inflight_request_retains_old_resources(
+    viewer, monkeypatch, low_budget
+):
+    low_budget(400)
+    releases: list[str] = []
+    owner = ResourceOwner(lambda: releases.append("closed"))
+    image, source = make_lazy_image(
+        zyx_volume(), name="replace_inflight_publish", chunks=(1, 2, 2)
+    )
+    image.attach_runtime_resource(owner)
+    old_layer = publish_guarded_layer(viewer, image)
+    viewer.dims.point = (1.0, 2.0, 2.0)
+    guard = display_guard(old_layer)
+    assert guard is not None
+    owner.release()
+    assert releases == []
+
+    source.reset()
+    request = old_layer._slicing_state._make_slice_request(
+        Dims(ndim=3, ndisplay=2, point=(0.0, 2.0, 2.0))
+    )
+    entered = threading.Event()
+    gate = threading.Event()
+    original_handle = guard.handle_request
+
+    def gated_handle(request):
+        entered.set()
+        if not gate.wait(timeout=5):
+            raise RuntimeError("gated handle timed out")
+        return original_handle(request)
+
+    monkeypatch.setattr(guard, "handle_request", gated_handle)
+    result: dict[str, object] = {}
+    thread = threading.Thread(target=_run_request, args=(request, result), daemon=True)
+    thread.start()
+    assert entered.wait(timeout=5)
+
+    new_image, new_source = make_lazy_image(
+        np.ones((3, 4, 4), dtype=np.float32),
+        name="replace_inflight_publish",
+        chunks=(1, 2, 2),
+    )
+    new_layer = publish_guarded_layer(viewer, new_image, replace=True)
+    assert len(viewer.layers) == 1
+    assert new_layer in viewer.layers
+    assert old_layer not in viewer.layers
+    image.release_runtime_resources()
+    gc.collect()
+    assert releases == []
+
+    gate.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert "error" not in result
+    assert result.get("response") is not None
+    assert result["response"].empty is False
+    assert source.request_count > 0
+    request = None
+    result = {}
+    thread = None
+    gc.collect()
+    assert releases == ["closed"]
+    assert new_source.request_count > 0
+
+    new_guard = display_guard(new_layer)
+    assert new_guard is not None
+    new_guard.retire()
+    new_image.release_runtime_resources()
+
+
+def test_projection_mode_switch_reevaluates_admission(viewer, low_budget):
+    low_budget(400)
+    image, source = make_lazy_image(zyx_volume(), name="proj_switch", chunks=(1, 2, 2))
+    layer = publish_guarded_layer(viewer, image)
+    viewer.dims.point = (1.0, 2.0, 2.0)
+    assert not is_view_blocked(layer)
+    count_before = source.request_count
+    viewer.dims.margin_left = (0.5, 0.0, 0.0)
+    viewer.dims.margin_right = (0.5, 0.0, 0.0)
+    assert is_view_blocked(layer)
+    assert source.request_count == count_before
+
+    source.reset()
+    layer.projection_mode = "none"
+    layer.set_view_slice()
+    assert not is_view_blocked(layer)
+    assert layer._slice.empty is False
+    assert source.request_count > 0
+    for region in source.requests:
+        assert region[0].start == 1 and region[0].stop == 2
+
+    count_after_none = source.request_count
+    layer.projection_mode = "mean"
+    layer.set_view_slice()
+    assert is_view_blocked(layer)
+    assert source.request_count == count_after_none
+
+
+def test_c_axis_remains_non_projected_slider_and_channel_projection_is_denied(
+    viewer, low_budget
+):
+    low_budget(2000)
+    data = np.arange(2 * 4 * 4, dtype=np.float32).reshape(2, 4, 4)
+    image, source = make_lazy_image(
+        data, layout="CYX", name="channels", chunks=(1, 2, 2)
+    )
+    layer = publish_guarded_layer(viewer, image)
+    assert not is_view_blocked(layer)
+    assert layer._slice.empty is False
+    assert source.request_count > 0
+
+    # Margin across C with the default mean projection would average channels:
+    # refused metadata-only.
+    viewer.dims.point = (0.0, 2.0, 2.0)
+    viewer.dims.margin_left = (1.0, 0.0, 0.0)
+    viewer.dims.margin_right = (1.0, 0.0, 0.0)
+    assert is_view_blocked(layer)
+    reason = blocked_reason(layer)
+    assert reason is not None
+    assert "channel axis C" in reason
+    assert "project" in reason
+    assert layer._slice.empty is True
+    source.reset()
+    layer.set_view_slice()
+    assert is_view_blocked(layer)
+    assert source.request_count == 0
+
+    # With projection disabled the C slider stays a single fixed channel and
+    # the request has no channel-axis projection.
+    layer.projection_mode = "none"
+    layer.set_view_slice()
+    assert not is_view_blocked(layer)
+    assert layer._slice.empty is False
+    assert source.requests
+    for region in source.requests:
+        assert region[0].start == region[0].stop - 1
+        assert region[1].stop > region[1].start
+        assert region[2].stop > region[2].start
+
+    # Switching back to projection mean refuses the C slab again without reads.
+    count_before = source.request_count
+    layer.projection_mode = "mean"
+    layer.set_view_slice()
+    assert is_view_blocked(layer)
+    assert source.request_count == count_before
+
+    # Restoring the margins admits the C slider again, then displaying C is
+    # refused as a non-spatial display axis.
+    viewer.dims.margin_left = (0.0, 0.0, 0.0)
+    viewer.dims.margin_right = (0.0, 0.0, 0.0)
+    viewer.dims.point = (0.0, 2.0, 2.0)
+    assert not is_view_blocked(layer)
+    count_before = source.request_count
+    viewer.dims.order = (1, 2, 0)
+    assert is_view_blocked(layer)
+    reason = blocked_reason(layer)
+    assert reason is not None
+    assert "channel axis C" in reason
+    assert source.request_count == count_before
+    viewer.dims.order = (0, 1, 2)
+    assert not is_view_blocked(layer)
+
+
+@pytest.mark.parametrize(
+    "dtype, initial, after_valid",
+    [
+        (np.int16, (-32768.0, 32767.0), (116.0, 131.0)),
+        (np.uint8, (0.0, 255.0), (0.0, 255.0)),
+    ],
+)
+def test_contrast_init_not_consumed_by_out_of_bounds_response(
+    dtype, initial, after_valid, low_budget
+):
+    low_budget(400)
+    data = zyx_volume().astype(dtype)
+    image, source = make_lazy_image(
+        data, name=f"oob_{np.dtype(dtype).name}", chunks=(1, 2, 2)
+    )
+    prepared = prepare_guarded_layer(
+        image,
+        initial_dims=Dims(
+            ndim=3,
+            ndisplay=2,
+            range=((0, 3, 1), (0, 4, 1), (0, 4, 1)),
+            point=(1.0, 2.0, 2.0),
+        ),
+    )
+    layer = prepared.layer
+    assert tuple(layer.contrast_limits) == initial
+
+    out_of_bounds = Dims(
+        ndim=3,
+        ndisplay=2,
+        range=((0, 99, 1), (0, 4, 1), (0, 4, 1)),
+        point=(99.0, 2.0, 2.0),
+    )
+    layer._slicing_state.set_slice_input_from_dims(out_of_bounds, force=True)
+    layer.set_view_slice()
+    assert layer._slice.empty is True
+    assert source.request_count == 0
+    assert tuple(layer.contrast_limits) == initial
+    layer.reset_contrast_limits()
+    assert tuple(layer.contrast_limits) == initial
+
+    valid = Dims(
+        ndim=3,
+        ndisplay=2,
+        range=((0, 3, 1), (0, 4, 1), (0, 4, 1)),
+        point=(1.0, 2.0, 2.0),
+    )
+    layer._slicing_state.set_slice_input_from_dims(valid, force=True)
+    layer.set_view_slice()
+    assert layer._slice.empty is False
+    np.testing.assert_allclose(layer.contrast_limits, after_valid)
+    prepared.guard.retire()
+    image.release_runtime_resources()
+
+
+@pytest.mark.parametrize(
+    "dtype, expected",
+    [
+        (np.int16, (0.0, 15.0)),
+        (np.uint16, (0.0, 15.0)),
+        (np.uint8, (0.0, 255.0)),
+    ],
+)
+def test_reset_contrast_while_blocked_uses_last_admitted_slice(
+    dtype, expected, viewer, low_budget
+):
+    low_budget(400)
+    data = zyx_volume().astype(dtype)
+    image, source = make_lazy_image(
+        data, name=f"reset_blocked_{np.dtype(dtype).name}", chunks=(1, 2, 2)
+    )
+    layer = publish_guarded_layer(viewer, image)
+    viewer.dims.point = (0.0, 2.0, 2.0)
+    assert not is_view_blocked(layer)
+    layer.reset_contrast_limits()
+    np.testing.assert_allclose(layer.contrast_limits, expected)
+
+    count_before = source.request_count
+    low_budget(10)
+    viewer.dims.point = (1.0, 2.0, 2.0)
+    assert is_view_blocked(layer)
+    assert layer._slice.empty is True
+    assert source.request_count == count_before
+    layer.reset_contrast_limits()
+    np.testing.assert_allclose(layer.contrast_limits, expected)
+    assert source.request_count == count_before
+
+
+@pytest.mark.parametrize(
+    "dtype, initial",
+    [
+        (np.int16, (-32768.0, 32767.0)),
+        (np.uint8, (0.0, 255.0)),
+    ],
+)
+def test_reset_contrast_while_initially_blocked_is_safe_noop(
+    dtype, initial, viewer, low_budget
+):
+    low_budget(10)
+    data = zyx_volume().astype(dtype)
+    image, _source = make_lazy_image(
+        data, name=f"initial_blocked_{np.dtype(dtype).name}", chunks=(1, 2, 2)
+    )
+    layer = publish_guarded_layer(viewer, image)
+    assert is_view_blocked(layer)
+    assert tuple(layer.contrast_limits) == initial
+    layer.reset_contrast_limits()
+    assert tuple(layer.contrast_limits) == initial
+    layer.reset_contrast_limits_range()
+    assert tuple(layer.contrast_limits_range) == initial
+
+    low_budget(400)
+    layer.set_view_slice()
+    assert not is_view_blocked(layer)
+    if dtype == np.int16:
+        np.testing.assert_allclose(layer.contrast_limits, (116.0, 131.0))
+    else:
+        np.testing.assert_allclose(layer.contrast_limits, (0.0, 255.0))
+
+
+def test_async_slicing_marshals_presentation_and_contrast_to_main_thread(
+    viewer, qtbot, low_budget
+):
+    from napari.settings import get_settings
+
+    settings = get_settings()
+    previous_async = settings.experimental.async_
+    low_budget(400)
+    image, source = make_lazy_image(zyx_volume(), name="async_guard", chunks=(1, 2, 2))
+    settings.experimental.async_ = True
+    try:
+        layer = publish_guarded_layer(viewer, image)
+        guard = display_guard(layer)
+        assert guard is not None
+        main_thread = threading.current_thread().name
+        help_threads: list[str] = []
+        contrast_threads: list[str] = []
+
+        def record_help(*_args):
+            help_threads.append(threading.current_thread().name)
+
+        def record_contrast(*_args):
+            contrast_threads.append(threading.current_thread().name)
+
+        layer.events.help.connect(record_help)
+        layer.events.contrast_limits.connect(record_contrast)
+        initial_help = layer.help
+
+        qtbot.waitUntil(
+            lambda: (
+                guard.admitted_count >= 1
+                and guard.last_decision is not None
+                and guard.last_decision.admitted
+                and layer._slice.empty is False
+            ),
+            timeout=5000,
+        )
+        admitted_initial = guard.admitted_count
+
+        # Navigate to z=0 (admitted): guard decision and presentation updates
+        # are applied from the main-thread response path.
+        viewer.dims.point = (0.0, 2.0, 2.0)
+        qtbot.waitUntil(
+            lambda: (
+                guard.admitted_count >= admitted_initial + 1
+                and not is_view_blocked(layer)
+                and layer._slice.empty is False
+            ),
+            timeout=5000,
+        )
+        assert layer._slice.image.raw.max() == 15.0
+        # Reset contrast from the admitted z=0 slice (napari computes it from
+        # the displayed slice without reading the lazy source).
+        layer.reset_contrast_limits()
+        qtbot.waitUntil(
+            lambda: np.allclose(layer.contrast_limits, (0.0, 15.0)), timeout=5000
+        )
+        viewer._layer_slicer.wait_until_idle(timeout=5)
+
+        # Denied async request: zero reads, blank view and blocked presentation
+        # on the main thread, keeping the last admitted contrast.
+        low_budget(10)
+        count_before_deny = source.request_count
+        denied_before = guard.denied_count
+        viewer.dims.point = (2.0, 2.0, 2.0)
+        qtbot.waitUntil(
+            lambda: (
+                guard.denied_count >= denied_before + 1
+                and is_view_blocked(layer)
+                and layer._slice.empty is True
+                and layer.help.startswith("Streaming display blocked:")
+            ),
+            timeout=5000,
+        )
+        assert source.request_count == count_before_deny
+        assert layer._should_calc_clims is False
+        np.testing.assert_allclose(layer.contrast_limits, (0.0, 15.0))
+
+        # Reset while blocked uses the last admitted slice and reads nothing.
+        layer.reset_contrast_limits()
+        viewer._layer_slicer.wait_until_idle(timeout=5)
+        assert layer._slice.empty is True
+        np.testing.assert_allclose(layer.contrast_limits, (0.0, 15.0))
+        assert source.request_count == count_before_deny
+
+        # Recover to an admitted view: help clears and the slice updates.
+        low_budget(400)
+        admitted_after_deny = guard.admitted_count
+        viewer.dims.point = (1.0, 2.0, 2.0)
+        qtbot.waitUntil(
+            lambda: (
+                guard.admitted_count >= admitted_after_deny + 1
+                and not is_view_blocked(layer)
+                and layer._slice.empty is False
+                and layer.help == initial_help
+            ),
+            timeout=5000,
+        )
+        viewer._layer_slicer.wait_until_idle(timeout=5)
+        assert source.request_count > count_before_deny
+        assert help_threads
+        assert all(thread == main_thread for thread in help_threads)
+        assert all(thread == main_thread for thread in contrast_threads)
+    finally:
+        viewer._layer_slicer.wait_until_idle(timeout=5)
+        settings.experimental.async_ = previous_async
+        guard = (
+            display_guard(viewer.layers["async_guard"])
+            if "async_guard" in viewer.layers
+            else None
+        )
+        if guard is not None:
+            guard.retire()
+        image.release_runtime_resources()

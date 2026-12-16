@@ -8,6 +8,7 @@ from panseg.functionals.prediction import biio_prediction, unet_prediction
 from panseg.functionals.prediction.streaming import (
     check_unet_prediction_streaming,
     unet_prediction_streaming,
+    unet_prediction_streaming_timeseries,
 )
 from panseg.tasks import task_tracker, timepoint_map
 
@@ -18,7 +19,7 @@ from panseg.tasks import task_tracker, timepoint_map
         check=check_unet_prediction_streaming,
     )
 )
-@timepoint_map
+@timepoint_map(streaming_passthrough=True)
 def unet_prediction_task(
     image: PanSegImage,
     model_name: str | None,
@@ -33,7 +34,7 @@ def unet_prediction_task(
     config_path: Path | None = None,
     model_weights_path: Path | None = None,
     _tracker: Optional["PBar_Tracker"] = None,
-) -> list[PanSegImage]:
+) -> PanSegImage | list[PanSegImage]:
     """
     Apply a trained U-Net model to a PanSegImage object.
 
@@ -47,11 +48,29 @@ def unet_prediction_task(
         device (str): the computation device ('cpu', 'cuda', etc.)
         model_update (bool): whether to update the model to the latest version
         _tracker: Tracker of progress bar. Not used in workflow as it starts with `_`.
-            In streaming mode accelerator batching, compile, retry and progress
-            reporting are deferred to ticket 31: the streaming path ignores
-            this tracker and reports no task progress yet.
+            In streaming mode progress ticks only for completed output groups
+            or completed timepoints once the lazy result is evaluated; graph
+            construction reports no progress.
     """
     input_layout = image.image_layout
+
+    if is_streaming() and image.is_timeseries:
+        return unet_prediction_streaming_timeseries(
+            image,
+            model_name=model_name,
+            model_id=model_id,
+            patch=patch,
+            patch_halo=patch_halo,
+            single_batch_mode=single_batch_mode,
+            device=device,
+            model_update=model_update,
+            disable_tqdm=disable_tqdm,
+            config_path=config_path,
+            model_weights_path=model_weights_path,
+            tracker=_tracker,
+            suffix=suffix,
+            task_name="unet_prediction_task",
+        )
 
     if is_streaming():
         pmaps = unet_prediction_streaming(

@@ -1,14 +1,18 @@
+import dask.array as da
 import numpy as np
 import pytest
 
 from panseg.functionals.dataprocessing.dataprocessing import (
+    compute_normalization_bounds,
     compute_scaling_factor,
     compute_scaling_voxelsize,
     image_gaussian_smoothing,
     image_median,
     image_rescale,
+    normalization_bounds,
     normalize_01,
     normalize_01_channel_wise,
+    normalize_01_with_bounds,
     scale_image_to_voxelsize,
     select_channel,
 )
@@ -109,6 +113,38 @@ def test_normalize_01():
     assert np.allclose(np.max(normalized_data), 1)
     assert normalized_data.min() >= 0.0
     assert normalized_data.max() <= 1.0 + 1e-6
+
+
+@pytest.mark.parametrize(
+    "dtype", [np.uint8, np.uint16, np.int16, np.float32, np.float64]
+)
+def test_normalize_01_shared_bounds_helpers_match_eager_across_dtypes(dtype):
+    if np.issubdtype(dtype, np.integer):
+        rng = np.random.default_rng(0)
+        data = rng.integers(0, 200, size=(3, 8, 10), dtype=dtype)
+    else:
+        rng = np.random.default_rng(0)
+        data = (rng.random((3, 8, 10)) * 200.0).astype(dtype)
+
+    expected = normalize_01(data)
+    minimum, maximum = normalization_bounds(data)
+    from_bounds = normalize_01_with_bounds(data, minimum, maximum)
+    assert from_bounds.tobytes() == expected.tobytes()
+    assert from_bounds.dtype == expected.dtype
+
+    lazy = da.from_array(data, chunks=(1, 4, 5))
+    lazy_minimum, lazy_maximum = normalization_bounds(lazy)
+    assert isinstance(lazy_minimum, da.Array)
+    assert isinstance(lazy_maximum, da.Array)
+    computed_bounds = compute_normalization_bounds(lazy, scheduler="single-threaded")
+    assert computed_bounds[0] == minimum
+    assert computed_bounds[1] == maximum
+    lazy_normalized = normalize_01(lazy).compute(scheduler="single-threaded")
+    lazy_from_bounds = normalize_01_with_bounds(lazy, *computed_bounds).compute(
+        scheduler="single-threaded"
+    )
+    assert lazy_normalized.tobytes() == expected.tobytes()
+    assert lazy_from_bounds.tobytes() == expected.tobytes()
 
 
 def test_select_channel():

@@ -1,7 +1,8 @@
 import logging
 from typing import Optional
 
-from panseg.core.image import ImageLayout, PanSegImage, SemanticType
+from panseg.core.image import ImageLayout, ImageType, PanSegImage, SemanticType
+from panseg.core.streaming import StreamingCapability, is_streaming
 from panseg.functionals.segmentation import (
     dt_watershed,
     gasp,
@@ -10,12 +11,21 @@ from panseg.functionals.segmentation import (
     multicut,
     mutex_ws,
 )
+from panseg.functionals.segmentation.streaming import (
+    check_dt_watershed_streaming,
+    stacked_watershed_streaming,
+)
 from panseg.tasks import task_tracker, timepoint_map
 
 logger = logging.getLogger(__name__)
 
 
-@task_tracker
+@task_tracker(
+    streaming=StreamingCapability(
+        axes=frozenset({"YX", "ZYX"}),
+        check=check_dt_watershed_streaming,
+    )
+)
 @timepoint_map
 def dt_watershed_task(
     image: PanSegImage,
@@ -41,6 +51,13 @@ def dt_watershed_task(
     On timeseries input the task runs per timepoint: label IDs are independent
     per timepoint, with no correspondence across timepoints.
 
+    In streaming mode only stacked slice-by-slice watershed is supported for
+    3D inputs: one XY plane is processed at a time along Z with a running label
+    offset and published as lazy plane blocks backed by a staged seekable store.
+    A 2D input ignores the ``stacked`` and ``blockwise`` flags and processes its
+    single plane, while ``blockwise=True`` is refused for 3D inputs. Time series
+    run per timepoint through the bounded timepoint executor.
+
     Args:
         image (PanSegImage): The input image to segment.
         threshold (float, optional): Threshold value for the boundary probability maps.
@@ -56,7 +73,8 @@ def dt_watershed_task(
         alpha (float, optional): Blending factor between the input image and the distance
             transform when computing the weight map. Defaults to 1.0.
         pixel_pitch (tuple[int, ...] | None, optional): Anisotropy factors for the distance
-            transform. If None, isotropic distances are assumed. Defaults to None.
+            transform. If None, isotropic distances are assumed. For the 2D transform the
+            last two components (Y, X) of a 2- or 3-tuple are used. Defaults to None.
         apply_nonmax_suppression (bool, optional): Whether to apply non-maximum suppression
             to the seeds. Requires the Nifty library. Defaults to False.
         n_threads (int | None, optional): Number of threads to use for parallel processing
@@ -64,7 +82,7 @@ def dt_watershed_task(
         blockwise (bool, optional): If True, runs the 3D watershed blockwise across multiple
             CPU cores instead of a single full-volume pass. Falls back to the single-pass
             watershed (with a warning) for 2D inputs and small volumes. Ignored when
-            'stacked' is True. Defaults to False.
+            'stacked' is True. Refused in streaming mode for 3D inputs. Defaults to False.
         is_nuclei_image (bool, optional): If True, indicates that the input image is a nuclei
             image, and preprocessing is applied accordingly. Defaults to False.
 
@@ -85,28 +103,45 @@ def dt_watershed_task(
         )
         stacked = False
 
-    if is_nuclei_image:
-        boundary_pmaps = image.get_data(normalize_01=True)
-        boundary_pmaps = 1.0 - boundary_pmaps
-        mask = boundary_pmaps < threshold
+    if is_streaming():
+        dt_seg = stacked_watershed_streaming(
+            image.lazy_data,
+            layout=image.image_layout.spatial_axes,
+            threshold=threshold,
+            sigma_seeds=sigma_seeds,
+            sigma_weights=sigma_weights,
+            min_size=min_size,
+            alpha=alpha,
+            pixel_pitch=pixel_pitch,
+            apply_nonmax_suppression=apply_nonmax_suppression,
+            is_nuclei_image=is_nuclei_image,
+            normalize_01=image.image_type != ImageType.LABEL,
+            task_name="dt_watershed_task",
+            streaming_enabled=True,
+        )
     else:
-        boundary_pmaps = image.get_data()
-        mask = None
+        if is_nuclei_image:
+            boundary_pmaps = image.get_data(normalize_01=True)
+            boundary_pmaps = 1.0 - boundary_pmaps
+            mask = boundary_pmaps < threshold
+        else:
+            boundary_pmaps = image.get_data()
+            mask = None
 
-    dt_seg = dt_watershed(
-        boundary_pmaps=boundary_pmaps,
-        threshold=threshold,
-        sigma_seeds=sigma_seeds,
-        stacked=stacked,
-        sigma_weights=sigma_weights,
-        min_size=min_size,
-        alpha=alpha,
-        pixel_pitch=pixel_pitch,
-        apply_nonmax_suppression=apply_nonmax_suppression,
-        n_threads=n_threads,
-        blockwise=blockwise,
-        mask=mask,
-    )
+        dt_seg = dt_watershed(
+            boundary_pmaps=boundary_pmaps,
+            threshold=threshold,
+            sigma_seeds=sigma_seeds,
+            stacked=stacked,
+            sigma_weights=sigma_weights,
+            min_size=min_size,
+            alpha=alpha,
+            pixel_pitch=pixel_pitch,
+            apply_nonmax_suppression=apply_nonmax_suppression,
+            n_threads=n_threads,
+            blockwise=blockwise,
+            mask=mask,
+        )
 
     dt_seg_image = image.derive_new(
         dt_seg,

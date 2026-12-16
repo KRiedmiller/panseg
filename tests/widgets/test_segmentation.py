@@ -1,6 +1,7 @@
 import pytest
 
 from panseg.core.image import ImageLayout
+from panseg.core.streaming import streaming_mode
 from panseg.tasks.segmentation_tasks import (
     clustering_segmentation_task,
     lmc_segmentation_task,
@@ -332,6 +333,64 @@ def test_on_prediction_change_zyx_shows_stacked(segmentation_tab, napari_predict
     segmentation_tab._on_prediction_change(napari_prediction)
 
     assert segmentation_tab.widget_dt_ws.stacked.native.isHidden() is False
+
+
+def test_on_prediction_change_streaming_3d_forces_stacked(
+    segmentation_tab, napari_prediction
+):
+    with streaming_mode(True):
+        segmentation_tab._on_prediction_change(napari_prediction)
+
+    assert segmentation_tab.widget_dt_ws.stacked.value is True
+    assert segmentation_tab.widget_aio_ws.stacked.value is True
+
+
+def test_dt_watershed_streaming_3d_forces_slice_by_slice_kwargs(
+    segmentation_tab, mocker, napari_prediction
+):
+    mocked_scheduler = mocker.patch(
+        target="panseg.viewer_napari.widgets.segmentation.schedule_task",
+        autospec=True,
+    )
+    mocked_log = mocker.patch(
+        target="panseg.viewer_napari.widgets.segmentation.log",
+        autospec=True,
+    )
+    segmentation_tab.widget_layer_select.prediction.choices = (napari_prediction,)
+    segmentation_tab.widget_layer_select.prediction.value = napari_prediction
+
+    with streaming_mode(True):
+        segmentation_tab.widget_dt_ws(stacked=False)
+
+    mocked_scheduler.assert_called_once()
+    task_kwargs = mocked_scheduler.call_args.kwargs["task_kwargs"]
+    assert task_kwargs["stacked"] is True
+    assert task_kwargs["blockwise"] is False
+    mocked_log.assert_not_called()
+
+
+def test_aio_watershed_streaming_3d_forces_slice_by_slice_kwargs(
+    segmentation_tab, mocker, napari_prediction
+):
+    mocked_scheduler = mocker.patch(
+        target="panseg.viewer_napari.widgets.segmentation.schedule_task",
+        autospec=True,
+    )
+    mocked_log = mocker.patch(
+        target="panseg.viewer_napari.widgets.segmentation.log",
+        autospec=True,
+    )
+    segmentation_tab.widget_layer_select.prediction.choices = (napari_prediction,)
+    segmentation_tab.widget_layer_select.prediction.value = napari_prediction
+
+    with streaming_mode(True):
+        segmentation_tab.widget_aio_ws(stacked=False)
+
+    mocked_scheduler.assert_called_once()
+    task_kwargs = mocked_scheduler.call_args.kwargs["task_kwargs"]
+    assert task_kwargs["stacked"] is True
+    assert task_kwargs["blockwise"] is False
+    mocked_log.assert_not_called()
 
 
 def test_on_prediction_change_tzyx_shows_stacked_no_log(

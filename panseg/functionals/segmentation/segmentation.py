@@ -24,7 +24,11 @@ from elf.segmentation.watershed import (
 )
 from vigra.filters import gaussianSmoothing
 
-from panseg.functionals.segmentation.utils import compute_mc_costs, shift_affinities
+from panseg.functionals.segmentation.utils import (
+    compute_mc_costs,
+    planar_pixel_pitch,
+    shift_affinities,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -337,6 +341,10 @@ def dt_watershed(
         "pixel_pitch": pixel_pitch,
         "apply_nonmax_suppression": apply_nonmax_suppression,
     }
+    if stacked or boundary_pmaps.ndim == 2:
+        # The stacked path calls the 2D kernel per plane; accept the 3D
+        # voxel-size tuple by passing its last two (Y, X) components.
+        ws_kwargs["pixel_pitch"] = planar_pixel_pitch(pixel_pitch)
     if stacked:
         # Apply watershed slice by slice (for 3D data)
         segmentation, _ = stacked_watershed(

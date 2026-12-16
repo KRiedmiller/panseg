@@ -6,6 +6,7 @@ from napari.layers import Image, Labels, Layer
 
 from panseg import logger
 from panseg.core.image import ImageDimensionality, PanSegImage, SemanticType
+from panseg.core.streaming import is_streaming
 from panseg.tasks.segmentation_tasks import (
     aio_watershed_task,
     clustering_segmentation_task,
@@ -366,6 +367,11 @@ class Segmentation_Tab:
         ps_image = PanSegImage.from_napari_layer(
             self.widget_layer_select.prediction.value
         )
+        streaming_stacked = (
+            is_streaming() and ps_image.dimensionality == ImageDimensionality.THREE
+        )
+        effective_stacked = True if streaming_stacked else stacked
+        effective_blockwise = False if streaming_stacked else not stacked
 
         return schedule_task(
             dt_watershed_task,
@@ -373,8 +379,8 @@ class Segmentation_Tab:
                 "image": ps_image,
                 "threshold": threshold,
                 "sigma_seeds": sigma_seeds,
-                "stacked": stacked,
-                "blockwise": not stacked,
+                "stacked": effective_stacked,
+                "blockwise": effective_blockwise,
                 "sigma_weights": sigma_weights,
                 "min_size": min_size,
                 "alpha": alpha,
@@ -492,6 +498,12 @@ class Segmentation_Tab:
 
         if ps_image.dimensionality == ImageDimensionality.THREE:
             self.widget_dt_ws.stacked.show()
+            if is_streaming():
+                # Streaming 3D watershed only supports plane-by-plane stacked
+                # mode; present/force it so the default 3D choice (blockwise)
+                # is not the value submitted to dispatch.
+                self.widget_dt_ws.stacked.value = True
+                self.widget_aio_ws.stacked.value = True
         else:
             self.widget_dt_ws.stacked.hide()
             self.widget_dt_ws.stacked.value = False
@@ -668,6 +680,11 @@ class Segmentation_Tab:
             nuclei = PanSegImage.from_napari_layer(
                 self.widget_layer_select.nuclei.value
             )
+        streaming_stacked = (
+            is_streaming() and ps_image.dimensionality == ImageDimensionality.THREE
+        )
+        effective_stacked = True if streaming_stacked else stacked
+        effective_blockwise = False if streaming_stacked else not stacked
 
         return schedule_task(
             aio_watershed_task,
@@ -676,8 +693,8 @@ class Segmentation_Tab:
                 "nuclei": nuclei,
                 "threshold": threshold,
                 "sigma_seeds": sigma_seeds,
-                "stacked": stacked,
-                "blockwise": not stacked,
+                "stacked": effective_stacked,
+                "blockwise": effective_blockwise,
                 "sigma_weights": sigma_weights,
                 "min_size": min_size,
                 "alpha": alpha,

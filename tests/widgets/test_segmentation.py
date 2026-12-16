@@ -345,6 +345,48 @@ def test_on_prediction_change_streaming_3d_forces_stacked(
     assert segmentation_tab.widget_aio_ws.stacked.value is True
 
 
+def test_streaming_3d_forcing_restores_eager_controls_on_mode_toggle(
+    segmentation_tab, napari_prediction
+):
+    segmentation_tab.widget_layer_select.prediction.choices = (napari_prediction,)
+    segmentation_tab.widget_layer_select.prediction.value = napari_prediction
+    segmentation_tab.widget_dt_ws.stacked.value = False
+    segmentation_tab.widget_aio_ws.stacked.value = False
+
+    with streaming_mode(True):
+        segmentation_tab._on_prediction_change(napari_prediction)
+        assert segmentation_tab.widget_dt_ws.stacked.value is True
+        assert segmentation_tab.widget_aio_ws.stacked.value is True
+        assert segmentation_tab.widget_dt_ws.stacked.enabled is False
+        assert segmentation_tab.widget_aio_ws.stacked.enabled is False
+
+    # Streaming toggled off: controls restore the eager/default value and are
+    # interactive again (the submit path no longer forces slice-by-slice).
+    segmentation_tab.sync_streaming_mode()
+    assert segmentation_tab.widget_dt_ws.stacked.value is False
+    assert segmentation_tab.widget_aio_ws.stacked.value is False
+    assert segmentation_tab.widget_dt_ws.stacked.enabled is True
+    assert segmentation_tab.widget_aio_ws.stacked.enabled is True
+
+
+def test_streaming_3d_forcing_preserves_user_eager_choice_across_toggle(
+    segmentation_tab, napari_prediction
+):
+    segmentation_tab.widget_layer_select.prediction.choices = (napari_prediction,)
+    segmentation_tab.widget_layer_select.prediction.value = napari_prediction
+    segmentation_tab.widget_dt_ws.stacked.value = True
+    segmentation_tab.widget_aio_ws.stacked.value = False
+
+    with streaming_mode(True):
+        segmentation_tab._on_prediction_change(napari_prediction)
+        assert segmentation_tab.widget_dt_ws.stacked.value is True
+        assert segmentation_tab.widget_aio_ws.stacked.value is True
+
+    segmentation_tab.sync_streaming_mode()
+    assert segmentation_tab.widget_dt_ws.stacked.value is True
+    assert segmentation_tab.widget_aio_ws.stacked.value is False
+
+
 def test_dt_watershed_streaming_3d_forces_slice_by_slice_kwargs(
     segmentation_tab, mocker, napari_prediction
 ):

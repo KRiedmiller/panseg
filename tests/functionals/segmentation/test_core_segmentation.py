@@ -59,6 +59,14 @@ def test_dt_watershed_2d_accepts_3tuple_pixel_pitch():
     np.testing.assert_array_equal(result_3d_pitch, result_2d_pitch)
 
 
+@pytest.mark.parametrize("pixel_pitch", [(1.0,), (1.0, 2.0, 3.0, 4.0)])
+def test_dt_watershed_rejects_invalid_pixel_pitch(pixel_pitch):
+    mock_data = np.zeros((3, 16, 20), dtype="float32") + 0.2
+
+    with pytest.raises(ValueError, match="pixel_pitch"):
+        dt_watershed(mock_data, stacked=True, pixel_pitch=pixel_pitch)
+
+
 def test_dt_watershed_blockwise_3d():
     mock_data = np.random.rand(32, 64, 64).astype("float32")
 

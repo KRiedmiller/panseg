@@ -1,3 +1,14 @@
+from panseg.functionals.segmentation.gasp_streaming import (
+    GaspRagFeatures,
+    accumulate_streaming_gasp_rag,
+    build_gasp_projection_lut,
+    check_clustering_segmentation_streaming,
+    check_gasp_component_bounding_box,
+    gasp_component_working_set,
+    gasp_graph_working_set,
+    project_superpixel_plane,
+    streaming_gasp,
+)
 from panseg.functionals.segmentation.segmentation import (
     dt_watershed,
     gasp,
@@ -15,7 +26,16 @@ from panseg.functionals.segmentation.streaming import (
 
 # Use __all__ to let type checkers know what is part of the public API.
 __all__ = [
+    "GaspRagFeatures",
+    "accumulate_streaming_gasp_rag",
+    "build_gasp_projection_lut",
+    "check_clustering_segmentation_streaming",
+    "check_gasp_component_bounding_box",
     "gasp",
+    "gasp_component_working_set",
+    "gasp_graph_working_set",
+    "project_superpixel_plane",
+    "streaming_gasp",
     "multicut",
     "mutex_ws",
     "dt_watershed",

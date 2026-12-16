@@ -4,7 +4,7 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal, Optional, Self, Sequence, TypeGuard
+from typing import Any, Callable, Literal, Optional, Self, Sequence, TypeGuard
 from uuid import UUID, uuid4
 
 import dask
@@ -62,10 +62,86 @@ def _is_lazy_array(data) -> TypeGuard[da.Array]:
     return isinstance(data, da.Array)
 
 
+_RUNTIME_ATTR_PREFIX = "_panseg_"
+
+
+def _runtime_array_attr_names(array: ArrayLike) -> list[str]:
+    """Names of non-serialized runtime attributes attached to a Dask array."""
+    attrs = getattr(array, "__dict__", None)
+    if not isinstance(attrs, dict):
+        return []
+    return sorted(name for name in attrs if name.startswith(_RUNTIME_ATTR_PREFIX))
+
+
+def _inherit_array_runtime_attrs(
+    source: ArrayLike,
+    target: ArrayLike,
+    *,
+    block_shape_transform: Callable[[tuple[int, ...]], tuple[int, ...] | None]
+    | None = None,
+) -> ArrayLike:
+    """Carry non-serialized runtime attributes across derived lazy arrays.
+
+    Runtime resources keep backing stores and staged intermediates alive for
+    lazy graphs; the seekable-source marker states the reader provenance
+    contract, and the source-block-shape marker records the physical storage
+    chunk/shard extent so admission checks survive view transformations.
+    Unknown ``_panseg_*`` runtime attributes (for example ticket 25's dropped
+    chunk spans) are copied unchanged so independently added streaming
+    metadata composes across core helpers.  None of these attributes ever
+    enters image properties or serialized workflow metadata.
+    """
+    if not (_is_lazy_array(source) and _is_lazy_array(target)):
+        return target
+    for name in _runtime_array_attr_names(source):
+        value = getattr(source, name)
+        if name == "_panseg_runtime_resources":
+            if value is not None:
+                target._panseg_runtime_resources = list(value)
+            continue
+        if name == "_panseg_source_block_shape":
+            if value is None:
+                target._panseg_source_block_shape = None
+                continue
+            try:
+                marker = tuple(int(size) for size in value)
+            except (TypeError, ValueError):
+                target._panseg_source_block_shape = None
+                continue
+            transformed = (
+                block_shape_transform(marker)
+                if block_shape_transform is not None
+                else marker
+            )
+            if transformed is None:
+                target._panseg_source_block_shape = None
+            else:
+                target._panseg_source_block_shape = tuple(
+                    int(size) for size in transformed
+                )
+            continue
+        setattr(target, name, value)
+    return target
+
+
 def _moveaxis(data: ArrayLike, source: int, destination: int) -> ArrayLike:
     """Move an axis without computing lazy arrays."""
     if _is_lazy_array(data):
-        return da.moveaxis(data, source, destination)
+        ndim = data.ndim
+        normalized_source = source if source >= 0 else source + ndim
+        normalized_destination = destination if destination >= 0 else destination + ndim
+        moved = da.moveaxis(data, normalized_source, normalized_destination)
+
+        def _transform(marker: tuple[int, ...]) -> tuple[int, ...] | None:
+            if len(marker) != ndim:
+                return None
+            values = list(marker)
+            values.insert(normalized_destination, values.pop(normalized_source))
+            return tuple(values)
+
+        return _inherit_array_runtime_attrs(
+            data, moved, block_shape_transform=_transform
+        )
     return np.moveaxis(data, source, destination)
 
 
@@ -86,17 +162,102 @@ def _source_dropped_chunk_spans(data: ArrayLike) -> tuple[int, ...]:
 def _take_axis(data: ArrayLike, index: int, axis: int) -> ArrayLike:
     """Select one index along an axis without computing lazy arrays."""
     if _is_lazy_array(data):
-        key: list[slice | int] = [slice(None)] * data.ndim
-        key[axis] = index
-        sliced = data[tuple(key)]
-        dropped_spans = list(_source_dropped_chunk_spans(data))
-        axis_chunks = data.chunks[axis]
-        if axis_chunks:
-            dropped_spans.append(int(max(axis_chunks)))
+        ndim = data.ndim
+        normalized_axis = axis if axis >= 0 else axis + ndim
+        key: list[slice | int] = [slice(None)] * ndim
+        key[normalized_axis] = index
+        selected = data[tuple(key)]
+
+        def _transform(marker: tuple[int, ...]) -> tuple[int, ...] | None:
+            if len(marker) != ndim:
+                return None
+            if marker[normalized_axis] != 1:
+                # Selecting one index still decodes the whole physical storage
+                # block on that axis (for example a padded singleton-Z Zarr
+                # chunk with extent 2), so the reduced rank cannot represent
+                # the storage geometry; conservatively drop the marker.
+                return None
+            return marker[:normalized_axis] + marker[normalized_axis + 1 :]
+
+        _inherit_array_runtime_attrs(data, selected, block_shape_transform=_transform)
+        # Ticket 25 compatibility: record the maximal chunk spans of axes
+        # removed by integer indexing so lazy admission can multiply them back.
+        # Include the physical storage block extent because padded storage can
+        # exceed the visible Dask chunk extent (e.g. a singleton-Z Zarr chunk).
+        dropped_spans = list(getattr(data, "_panseg_source_dropped_chunk_spans", ()))
+        axis_chunks = data.chunks[normalized_axis]
+        marker_extent = 0
+        raw_marker = getattr(data, "_panseg_source_block_shape", None)
+        if raw_marker is not None:
+            try:
+                marker = tuple(int(size) for size in raw_marker)
+            except (TypeError, ValueError):
+                marker = ()
+            if len(marker) == ndim and marker[normalized_axis] > 0:
+                marker_extent = int(marker[normalized_axis])
+        if axis_chunks or marker_extent:
+            axis_span = int(max(axis_chunks)) if axis_chunks else 0
+            dropped_spans.append(max(axis_span, marker_extent))
         if dropped_spans:
-            setattr(sliced, _SOURCE_DROPPED_CHUNK_SPANS_ATTR, tuple(dropped_spans))
-        return sliced
+            selected._panseg_source_dropped_chunk_spans = tuple(dropped_spans)
+        return selected
     return np.take(data, index, axis=axis)
+
+
+def _slice_axis(data: ArrayLike, index: slice, axis: int) -> ArrayLike:
+    """Slice one axis without computing lazy arrays, keeping runtime metadata."""
+    if _is_lazy_array(data):
+        ndim = data.ndim
+        normalized_axis = axis if axis >= 0 else axis + ndim
+        key: list[slice | int] = [slice(None)] * ndim
+        key[normalized_axis] = index
+        sliced = data[tuple(key)]
+        return _inherit_array_runtime_attrs(data, sliced)
+    key = [slice(None)] * data.ndim
+    key[axis] = index
+    return data[tuple(key)]
+
+
+def _stacked_source_block_shape(
+    arrays: Sequence[ArrayLike],
+    stacked_ndim: int,
+    axis: int,
+) -> tuple[int, ...] | None:
+    """Reconstruct the physical storage block shape of a stacked lazy array.
+
+    A new stack axis contributes an independent block extent of 1.  If only
+    some inputs carry physical storage metadata (for example a marked HDF5
+    array merged with an unmarked array), any marker is malformed, or marked
+    inputs disagree, return ``None`` so admission conservatively refuses to
+    trust unknown geometry.
+    """
+    block_attrs = [hasattr(array, "_panseg_source_block_shape") for array in arrays]
+    if not any(block_attrs):
+        return None
+    if not all(block_attrs):
+        return None
+    input_rank = stacked_ndim - 1
+    parsed_markers: list[tuple[int, ...]] = []
+    for array in arrays:
+        raw = getattr(array, "_panseg_source_block_shape")
+        if raw is None:
+            return None
+        try:
+            marker = tuple(int(size) for size in raw)
+        except (TypeError, ValueError):
+            return None
+        if len(marker) != input_rank:
+            return None
+        parsed_markers.append(marker)
+    if not parsed_markers:
+        return None
+    combined = parsed_markers[0]
+    if any(marker != combined for marker in parsed_markers[1:]):
+        return None
+    stack_axis = axis if axis >= 0 else axis + stacked_ndim
+    if not 0 <= stack_axis < stacked_ndim:
+        return None
+    return combined[:stack_axis] + (1,) + combined[stack_axis:]
 
 
 def _stack_arrays(arrays: Sequence[ArrayLike], axis: int) -> ArrayLike:
@@ -111,6 +272,43 @@ def _stack_arrays(arrays: Sequence[ArrayLike], axis: int) -> ArrayLike:
                     resources.append(resource)
         if resources:
             stacked._panseg_runtime_resources = resources
+        if arrays and all(
+            hasattr(array, "_panseg_seekable_source") for array in arrays
+        ):
+            stacked._panseg_seekable_source = getattr(
+                arrays[0], "_panseg_seekable_source"
+            )
+        if any(hasattr(array, "_panseg_source_block_shape") for array in arrays):
+            stacked._panseg_source_block_shape = _stacked_source_block_shape(
+                arrays, stacked.ndim, axis
+            )
+        span_attrs = [
+            hasattr(array, "_panseg_source_dropped_chunk_spans") for array in arrays
+        ]
+        if any(span_attrs) and all(span_attrs):
+            first_spans = tuple(
+                getattr(arrays[0], "_panseg_source_dropped_chunk_spans")
+            )
+            if all(
+                tuple(getattr(array, "_panseg_source_dropped_chunk_spans"))
+                == first_spans
+                for array in arrays[1:]
+            ):
+                stacked._panseg_source_dropped_chunk_spans = first_spans
+        handled = {
+            "_panseg_runtime_resources",
+            "_panseg_seekable_source",
+            "_panseg_source_block_shape",
+            "_panseg_source_dropped_chunk_spans",
+        }
+        common_names = [
+            name
+            for name in _runtime_array_attr_names(arrays[0])
+            if name not in handled
+            and all(name in _runtime_array_attr_names(array) for array in arrays[1:])
+        ]
+        for name in common_names:
+            setattr(stacked, name, getattr(arrays[0], name))
         return stacked
     return np.stack(arrays, axis=axis)
 
@@ -118,7 +316,20 @@ def _stack_arrays(arrays: Sequence[ArrayLike], axis: int) -> ArrayLike:
 def _transpose_array(data: ArrayLike, axes: Sequence[int]) -> ArrayLike:
     """Transpose an array without computing lazy data."""
     if _is_lazy_array(data):
-        return da.transpose(data, axes=tuple(int(axis) for axis in axes))
+        ndim = data.ndim
+        normalized_axes = tuple(
+            int(axis) if int(axis) >= 0 else int(axis) + ndim for axis in axes
+        )
+        transposed = da.transpose(data, axes=normalized_axes)
+
+        def _transform(marker: tuple[int, ...]) -> tuple[int, ...] | None:
+            if len(marker) != ndim or len(normalized_axes) != ndim:
+                return None
+            return tuple(marker[axis] for axis in normalized_axes)
+
+        return _inherit_array_runtime_attrs(
+            data, transposed, block_shape_transform=_transform
+        )
     return np.transpose(data, axes=tuple(int(axis) for axis in axes))
 
 
@@ -128,7 +339,8 @@ def _flip_array(data: ArrayLike, axes: Sequence[int]) -> ArrayLike:
     if not axes:
         return data
     if _is_lazy_array(data):
-        return da.flip(data, axis=axes)
+        flipped = da.flip(data, axis=axes)
+        return _inherit_array_runtime_attrs(data, flipped)
     return np.flip(data, axis=axes)
 
 
@@ -1039,6 +1251,29 @@ class PanSegImage:
         if first_error is not None:
             raise first_error
 
+    def cancel_runtime_resources(self) -> None:
+        """Explicitly cancel runtime resources owned by this lazy result.
+
+        Like :meth:`release_runtime_resources`, but calls a resource's
+        ``cancel()`` hook when available so staged intermediates are marked
+        cancelled (reads then raise a structured error, never zero labels).
+        """
+        resources = self._runtime_resources
+        self._runtime_resources = []
+        first_error: BaseException | None = None
+        for resource in resources:
+            cancel = getattr(resource, "cancel", None)
+            action = cancel if callable(cancel) else getattr(resource, "release", None)
+            if not callable(action):
+                continue
+            try:
+                action()
+            except BaseException as error:  # noqa: BLE001 - cancel remaining
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
+
     def __enter__(self) -> Self:
         return self
 
@@ -1410,7 +1645,17 @@ def crop_to_stack_layout(
         )
     validate_stack_layout_slicing(stack_layout, slicing, data.shape)
     dropped = {i for i, entry in enumerate(entries) if isinstance(entry, int)}
-    data = data[tuple(entries)]
+    # Apply entries from the highest axis down so dropped integer axes never
+    # shift the indices of earlier entries.  Integer entries go through
+    # _take_axis and slices inherit runtime metadata, so physical-storage
+    # markers, seekable provenance and ticket-25 dropped spans survive import
+    # slicing instead of being lost to direct Dask indexing.
+    for axis in range(len(entries) - 1, -1, -1):
+        entry = entries[axis]
+        if isinstance(entry, int):
+            data = _take_axis(data, entry, axis)
+        else:
+            data = _slice_axis(data, entry, axis)
     if dropped:
         stack_layout = "".join(
             f"{'-' if inverted else ''}{char}"
@@ -1785,7 +2030,9 @@ def _import_array_to_images(
                 original_voxel_size=voxel_size,
                 source_file_name=source_file_name,
             )
-            images.append(PanSegImage(data=data[ch], properties=image_properties))
+            images.append(
+                PanSegImage(data=_take_axis(data, ch, 0), properties=image_properties)
+            )
 
     elif image_layout is ImageLayout.CZYX:
         if (data.shape[0] > min(data.shape) or data.shape[0] > 9) and (
@@ -1805,7 +2052,9 @@ def _import_array_to_images(
                 original_voxel_size=voxel_size,
                 source_file_name=source_file_name,
             )
-            images.append(PanSegImage(data=data[ch], properties=image_properties))
+            images.append(
+                PanSegImage(data=_take_axis(data, ch, 0), properties=image_properties)
+            )
 
     elif image_layout is ImageLayout.TCYX:
         if (data.shape[1] > min(data.shape[2:]) or data.shape[1] > 9) and (
@@ -1827,7 +2076,9 @@ def _import_array_to_images(
                 t_spacing=t_spacing,
                 t_unit=t_unit,
             )
-            images.append(PanSegImage(data=data[:, ch], properties=image_properties))
+            images.append(
+                PanSegImage(data=_take_axis(data, ch, 1), properties=image_properties)
+            )
 
     elif image_layout is ImageLayout.TCZYX:
         if (data.shape[1] > min(data.shape[2:]) or data.shape[1] > 9) and (
@@ -1849,7 +2100,9 @@ def _import_array_to_images(
                 t_spacing=t_spacing,
                 t_unit=t_unit,
             )
-            images.append(PanSegImage(data=data[:, ch], properties=image_properties))
+            images.append(
+                PanSegImage(data=_take_axis(data, ch, 1), properties=image_properties)
+            )
 
     elif image_layout is ImageLayout.ZCYX:
         logger.warning("##### WARNING: Depricated image layout ZCYX used #####")
@@ -1870,7 +2123,9 @@ def _import_array_to_images(
                 original_voxel_size=voxel_size,
                 source_file_name=source_file_name,
             )
-            images.append(PanSegImage(data=data[:, ch], properties=image_properties))
+            images.append(
+                PanSegImage(data=_take_axis(data, ch, 1), properties=image_properties)
+            )
 
     return images
 

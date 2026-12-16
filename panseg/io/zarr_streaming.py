@@ -370,6 +370,7 @@ class _ZarrStreamingReader(FormatReader):
             self.metadata.dtype,
             chosen_chunks,
             delayed_region_reader(read_zarr_region, str(self.path), self._array_path),
+            source_block_shape=self._read_boundary_shape,
         )
 
     def close(self) -> None:

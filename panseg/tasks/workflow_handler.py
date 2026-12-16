@@ -3,7 +3,8 @@ import logging
 import re
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from functools import wraps
@@ -48,6 +49,30 @@ class RunTimeInputSchema(BaseModel):
     required: bool = True
     default: Any = None
     is_input_file: bool = False
+
+
+@dataclass
+class StreamingFrameContext:
+    """Per-invocation shared state for lazy streaming timepoint bodies.
+
+    Frame bodies still return lazy graphs, but can share ordering/cleanup
+    tokens across the sequential timepoints of one ``@timepoint_map`` run.
+    ``staging_groups`` holds runtime-only failure-cleanup groups per streaming
+    algorithm so a failure aborts only unpublished staging of that run.
+    """
+
+    previous: Any = None
+    staging_groups: dict[str, Any] = field(default_factory=dict)
+
+
+_streaming_frame_context: ContextVar[StreamingFrameContext | None] = ContextVar(
+    "panseg_streaming_frame_context", default=None
+)
+
+
+def current_streaming_frame_context() -> StreamingFrameContext | None:
+    """Return the active streaming timepoint-run context, if any."""
+    return _streaming_frame_context.get()
 
 
 @dataclass
@@ -940,12 +965,17 @@ def _timepoint_map_streaming(
     accumulator = _StreamingTimepointOutputAccumulator(
         func.__name__, timeseries_inputs, plan.shared_t_spacing
     )
+    frame_context = StreamingFrameContext()
 
     def _frame_fn(**frame_kwargs: Any) -> Any:
         call_kwargs = dict(frame_kwargs)
         if "_tracker" in call_kwargs:
             call_kwargs["_tracker"] = None
-        return func(**call_kwargs)
+        token = _streaming_frame_context.set(frame_context)
+        try:
+            return func(**call_kwargs)
+        finally:
+            _streaming_frame_context.reset(token)
 
     outcome = executor.run(
         _frame_fn,

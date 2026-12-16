@@ -2,7 +2,11 @@ import logging
 from typing import Optional
 
 from panseg.core.image import ImageLayout, ImageType, PanSegImage, SemanticType
-from panseg.core.streaming import StreamingCapability, is_streaming
+from panseg.core.streaming import (
+    StreamingCapability,
+    StreamingUnsupportedError,
+    is_streaming,
+)
 from panseg.functionals.segmentation import (
     dt_watershed,
     gasp,
@@ -11,11 +15,16 @@ from panseg.functionals.segmentation import (
     multicut,
     mutex_ws,
 )
+from panseg.functionals.segmentation.gasp_streaming import (
+    check_clustering_segmentation_streaming,
+    streaming_gasp,
+)
 from panseg.functionals.segmentation.streaming import (
     check_dt_watershed_streaming,
     stacked_watershed_streaming,
 )
 from panseg.tasks import task_tracker, timepoint_map
+from panseg.tasks.workflow_handler import current_streaming_frame_context
 
 logger = logging.getLogger(__name__)
 
@@ -151,7 +160,12 @@ def dt_watershed_task(
     return dt_seg_image
 
 
-@task_tracker
+@task_tracker(
+    streaming=StreamingCapability(
+        axes=frozenset({"YX", "ZYX"}),
+        check=check_clustering_segmentation_streaming,
+    )
+)
 @timepoint_map
 def clustering_segmentation_task(
     image: PanSegImage,
@@ -178,6 +192,39 @@ def clustering_segmentation_task(
     if image.semantic_type != SemanticType.PREDICTION:
         logger.warning(
             "The input image is not a boundary probability map. The task will still attempt to run, but the results may not be as expected."
+        )
+
+    if is_streaming():
+        if mode != "gasp":
+            raise StreamingUnsupportedError(
+                "clustering_segmentation_task",
+                f"streaming clustering segmentation supports only mode='gasp', "
+                f"got {mode!r}",
+            )
+        if over_segmentation is None:
+            raise StreamingUnsupportedError(
+                "clustering_segmentation_task",
+                "streaming GASP requires an over_segmentation superpixel layer",
+            )
+        if post_min_size > 0:
+            raise StreamingUnsupportedError(
+                "clustering_segmentation_task",
+                "streaming GASP post_min_size filtering is deferred to ticket "
+                "33; pass post_min_size=0",
+            )
+        seg = streaming_gasp(
+            boundary_pmaps=image.lazy_data,
+            superpixels=over_segmentation.lazy_data,
+            beta=beta,
+            post_minsize=post_min_size,
+            task_name="clustering_segmentation_task",
+            streaming_enabled=True,
+            timepoint_context=current_streaming_frame_context(),
+        )
+        return image.derive_new(
+            seg,
+            name=f"{image.name}_{mode}",
+            semantic_type=SemanticType.SEGMENTATION,
         )
 
     boundary_pmaps = image.get_data()

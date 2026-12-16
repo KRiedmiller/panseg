@@ -26,13 +26,16 @@ contract and are intentionally not intercepted or disabled.
 
 from __future__ import annotations
 
+import copy
 import logging
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import dask.array as da
 import numpy as np
+from napari.layers import Labels
 
 from panseg.core.image import PanSegImage
 from panseg.core.runtime_resources import RuntimeResources
@@ -54,10 +57,115 @@ if TYPE_CHECKING:
 DISPLAY_TASK_NAME = "napari_streaming_display"
 logger = logging.getLogger(__name__)
 
+# Streaming Labels are displayed read-only: lazily backed label edits cannot be
+# persisted to their store, so napari's supported ``editable=False`` flag is
+# enforced and the editing entry points are rejected before any pixel is read.
+READ_ONLY_LABELS_REASON = (
+    "Streaming Labels are read-only: edits cannot be persisted to the lazy "
+    "backing store. Use an eager Labels layer to edit or proofread."
+)
+
 # Napari's Dask browser cache is reused, never duplicated.  Cap it to at most a
 # quarter of the current execution budget so the rest remains available for
 # decoded input and displayed arrays that overlap with cached blocks.
 _CACHE_BUDGET_FRACTION = 0.25
+
+
+class ReadOnlyStreamingLayerError(RuntimeError):
+    """Raised when an edit is attempted on a read-only streaming Labels layer."""
+
+
+class _ReadOnlyLabelsArray(da.Array):
+    """Dask array view that rejects in-place label item assignment."""
+
+    def __setitem__(self, key, value):
+        raise ReadOnlyStreamingLayerError(READ_ONLY_LABELS_REASON)
+
+
+def _make_readonly_labels_data(data: Any) -> Any:
+    """Wrap lazy Labels data so raw ``layer.data[...] = ...`` cannot edit it."""
+    if not isinstance(data, da.Array) or isinstance(data, _ReadOnlyLabelsArray):
+        return data
+    readonly = _ReadOnlyLabelsArray(
+        data.dask,
+        data.name,
+        data.chunks,
+        data.dtype,
+        meta=data._meta,
+        shape=data.shape,
+    )
+    for name, value in getattr(data, "__dict__", {}).items():
+        if name.startswith("_panseg_"):
+            setattr(readonly, name, value)
+    return readonly
+
+
+class _ReadOnlyStreamingLabels(Labels):
+    """Napari ``Labels`` subclass that rejects data replacement.
+
+    Napari's stock ``Labels.data`` property and ``ScalarFieldBase`` data setter
+    replace ``layer._data`` wholesale and call ``_reset_editable``, which would
+    drop both the read-only array wrapper and napari's read-only flag.  A
+    subclass keeps stock ``Labels`` behavior (selection, export, tasks,
+    isinstance checks) while intercepting whole-array replacement on the
+    layer itself, including direct ``layer._data = ...`` assignment.
+
+    The class is defined at module scope so its qualified name is importable
+    (for example by layer dispatch/clone consumers) and reports ``"labels"``
+    as its layer type instead of the private subclass name.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.__dict__["_panseg_streaming_readonly"] = True
+        self.editable = False
+
+    @property
+    def _type_string(self) -> str:
+        return "labels"
+
+    @property
+    def data(self):
+        return self._data
+
+    @data.setter
+    def data(self, value) -> None:
+        if self.__dict__.get("_panseg_streaming_readonly", False):
+            raise ReadOnlyStreamingLayerError(READ_ONLY_LABELS_REASON)
+        Labels.data.fset(self, value)
+
+    def _ensure_int_labels(self, data):
+        ensured = Labels._ensure_int_labels(self, data)
+        if isinstance(ensured, da.Array):
+            return _make_readonly_labels_data(ensured)
+        if isinstance(ensured, list):
+            return [_make_readonly_labels_data(level) for level in ensured]
+        return ensured
+
+    def __setattr__(self, name, value) -> None:
+        if name in ("_data", "_data_raw") and self.__dict__.get(
+            "_panseg_streaming_readonly", False
+        ):
+            raise ReadOnlyStreamingLayerError(READ_ONLY_LABELS_REASON)
+        super().__setattr__(name, value)
+
+    def __copy__(self):
+        data, meta, _layer_type = self.as_layer_data_tuple()
+        copy_meta = dict(meta)
+        # Construct hidden: Labels initialization refreshes the layer, and a
+        # visible Dask-backed copy would eagerly request/read pixels.  The
+        # original layer reports its visibility through ``meta``; the copy is
+        # a detached read-only clone and stays hidden until explicitly shown.
+        copy_meta["visible"] = False
+        clone = type(self)(copy.copy(data), **copy_meta)
+        clone.__dict__["_panseg_streaming_readonly"] = True
+        clone.editable = False
+        return clone
+
+
+def _readonly_labels_class() -> type:
+    """Return the napari ``Labels`` subclass that rejects data replacement."""
+    return _ReadOnlyStreamingLabels
 
 
 @dataclass(frozen=True)
@@ -257,6 +365,10 @@ class _StreamingDisplayGuard:
         self.runtime_resources = runtime_resources
         self.storage_decode_bytes = int(storage_decode_bytes or 0)
         self.is_label = bool(is_label)
+        self.readonly_reason: str | None = None
+        self._original_reset_editable: Any = None
+        self._original_on_editable_changed: Any = None
+        self._syncing_readonly_help = False
         self.blocked_reason: str | None = None
         self.last_decision: ViewDecision | None = None
         self.decisions: list[ViewDecision] = []
@@ -343,6 +455,8 @@ class _StreamingDisplayGuard:
                 self._guarded_reset_contrast_limits_range
             )
             self.layer._calc_data_range = self._guarded_calc_data_range
+        else:
+            self._install_readonly_label_guards()
 
         self.layer._panseg_streaming_display = self
         self.layer._panseg_runtime_resources = self.runtime_resources
@@ -364,6 +478,152 @@ class _StreamingDisplayGuard:
                 self._initial_contrast_limits = None
         with self._request_lock:
             self._installed = True
+
+    def _install_readonly_label_guards(self) -> None:
+        """Publish a streaming Labels layer read-only and block edits locally.
+
+        ``layer.editable = False`` is napari's supported read-only mechanism.
+        Napari's ``data`` setter calls ``_reset_editable`` (which would turn
+        the layer editable again), and the Labels editing entry points do not
+        themselves consult ``editable``.  The local guard therefore keeps the
+        layer non-editable across data/slice updates and rejects paint/fill/
+        history edits before they can read pixels from the lazy source.
+        """
+        from napari.layers.labels._labels_constants import Mode
+
+        layer = self.layer
+        self._original_reset_editable = layer._reset_editable
+        self._original_on_editable_changed = layer._on_editable_changed
+
+        def _readonly_on_editable_changed():
+            # Force the supported read-only flag even if code assigned
+            # ``layer.editable = True`` or napari reset editability.
+            layer._editable = False
+            self._original_on_editable_changed()
+            try:
+                layer.mode = Mode.PAN_ZOOM
+            except Exception:  # noqa: BLE001
+                logger.debug("Could not reset read-only label mode", exc_info=True)
+
+        def _readonly_reset_editable():
+            # ScalarFieldBase.data.fset always calls _reset_editable after a
+            # data assignment; keep streaming Labels read-only, including a
+            # denied-view placeholder or replacement data.
+            layer._editable = False
+            layer.editable = False
+
+        layer._on_editable_changed = _readonly_on_editable_changed
+        layer._reset_editable = _readonly_reset_editable
+
+        def _reject_edit(method_name: str):
+            def _guarded_edit(*_args, **_kwargs):
+                return self.reject_readonly_edit(f"the {method_name} operation")
+
+            return _guarded_edit
+
+        for method_name in (
+            "_apply_mask_to_data",
+            "_paint_region_with_mask",
+            "data_setitem",
+            "fill",
+            "paint",
+            "paint_polygon",
+            "redo",
+            "undo",
+        ):
+            if hasattr(layer, method_name):
+                setattr(layer, method_name, _reject_edit(method_name))
+
+        layer.editable = False
+        layer._editable = False
+        try:
+            layer.mode = Mode.PAN_ZOOM
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not set read-only label mode", exc_info=True)
+        self.layer._panseg_streaming_readonly = True
+        # Napari updates a layer's help text from the active UI mode; keep the
+        # read-only notice authoritative for streaming Labels.
+        try:
+            self.layer.events.help.connect(self._on_help_changed)
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not connect read-only help guard", exc_info=True)
+        self.note_readonly_attempt()
+
+    def _effective_readonly_help(self) -> str:
+        with self._request_lock:
+            blocked = self.blocked_reason
+            readonly = self.readonly_reason or READ_ONLY_LABELS_REASON
+        if blocked:
+            return f"Streaming display blocked: {blocked} | {readonly}"
+        return readonly
+
+    @staticmethod
+    def _is_main_thread() -> bool:
+        return threading.current_thread() is threading.main_thread()
+
+    def _sync_readonly_help(self) -> None:
+        if not self.is_label or self._syncing_readonly_help:
+            return
+        # Layer/UI presentation belongs to the main thread: the response-update
+        # seam applies it for both sync and async slicing.  A worker-thread
+        # caller must never assign ``layer.help`` off the main thread.
+        if not self._is_main_thread():
+            return
+        target = self._effective_readonly_help()
+        try:
+            if self.layer.help != target:
+                self._syncing_readonly_help = True
+                try:
+                    self.layer.help = target
+                finally:
+                    self._syncing_readonly_help = False
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not set read-only layer help", exc_info=True)
+
+    def _on_help_changed(self, *_args) -> None:
+        if self.is_label and not self._syncing_readonly_help:
+            self._sync_readonly_help()
+
+    def note_readonly_attempt(self, action: str | None = None) -> str:
+        """Record and present why a streaming Labels edit/proofread is refused."""
+        if action:
+            reason = (
+                f"Streaming Labels are read-only: {action} is disabled because "
+                "edits cannot be persisted to the lazy backing store. Use an "
+                "eager Labels layer to edit or proofread."
+            )
+        else:
+            reason = READ_ONLY_LABELS_REASON
+        with self._request_lock:
+            self.readonly_reason = reason
+        if self._is_main_thread():
+            self._sync_readonly_help()
+            try:
+                self.layer.status = reason
+            except Exception:  # noqa: BLE001
+                logger.debug("Could not set read-only layer status", exc_info=True)
+        return reason
+
+    def reject_readonly_edit(self, action: str = "edit") -> None:
+        """Reject a read-only streaming Labels edit with a clear reason."""
+        reason = self.note_readonly_attempt(action)
+        raise ReadOnlyStreamingLayerError(reason)
+
+    def enforce_readonly(self) -> None:
+        """Keep a streaming Labels layer non-editable without reading pixels."""
+        if not self.is_label:
+            return
+        if getattr(self.layer, "editable", True):
+            try:
+                self.layer.editable = False
+            except Exception:  # noqa: BLE001
+                logger.debug("Could not enforce read-only labels", exc_info=True)
+        if getattr(self.layer, "_editable", False):
+            try:
+                self.layer._editable = False
+            except Exception:  # noqa: BLE001
+                logger.debug("Could not enforce read-only labels flag", exc_info=True)
+        self._sync_readonly_help()
 
     def _validate_axes(self, request: Any) -> None:
         letters = self.layout_letters
@@ -580,6 +840,8 @@ class _StreamingDisplayGuard:
             self.decisions.append(decision)
             if request_id is not None:
                 self._pending_updates[request_id] = decision
+        # Presentation (combined blocked/read-only help) is applied on the
+        # main-thread response-update seam, never from request admission.
 
     def _record_admitted(
         self, decision: ViewDecision, request_id: int | None = None
@@ -592,6 +854,7 @@ class _StreamingDisplayGuard:
             self.decisions.append(decision)
             if request_id is not None:
                 self._pending_updates[request_id] = decision
+        # Presentation is applied on the main-thread response-update seam.
 
     def _blank_response(self, request: Any) -> Any:
         from napari.layers._scalar_field._slice import _ScalarFieldSliceResponse
@@ -683,33 +946,46 @@ class _StreamingDisplayGuard:
     def _call_update_slice_response(
         self, response: Any, original_update: Any, *, suppress_auto_contrast: bool
     ) -> None:
-        if suppress_auto_contrast and not self.is_label:
-            previous = getattr(self.layer, "_auto_contrast", False)
-            self.layer._auto_contrast = False
-            try:
-                original_update(response)
-            finally:
-                self.layer._auto_contrast = previous
-            return
-        original_update(response)
+        try:
+            if suppress_auto_contrast and not self.is_label:
+                previous = getattr(self.layer, "_auto_contrast", False)
+                self.layer._auto_contrast = False
+                try:
+                    original_update(response)
+                finally:
+                    self.layer._auto_contrast = previous
+                return
+            original_update(response)
+        finally:
+            # A blocked blank view or an admitted response must never flip a
+            # streaming Labels layer back to writable.
+            if self.is_label:
+                self.enforce_readonly()
 
     def _apply_slice_response(self, response: Any, original_update: Any) -> None:
         request_id = getattr(response, "request_id", None)
         with self._request_lock:
             decision = self._pending_updates.pop(request_id, None)
         if decision is None:
-            original_update(response)
+            self._call_update_slice_response(
+                response,
+                original_update,
+                suppress_auto_contrast=False,
+            )
             return
         valid_response = self._response_is_valid(response)
         if not decision.admitted:
-            with self._request_lock:
-                if not self._help_blocked:
-                    self._help_before_block = getattr(self.layer, "help", "")
-                    self._help_blocked = True
-            try:
-                self.layer.help = f"Streaming display blocked: {decision.reason}"
-            except Exception:
-                logger.debug("Could not set blocked layer help", exc_info=True)
+            if self.is_label:
+                self._sync_readonly_help()
+            else:
+                with self._request_lock:
+                    if not self._help_blocked:
+                        self._help_before_block = getattr(self.layer, "help", "")
+                        self._help_blocked = True
+                try:
+                    self.layer.help = f"Streaming display blocked: {decision.reason}"
+                except Exception:
+                    logger.debug("Could not set blocked layer help", exc_info=True)
             if not self.is_label and self._contrast_init_pending:
                 self.layer._should_calc_clims = False
             self._call_update_slice_response(
@@ -718,16 +994,19 @@ class _StreamingDisplayGuard:
                 suppress_auto_contrast=not valid_response,
             )
             return
-        with self._request_lock:
-            was_blocked = self._help_blocked
-            previous_help = self._help_before_block
-            self._help_blocked = False
-            self._help_before_block = None
-        if was_blocked:
-            try:
-                self.layer.help = previous_help if previous_help is not None else ""
-            except Exception:
-                logger.debug("Could not restore layer help", exc_info=True)
+        if self.is_label:
+            self._sync_readonly_help()
+        else:
+            with self._request_lock:
+                was_blocked = self._help_blocked
+                previous_help = self._help_before_block
+                self._help_blocked = False
+                self._help_before_block = None
+            if was_blocked:
+                try:
+                    self.layer.help = previous_help if previous_help is not None else ""
+                except Exception:
+                    logger.debug("Could not restore layer help", exc_info=True)
         if not self.is_label:
             with self._request_lock:
                 pending = self._contrast_init_pending
@@ -872,7 +1151,7 @@ def prepare_guarded_layer(
     before the layer is added or shown.  A preparation failure leaves the
     previous viewer layer untouched for the caller.
     """
-    from napari.layers import Image, Labels
+    from napari.layers import Image
 
     if not isinstance(image, PanSegImage):
         raise TypeError(
@@ -901,7 +1180,7 @@ def prepare_guarded_layer(
     if layer_type == "image":
         layer = Image(data, **meta)
     elif layer_type == "labels":
-        layer = Labels(data, **meta)
+        layer = _readonly_labels_class()(_make_readonly_labels_data(data), **meta)
     else:
         raise ValueError(f"unsupported PanSeg layer type {layer_type!r}")
     resources = image.retain_runtime_resources()
@@ -989,6 +1268,14 @@ def is_guarded_streaming_layer(layer: Any) -> bool:
     return display_guard(layer) is not None
 
 
+def is_readonly_streaming_layer(layer: Any) -> bool:
+    """True when ``layer`` is a read-only streaming Labels layer."""
+    guard = display_guard(layer)
+    if guard is not None and guard.is_label:
+        return True
+    return bool(getattr(layer, "_panseg_streaming_readonly", False))
+
+
 def blocked_reason(layer: Any) -> str | None:
     """Reason of the currently blocked view, or None when admitted."""
     guard = display_guard(layer)
@@ -1022,13 +1309,16 @@ def estimate_view_working_set(layer: Any, dims: Dims) -> WorkingSet:
 
 __all__ = [
     "DISPLAY_TASK_NAME",
+    "READ_ONLY_LABELS_REASON",
     "GuardedLayer",
+    "ReadOnlyStreamingLayerError",
     "ViewDecision",
     "ViewEstimate",
     "blocked_reason",
     "display_guard",
     "estimate_view_working_set",
     "is_guarded_streaming_layer",
+    "is_readonly_streaming_layer",
     "is_view_blocked",
     "last_view_decision",
     "prepare_guarded_layer",

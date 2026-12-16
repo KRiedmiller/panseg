@@ -110,6 +110,16 @@ def _fresh_destination_error(task_name: str, path: Path) -> Exception:
     )
 
 
+def _atomic_publish_unsupported_error(task_name: str, error: OSError) -> Exception:
+    from panseg.core.streaming import StreamingUnsupportedError
+
+    return StreamingUnsupportedError(
+        task_name,
+        "atomic no-replace publication is unsupported on this platform or "
+        f"filesystem: {error}",
+    )
+
+
 class OmeZarrStreamingWriter(FormatWriter):
     """Streaming OME-Zarr 0.5 writer with private staged publication.
 
@@ -379,7 +389,7 @@ class OmeZarrStreamingWriter(FormatWriter):
             self.abort()
             if error.errno in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR):
                 raise _fresh_destination_error(self.task_name, self.path) from error
-            raise
+            raise _atomic_publish_unsupported_error(self.task_name, error) from error
         self._published = True
         self._staging_path = None
         self._created_dirs = []

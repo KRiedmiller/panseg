@@ -326,6 +326,36 @@ def test_writer_commit_maps_publish_errno_to_fresh_destination_refusal(
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    "error_number",
+    [errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EIO],
+)
+def test_writer_commit_maps_unsupported_publish_to_structured_refusal(
+    tmp_path, monkeypatch, error_number
+):
+    destination = tmp_path / "unsupported.ome.zarr"
+    writer = OmeZarrStreamingWriter(
+        task_name="export_image_task", **_writer_kwargs(destination)
+    )
+    writer.open()
+    staging = writer.staging_path
+    assert staging is not None
+
+    def fail_publish(source, target):
+        raise OSError(error_number, os.strerror(error_number), str(target))
+
+    monkeypatch.setattr(writer_module, "_rename_noreplace", fail_publish)
+
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        writer.commit()
+    assert exc_info.value.task_name == "export_image_task"
+    assert "atomic no-replace publication is unsupported" in exc_info.value.reason
+    assert not writer.is_published
+    assert writer.is_open is False
+    assert not staging.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
 @pytest.mark.parametrize("existing_kind", ["empty-dir", "symlink"])
 def test_writer_context_manager_commit_refusal_cleans_staging(
     tmp_path, monkeypatch, existing_kind

@@ -1,5 +1,6 @@
 import gc
 import pickle
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -214,6 +215,84 @@ def test_reader_refuses_virtual_layout_before_reads(tmp_path, h5_read_spy):
     assert h5_read_spy == []
 
 
+def test_reader_refuses_resizable_unlimited_dataset_before_reads(tmp_path, h5_read_spy):
+    path = tmp_path / "unlimited.h5"
+    with h5py.File(path, "w") as h5_file:
+        dataset = h5_file.create_dataset(
+            "raw",
+            data=np.zeros((5, 4), dtype=np.uint16),
+            chunks=(2, 4),
+            maxshape=(None, 4),
+        )
+        dataset.attrs["axis_order"] = "YX"
+
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        H5StreamingReader(path, "raw", task_name="import_image_task")
+    assert exc_info.value.task_name == "import_image_task"
+    assert "resizable" in exc_info.value.reason
+    assert "(None, 4)" in exc_info.value.reason
+    assert h5_read_spy == []
+
+
+def test_reader_refuses_zero_extent_dataset_before_reads(tmp_path, h5_read_spy):
+    path = tmp_path / "empty.h5"
+    with h5py.File(path, "w") as h5_file:
+        dataset = h5_file.create_dataset("raw", shape=(0, 4), dtype=np.uint16)
+        dataset.attrs["axis_order"] = "YX"
+
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        H5StreamingReader(path, "raw", task_name="import_image_task")
+    assert "positive extents" in exc_info.value.reason
+    assert h5_read_spy == []
+
+
+def test_chunked_reader_refuses_spanning_chunk_override_before_reads(
+    tmp_path, h5_read_spy
+):
+    data = np.arange(4 * 6 * 8, dtype=np.uint16).reshape(4, 6, 8)
+    path = _write_dataset(tmp_path / "chunked.h5", data, chunks=(2, 3, 4))
+    reader = H5StreamingReader(path, "raw", task_name="import_image_task")
+
+    for chunks in [(3, 3, 4), (2, 5, 4), (2, 3, 8)]:
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            reader.lazy_array(chunks=chunks)
+        assert exc_info.value.task_name == "import_image_task"
+        assert "storage chunk" in exc_info.value.reason
+        assert h5_read_spy == []
+
+    # A finer grid contained in storage chunks stays bounded and readable.
+    lazy = reader.lazy_array(chunks=(1, 1, 2))
+    np.testing.assert_array_equal(lazy.compute(), data)
+    assert all(
+        _slice_length(selection, data.shape) <= (1, 1, 2)
+        for _path, _key, selection in h5_read_spy
+    )
+
+
+def test_contiguous_reader_refuses_over_budget_chunk_override_before_reads(
+    tmp_path, h5_read_spy, low_budget
+):
+    data = np.arange(8 * 8, dtype=np.uint16).reshape(8, 8)
+    path = _write_dataset(
+        tmp_path / "contiguous.h5", data, chunks=None, axis_order="YX"
+    )
+    low_budget(40)
+    reader = H5StreamingReader(path, "raw", task_name="import_image_task")
+
+    with pytest.raises(StreamingUnsupportedError) as exc_info:
+        reader.lazy_array(chunks=(8, 8))
+    assert exc_info.value.task_name == "import_image_task"
+    assert "budget" in exc_info.value.reason
+    assert h5_read_spy == []
+
+    lazy = reader.lazy_array(chunks=(2, 2))
+    np.testing.assert_array_equal(lazy.compute(), data)
+    assert all(
+        _slice_length(selection, data.shape) <= (2, 2)
+        for _path, _key, selection in h5_read_spy
+    )
+
+
 def test_reader_metadata_time_attrs_and_axis_layout_resolution(tmp_path):
     data = np.zeros((2, 3, 4, 5), dtype=np.float32)
     with_metadata = _write_dataset(
@@ -403,4 +482,100 @@ def test_writer_commit_refuses_destination_that_appears_after_open(tmp_path):
         writer.commit()
     writer.abort()
     assert destination.read_bytes() == b"appeared"
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_writer_context_manager_opens_and_publishes(tmp_path):
+    from panseg.io.adapters import iter_chunk_regions
+
+    destination = tmp_path / "context.h5"
+    data = np.arange(4 * 6, dtype=np.uint16).reshape(4, 6)
+    writer = H5StreamingWriter(destination, "raw", shape=data.shape, dtype="uint16")
+
+    with writer as opened:
+        assert opened is writer
+        assert writer.is_open
+        assert writer.staging_path is not None
+        assert writer.staging_path.exists()
+        assert not destination.exists()
+        for selection in iter_chunk_regions(writer.shape, writer.chunk_shape):
+            writer.write_region(selection, data[selection])
+
+    assert destination.exists()
+    assert writer.staging_path is None
+    with h5py.File(destination, "r") as h5_file:
+        np.testing.assert_array_equal(h5_file["raw"][...], data)
+
+
+def test_writer_context_manager_aborts_on_exception(tmp_path):
+    destination = tmp_path / "aborted_context.h5"
+    writer = H5StreamingWriter(destination, "raw", shape=(4, 6), dtype="uint16")
+    staging = []
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with writer:
+            staging.append(writer.staging_path)
+            assert writer.is_open
+            writer.write_region(
+                (slice(0, 2), slice(0, 3)), np.zeros((2, 3), dtype=np.uint16)
+            )
+            raise RuntimeError("boom")
+
+    assert staging and staging[0] is not None
+    assert not staging[0].exists()
+    assert not destination.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_writer_publishes_with_normal_umask_permissions(tmp_path):
+    from panseg.io.adapters import iter_chunk_regions
+
+    probe = tmp_path / "permission_probe.txt"
+    probe.write_bytes(b"probe")
+    expected_mode = probe.stat().st_mode & 0o777
+    destination = tmp_path / "permissions.h5"
+    writer = H5StreamingWriter(destination, "raw", shape=(4, 6), dtype="uint16")
+
+    with writer:
+        for selection in iter_chunk_regions(writer.shape, writer.chunk_shape):
+            writer.write_region(
+                selection, np.zeros(writer.shape, dtype=np.uint16)[selection]
+            )
+
+    assert destination.exists()
+    assert destination.stat().st_mode & 0o777 == expected_mode
+
+
+def test_writer_staging_unlink_failure_can_be_retried_by_abort(tmp_path, monkeypatch):
+    from panseg.io.adapters import iter_chunk_regions
+
+    destination = tmp_path / "staging.h5"
+    writer = H5StreamingWriter(destination, "raw", shape=(4, 6), dtype="uint16")
+    writer.open()
+    staging = writer.staging_path
+    assert staging is not None
+    real_unlink = Path.unlink
+    failures = []
+
+    def flaky_unlink(self, *args, **kwargs):
+        if self == staging and not failures:
+            failures.append(self)
+            raise OSError("staging busy")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+    for selection in iter_chunk_regions(writer.shape, writer.chunk_shape):
+        writer.write_region(
+            selection, np.zeros(writer.shape, dtype=np.uint16)[selection]
+        )
+    writer.commit()
+
+    assert failures == [staging]
+    assert destination.exists()
+    assert writer.staging_path == staging
+    assert staging.exists()
+
+    writer.abort()
+    assert not staging.exists()
+    assert destination.exists()
     assert list(tmp_path.iterdir()) == [destination]

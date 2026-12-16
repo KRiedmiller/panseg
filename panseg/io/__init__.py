@@ -1,5 +1,6 @@
 from panseg.io.adapters import (
     DatasetMetadata,
+    DestinationMetadata,
     FormatReader,
     FormatWriter,
     create_streaming_writer,
@@ -56,6 +57,7 @@ __all__ = [
     "H5StreamingWriter",
     "H5Writer",
     "DatasetMetadata",
+    "DestinationMetadata",
     "FormatReader",
     "FormatWriter",
     "create_streaming_writer",

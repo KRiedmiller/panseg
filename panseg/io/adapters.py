@@ -9,6 +9,13 @@ TIFF) add readers and writers through :func:`register_streaming_reader` and
 :func:`register_streaming_writer` without changing task dispatch or the shared
 import/export orchestration.
 
+Reader registration matches the longest registered suffix of the path name, so
+compound suffixes such as ``.ome.zarr`` and ``.zarr`` route independently
+regardless of registration order.  Writer factories receive the shared
+destination contract built by the export orchestration (see
+:class:`DestinationMetadata`), including semantic/image type and resolved
+format-specific extras such as the OME-Zarr ``label_name``.
+
 This module deliberately has no dependency on ``panseg.core.image`` so format
 implementations can use it without import cycles.
 """
@@ -19,8 +26,8 @@ import importlib
 import itertools
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
@@ -67,6 +74,76 @@ class DatasetMetadata:
     @property
     def ndim(self) -> int:
         return len(self.shape)
+
+
+@dataclass(frozen=True)
+class DestinationMetadata:
+    """Format-independent metadata for one streaming export destination.
+
+    The shared export orchestration builds this once after resolving the target
+    path and format-specific extras, then passes its fields to the registered
+    writer factory as keyword arguments.  Keeping the contract explicit lets
+    writers encode labels, semantic roles and format options without reaching
+    back into ``panseg.core.image``.
+
+    Attributes:
+        path: Final destination path (files or store directories).
+        key: Dataset/store key requested by the caller, or None.
+        shape: Output dataset shape in storage order.
+        dtype: Output dataset dtype.
+        voxel_size: Physical calibration to encode in the output.
+        axis_order: Output axis layout string (for example ``"TZYX"``).
+        t_spacing: Time spacing in ``t_spacing_unit``, or None when unknown.
+        t_spacing_unit: Time spacing unit.
+        semantic_type: Semantic type value (for example ``"segmentation"``).
+        image_type: Image type value (``"image"`` or ``"labels"``).
+        label_name: Resolved label group/name for label destinations, if any.
+        format_extras: Resolved format-specific options, for example
+            ``{"label_name": "segmentation"}`` for an OME-Zarr label.
+    """
+
+    path: Path
+    key: str | None
+    shape: tuple[int, ...]
+    dtype: np.dtype
+    voxel_size: VoxelSize | None = None
+    axis_order: str | None = None
+    t_spacing: float | None = None
+    t_spacing_unit: str = "s"
+    semantic_type: str | None = None
+    image_type: str | None = None
+    label_name: str | None = None
+    format_extras: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", Path(self.path))
+        object.__setattr__(self, "shape", tuple(int(size) for size in self.shape))
+        object.__setattr__(self, "dtype", np.dtype(self.dtype))
+        if self.axis_order is not None:
+            object.__setattr__(self, "axis_order", str(self.axis_order))
+        extras = dict(self.format_extras or {})
+        if self.label_name is not None and "label_name" not in extras:
+            extras["label_name"] = self.label_name
+        object.__setattr__(self, "format_extras", extras)
+        if self.label_name is None and extras.get("label_name") is not None:
+            object.__setattr__(self, "label_name", str(extras["label_name"]))
+
+    def as_writer_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments passed to registered writer factories."""
+        return {
+            "path": self.path,
+            "key": self.key,
+            "shape": self.shape,
+            "dtype": self.dtype,
+            "voxel_size": self.voxel_size,
+            "axis_order": self.axis_order,
+            "t_spacing": self.t_spacing,
+            "t_spacing_unit": self.t_spacing_unit,
+            "semantic_type": self.semantic_type,
+            "image_type": self.image_type,
+            "label_name": self.label_name,
+            "format_extras": dict(self.format_extras),
+        }
 
 
 class FormatReader(ABC):
@@ -119,7 +196,9 @@ class FormatWriter(ABC):
     file is created until :meth:`open`.  :meth:`open` creates private staging,
     :meth:`write_region` accepts blocks aligned to :attr:`chunk_shape`, and
     :meth:`commit` publishes only a complete output.  :meth:`abort` removes any
-    unpublished staging and is safe to call on every failure path.
+    unpublished staging and is safe to call on every failure path.  Using the
+    writer as a context manager calls :meth:`open` on entry and
+    :meth:`commit`/:meth:`abort` on exit, aborting if commit itself fails.
     """
 
     path: Path
@@ -127,6 +206,7 @@ class FormatWriter(ABC):
     shape: tuple[int, ...]
     dtype: np.dtype
     chunk_shape: tuple[int, ...]
+    destination: DestinationMetadata
 
     @abstractmethod
     def open(self) -> None:
@@ -149,13 +229,22 @@ class FormatWriter(ABC):
         """Declared working unit(s) for one bounded write block."""
 
     def __enter__(self) -> Self:
+        try:
+            self.open()
+        except BaseException:
+            self.abort()
+            raise
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        if exc_type is None:
-            self.commit()
-        else:
+        try:
+            if exc_type is None:
+                self.commit()
+            else:
+                self.abort()
+        except BaseException:
             self.abort()
+            raise
 
 
 ReaderFactory = Callable[..., FormatReader]
@@ -197,10 +286,20 @@ def register_streaming_reader(
     extensions: Sequence[str],
     factory: ReaderFactory,
 ) -> None:
-    """Register a streaming reader for one or more file extensions."""
+    """Register a streaming reader for one or more file extensions.
+
+    Extensions may be compound suffixes such as ``.ome.zarr`` and
+    ``.zarr``; dispatch picks the longest matching registered suffix of the
+    path name, so registration order does not matter.
+    """
     spec = ReaderSpec(
         name=str(name), extensions=_normalize_extensions(extensions), factory=factory
     )
+    previous = _READER_SPECS.get(spec.name)
+    if previous is not None:
+        for extension in previous.extensions:
+            if _READER_EXTENSIONS.get(extension) is previous:
+                del _READER_EXTENSIONS[extension]
     _READER_SPECS[spec.name] = spec
     for extension in spec.extensions:
         _READER_EXTENSIONS[extension] = spec
@@ -212,8 +311,18 @@ def register_streaming_writer(
     *,
     formats: Sequence[str] | None = None,
 ) -> None:
-    """Register a streaming writer for one or more export_format names."""
+    """Register a streaming writer for one or more export_format names.
+
+    Writer factories are called with the keyword arguments from
+    :meth:`DestinationMetadata.as_writer_kwargs`, including semantic/image
+    type, resolved ``label_name`` and ``format_extras``.
+    """
     spec = WriterSpec(name=str(name), factory=factory)
+    previous = _WRITER_SPECS.get(spec.name.lower())
+    if previous is not None:
+        for existing_format, existing_spec in list(_WRITER_SPECS.items()):
+            if existing_spec is previous:
+                del _WRITER_SPECS[existing_format]
     _WRITER_SPECS[spec.name.lower()] = spec
     for format_name in formats or (name,):
         _WRITER_SPECS[str(format_name).lower()] = spec
@@ -241,10 +350,18 @@ def streaming_export_formats() -> tuple[str, ...]:
 
 
 def get_streaming_reader_spec(path: Path | str) -> ReaderSpec | None:
-    """Resolve the registered reader spec for a path's extension."""
+    """Resolve the registered reader spec by longest matching path suffix.
+
+    Matching is on the path's base name against the registered suffixes from
+    longest to shortest, so ``foo.ome.zarr`` prefers a reader registered for
+    ``.ome.zarr`` over one registered for ``.zarr``.
+    """
     _ensure_builtin_adapters()
-    extension = Path(path).suffix.lower()
-    return _READER_EXTENSIONS.get(extension)
+    name = Path(path).name.lower()
+    for extension in sorted(_READER_EXTENSIONS, key=len, reverse=True):
+        if name.endswith(extension):
+            return _READER_EXTENSIONS[extension]
+    return None
 
 
 def get_streaming_writer_spec(export_format: str) -> WriterSpec | None:
@@ -297,7 +414,9 @@ def create_streaming_writer(
     """Validate parameters and create a streaming writer adapter.
 
     Construction is metadata-only and creates no file; the caller opens it
-    with :meth:`FormatWriter.open` after admission succeeds.
+    with :meth:`FormatWriter.open` after admission succeeds.  The shared
+    destination contract is forwarded to the registered factory as keyword
+    arguments (see :meth:`DestinationMetadata.as_writer_kwargs`).
     """
     from panseg.core.streaming import StreamingUnsupportedError
 
@@ -502,6 +621,7 @@ def check_reader_working_set(
 __all__ = [
     "DEFAULT_CHUNK_TARGET_BYTES",
     "DatasetMetadata",
+    "DestinationMetadata",
     "FormatReader",
     "FormatWriter",
     "ReaderSpec",

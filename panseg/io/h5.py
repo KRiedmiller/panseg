@@ -3,9 +3,9 @@ from __future__ import annotations
 import os
 import tempfile
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import dask.array as da
 import h5py
@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 from panseg.io.adapters import (
     DEFAULT_CHUNK_TARGET_BYTES,
     DatasetMetadata,
+    DestinationMetadata,
     FormatReader,
     FormatWriter,
     build_lazy_blocks,
@@ -113,6 +114,15 @@ def _h5_dataset_filters(dataset: h5py.Dataset) -> list[tuple[int, str]]:
             name = name.decode("ascii", "replace")
         filters.append((int(filter_id), str(name)))
     return filters
+
+
+def _umask_file_mode() -> int:
+    """Return the mode a normally created file gets under the current umask."""
+    current_umask = os.umask(0)
+    try:
+        return 0o666 & ~current_umask
+    finally:
+        os.umask(current_umask)
 
 
 def read_h5_region(
@@ -484,6 +494,12 @@ class H5StreamingReader(FormatReader):
                     f"HDF5 dataset '{dataset.name}' is scalar; image datasets "
                     "need at least one axis",
                 )
+            if any(size <= 0 for size in shape):
+                raise StreamingUnsupportedError(
+                    task_name,
+                    f"HDF5 dataset '{dataset.name}' shape {shape} must have "
+                    "positive extents",
+                )
             if dtype.kind not in "biufc":
                 raise StreamingUnsupportedError(
                     task_name,
@@ -492,7 +508,7 @@ class H5StreamingReader(FormatReader):
                 )
             maxshape = dataset.maxshape
             if maxshape is not None and any(
-                maximum is not None and maximum != size
+                maximum is None or maximum != size
                 for maximum, size in zip(maxshape, shape)
             ):
                 raise StreamingUnsupportedError(
@@ -551,6 +567,7 @@ class H5StreamingReader(FormatReader):
                     decoded_input=read_block_bytes,
                 )
 
+        self._budget = budget
         self.metadata = DatasetMetadata(
             shape=shape,
             dtype=dtype,
@@ -593,6 +610,47 @@ class H5StreamingReader(FormatReader):
             raise RuntimeError("HDF5 reader has no resolved dataset key")
         return read_h5_region(str(self.path), key, selection)
 
+    def _validate_lazy_chunks(self, chunks) -> None:
+        from panseg.core.streaming import StreamingUnsupportedError
+
+        try:
+            normalized = da.core.normalize_chunks(
+                chunks, shape=self.metadata.shape, dtype=self.metadata.dtype
+            )
+        except (TypeError, ValueError) as error:
+            raise StreamingUnsupportedError(
+                self.task_name,
+                f"invalid HDF5 read chunks {chunks!r} for shape "
+                f"{self.metadata.shape}: {error}",
+            ) from error
+        max_block_shape = tuple(max(lengths) for lengths in normalized)
+        block_bytes = chunk_shape_bytes(max_block_shape, self.metadata.dtype)
+        if block_bytes > self._budget:
+            raise StreamingUnsupportedError(
+                self.task_name,
+                f"requested HDF5 read block of '{self.path.name}' needs "
+                f"{block_bytes} bytes (block shape {max_block_shape}), which "
+                f"exceeds the host memory budget of {self._budget} bytes",
+            )
+        if self._storage_chunk_shape is not None:
+            for axis, (lengths, storage_chunk) in enumerate(
+                zip(normalized, self._storage_chunk_shape)
+            ):
+                start = 0
+                for length in lengths:
+                    stop = start + length
+                    if start // storage_chunk != (stop - 1) // storage_chunk:
+                        raise StreamingUnsupportedError(
+                            self.task_name,
+                            f"requested HDF5 read chunk override {chunks!r} "
+                            f"spans multiple storage chunks on axis {axis}: "
+                            f"block [{start}, {stop}) crosses storage chunk "
+                            f"size {storage_chunk}; read blocks must stay "
+                            f"within storage chunk shape "
+                            f"{self._storage_chunk_shape}",
+                        )
+                    start = stop
+
     def lazy_array(
         self, *, chunks: tuple[int, ...] | Sequence[int] | None = None
     ) -> da.Array:
@@ -600,6 +658,7 @@ class H5StreamingReader(FormatReader):
         if key is None:
             raise RuntimeError("HDF5 reader has no resolved dataset key")
         chosen_chunks = self._read_chunk_shape if chunks is None else chunks
+        self._validate_lazy_chunks(chosen_chunks)
         return build_lazy_blocks(
             self.metadata.shape,
             self.metadata.dtype,
@@ -633,6 +692,10 @@ class H5StreamingWriter(FormatWriter):
         axis_order: str | None = None,
         t_spacing: float | None = None,
         t_spacing_unit: str = "s",
+        semantic_type: str | None = None,
+        image_type: str | None = None,
+        label_name: str | None = None,
+        format_extras: Mapping[str, Any] | None = None,
         task_name: str = "HDF5 streaming writer",
         chunk_shape: Sequence[int] | None = None,
     ):
@@ -670,6 +733,30 @@ class H5StreamingWriter(FormatWriter):
         self.axis_order = axis_order
         self.t_spacing = t_spacing
         self.t_spacing_unit = t_spacing_unit
+        self.semantic_type = semantic_type
+        self.image_type = image_type
+        self.format_extras = dict(format_extras or {})
+        self.label_name = (
+            label_name
+            if label_name is not None
+            else self.format_extras.get("label_name")
+        )
+        if self.label_name is not None and "label_name" not in self.format_extras:
+            self.format_extras["label_name"] = self.label_name
+        self.destination = DestinationMetadata(
+            path=self.path,
+            key=self.key,
+            shape=self.shape,
+            dtype=self.dtype,
+            voxel_size=voxel_size,
+            axis_order=axis_order,
+            t_spacing=t_spacing,
+            t_spacing_unit=t_spacing_unit,
+            semantic_type=semantic_type,
+            image_type=image_type,
+            label_name=self.label_name,
+            format_extras=self.format_extras,
+        )
 
         budget = host_memory_budget()
         target_bytes = max(1, min(max(budget // 2, 1), DEFAULT_CHUNK_TARGET_BYTES))
@@ -733,7 +820,22 @@ class H5StreamingWriter(FormatWriter):
             suffix=".staging",
             dir=str(self.path.parent),
         )
-        os.close(fd)
+        try:
+            os.close(fd)
+            # mkstemp creates 0600; give the private staging file the normal
+            # umask-derived mode so the published hard link matches a regular
+            # export instead of leaking tempfile permissions.
+            os.chmod(staging_name, _umask_file_mode())
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.unlink(staging_name)
+            except OSError:
+                pass
+            raise
         self._staging_path = Path(staging_name)
         try:
             h5_file = h5py.File(self._staging_path, "w")
@@ -776,6 +878,21 @@ class H5StreamingWriter(FormatWriter):
             )
         self._dataset[selection] = block
 
+    def _discard_staging(self) -> None:
+        """Remove the extra staging link when possible, keeping it tracked on error."""
+        if self._staging_path is None:
+            return
+        try:
+            self._staging_path.unlink()
+        except FileNotFoundError:
+            self._staging_path = None
+        except OSError:
+            # Keep the path tracked so a later abort/cleanup can retry; the
+            # published destination is a separate hard link and stays intact.
+            return
+        else:
+            self._staging_path = None
+
     def commit(self) -> None:
         if self._published:
             return
@@ -796,11 +913,7 @@ class H5StreamingWriter(FormatWriter):
             ) from error
         self._published = True
         self._created_dirs = []
-        try:
-            os.unlink(self._staging_path)
-        except OSError:
-            pass
-        self._staging_path = None
+        self._discard_staging()
 
     def abort(self) -> None:
         if self._file is not None:
@@ -810,14 +923,7 @@ class H5StreamingWriter(FormatWriter):
                 pass
             self._file = None
         self._dataset = None
-        if not self._published and self._staging_path is not None:
-            try:
-                self._staging_path.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError:
-                pass
-            self._staging_path = None
+        self._discard_staging()
         for directory in self._created_dirs:
             try:
                 directory.rmdir()

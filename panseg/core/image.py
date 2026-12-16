@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Literal, Optional, Sequence, TypeGuard
 from uuid import UUID, uuid4
 
+import dask
 import dask.array as da
 import h5py
 import numpy as np
@@ -21,6 +22,7 @@ from panseg.core.streaming import (
     is_streaming,
 )
 from panseg.io.adapters import (
+    DestinationMetadata,
     FormatReader,
     FormatWriter,
     create_streaming_writer,
@@ -1643,7 +1645,11 @@ def plan_streaming_import(
     if not isinstance(input_path, Path):
         paths = list(input_path)
         if not paths:
-            return []
+            raise StreamingUnsupportedError(
+                task_name,
+                "Importing a time series needs at least one file, got an "
+                "empty selection",
+            )
         if len(paths) == 1:
             return plan_streaming_import(
                 paths[0], key=key, stack_layout=stack_layout, task_name=task_name
@@ -1707,6 +1713,37 @@ def plan_streaming_import(
         return _working_set_list(reader.working_set())
     finally:
         reader.close()
+
+
+def _import_streaming_sequence(
+    paths: Sequence[Path],
+    key: str | None,
+    image_name: str,
+    semantic_type: str,
+    stack_layout: str,
+    *,
+    task_name: str = "import_image",
+) -> PanSegImage | list[PanSegImage]:
+    """Streaming multi-file import through shared metadata validation.
+
+    Direct streaming imports of a path selection validate and plan through the
+    same metadata-only helper used by task dispatch before loading any member,
+    so mismatched members and empty selections are refused before pixel reads.
+    The lazy per-file images then go through the existing sequence stacking
+    path.
+    """
+    paths = [Path(entry) if isinstance(entry, str) else entry for entry in paths]
+    working_sets = plan_streaming_import(
+        paths, key=key, stack_layout=stack_layout, task_name=task_name
+    )
+    check_working_set(task_name, working_sets)
+    return _import_image_sequence(
+        paths,
+        key=key,
+        image_name=image_name,
+        semantic_type=semantic_type,
+        stack_layout=stack_layout,
+    )
 
 
 def _import_streaming_single(
@@ -1780,6 +1817,15 @@ def import_image(
     if isinstance(path, str):
         path = Path(path)
     if not isinstance(path, Path):
+        if is_streaming():
+            return _import_streaming_sequence(
+                path,
+                key=key,
+                image_name=image_name,
+                semantic_type=semantic_type,
+                stack_layout=stack_layout,
+                task_name="import_image",
+            )
         return _import_image_sequence(
             path,
             key=key,
@@ -1849,6 +1895,14 @@ def _validate_export_dtype(image_type: ImageType, export_dtype: str) -> None:
         )
 
 
+def _cast_export_dtype(data, export_dtype: str):
+    """Apply the exporter's integer scaling and final dtype cast."""
+    if export_dtype in ["uint8", "uint16"]:
+        max_val = np.iinfo(export_dtype).max
+        return (data * max_val).astype(export_dtype)
+    return data.astype(export_dtype)
+
+
 def _convert_export_data(
     data: ArrayLike, image_type: ImageType, export_dtype: str
 ) -> ArrayLike:
@@ -1856,20 +1910,36 @@ def _convert_export_data(
 
     Raw/prediction images normalize over the full array scope and then cast to
     the requested dtype; label images are not normalized and only cast.  The
-    same helper is used by the eager postprocessing path and the streaming
-    export block pipeline, so dtype rounding/clipping behavior is identical.
+    same dtype cast is used by the eager postprocessing path and the streaming
+    export block pipeline, so rounding/clipping behavior is identical.
     """
     _validate_export_dtype(image_type, export_dtype)
     if image_type == ImageType.IMAGE:
-        data = dp.normalize_01(data)
-        if export_dtype in ["uint8", "uint16"]:
-            max_val = np.iinfo(export_dtype).max
-            data = (data * max_val).astype(export_dtype)
+        return _cast_export_dtype(dp.normalize_01(data), export_dtype)
+    return data.astype(export_dtype)
+
+
+def _convert_export_block(
+    block: np.ndarray,
+    image_type: ImageType,
+    export_dtype: str,
+    *,
+    normalization_bounds: tuple[float, float] | None = None,
+) -> np.ndarray:
+    """Convert one output block with scalar bounds from the shared reduction."""
+    _validate_export_dtype(image_type, export_dtype)
+    if image_type == ImageType.IMAGE:
+        if normalization_bounds is None:
+            raise ValueError("image export block requires normalization bounds")
+        min_value, max_value = normalization_bounds
+        denominator = max_value - min_value + 1e-12
+        if hasattr(denominator, "astype"):
+            denominator = denominator.astype("float32")
         else:
-            data = data.astype(export_dtype)
-    else:
-        data = data.astype(export_dtype)
-    return data
+            denominator = np.asarray(denominator).astype("float32")
+        normalized = (block - min_value) / denominator
+        return _cast_export_dtype(normalized, export_dtype)
+    return block.astype(export_dtype)
 
 
 def _image_postprocessing(
@@ -1917,6 +1987,29 @@ def zarr_export_target(
     return Path(export_directory) / f"{stem}.ome.zarr", label_name
 
 
+def _resolve_export_target(
+    image: PanSegImage,
+    export_directory: Path | str,
+    name_pattern: str,
+    export_format: str,
+) -> tuple[Path, dict]:
+    """Resolve target path plus resolved format-specific writer extras.
+
+    Unsupported formats are refused by the streaming writer registry; their
+    placeholder path/extras let that structured refusal happen first.
+    """
+    directory = Path(export_directory)
+    resolved_name = resolve_export_name_pattern(image, name_pattern)
+    if export_format == "h5":
+        return directory / f"{resolved_name}.h5", {}
+    if export_format == "tiff":
+        return directory / f"{resolved_name}.tiff", {}
+    if export_format == "ome.zarr":
+        target, label_name = zarr_export_target(image, directory, resolved_name)
+        return target, {"label_name": label_name}
+    return directory / f"{resolved_name}.{export_format}", {}
+
+
 def _resolve_export_target_path(
     image: PanSegImage,
     export_directory: Path | str,
@@ -1924,17 +2017,9 @@ def _resolve_export_target_path(
     export_format: str,
 ) -> Path:
     """Resolve the same target path rules for eager and streaming exports."""
-    directory = Path(export_directory)
-    resolved_name = resolve_export_name_pattern(image, name_pattern)
-    if export_format == "h5":
-        return directory / f"{resolved_name}.h5"
-    if export_format == "tiff":
-        return directory / f"{resolved_name}.tiff"
-    if export_format == "ome.zarr":
-        return zarr_export_target(image, directory, resolved_name)[0]
-    # Unsupported formats are refused by the streaming writer registry; the
-    # path is only a placeholder so no error is raised before that refusal.
-    return directory / f"{resolved_name}.{export_format}"
+    return _resolve_export_target(image, export_directory, name_pattern, export_format)[
+        0
+    ]
 
 
 def _prepare_streaming_export(
@@ -1978,13 +2063,11 @@ def _prepare_streaming_export(
     except (ValueError, TypeError) as error:
         raise StreamingUnsupportedError(task_name, str(error)) from error
 
-    target = _resolve_export_target_path(
+    target, format_extras = _resolve_export_target(
         image, export_directory, name_pattern, export_format
     )
     new_voxel_size = image.voxel_size
-    writer = create_streaming_writer(
-        export_format,
-        task_name=task_name,
+    destination = DestinationMetadata(
         path=target,
         key=key,
         shape=image.shape,
@@ -1993,6 +2076,15 @@ def _prepare_streaming_export(
         axis_order=image.image_layout.value,
         t_spacing=image.properties.t_spacing,
         t_spacing_unit=image.properties.t_unit,
+        semantic_type=image.semantic_type.value,
+        image_type=image.image_type.value,
+        label_name=format_extras.get("label_name"),
+        format_extras=format_extras,
+    )
+    writer = create_streaming_writer(
+        export_format,
+        task_name=task_name,
+        **destination.as_writer_kwargs(),
     )
     return writer, target, new_voxel_size
 
@@ -2051,9 +2143,11 @@ def export_streaming_image(
     The writer owns chunking, metadata encoding, private staging and
     publication.  Shared export code owns requested normalization and dtype
     conversion and evaluates bounded, writer-chunk-aligned blocks directly
-    into the staged writer without gathering a full output array.  On any
-    failure or cancellation the staged writer is aborted and nothing is
-    published.
+    into the staged writer without gathering a full output array.  Image
+    normalization computes its global min/max scalars once over a bounded
+    reduction pass and reuses those scalars for every output block; labels
+    are cast directly.  On any failure or cancellation the staged writer is
+    aborted and nothing is published.
     """
     writer, _target, _voxel_size = _prepare_streaming_export(
         image,
@@ -2069,25 +2163,37 @@ def export_streaming_image(
         task_name=task_name,
     )
     try:
-        writer.open()
+        check_working_set(task_name, writer.working_set())
         raw = image.lazy_data
         if not _is_lazy_array(raw):
             # An eager array is already in memory; wrap it as bounded Dask
             # blocks so normalization/dtype conversion produces no additional
             # whole-image transformed copy.
             raw = da.from_array(raw, chunks=writer.chunk_shape)
-        # Spatial resampling seam: later streaming resampling belongs here,
-        # before normalization and dtype conversion, matching eager order.
-        payload = _convert_export_data(raw, image.image_type, data_type)
-        if not _is_lazy_array(payload):
-            raise RuntimeError("Streaming export payload must stay lazy")
-        if tuple(payload.shape) != tuple(writer.shape):
+        if tuple(raw.shape) != tuple(writer.shape):
             raise ValueError(
-                f"Export payload shape {tuple(payload.shape)} does not match "
+                f"Export payload shape {tuple(raw.shape)} does not match "
                 f"writer shape {tuple(writer.shape)}"
             )
+        # Spatial resampling seam: later streaming resampling belongs here,
+        # before normalization and dtype conversion, matching eager order.
+        normalization_bounds = None
+        if image.image_type == ImageType.IMAGE:
+            # One bounded min/max reduction pass; retain the scalars so each
+            # output block normalizes locally instead of rescanning the input.
+            min_value, max_value = dask.compute(
+                raw.min(), raw.max(), scheduler="single-threaded"
+            )
+            normalization_bounds = (min_value, max_value)
+        writer.open()
         for selection in iter_chunk_regions(writer.shape, writer.chunk_shape):
-            block = np.asarray(payload[selection].compute(scheduler="single-threaded"))
+            block = np.asarray(raw[selection].compute(scheduler="single-threaded"))
+            block = _convert_export_block(
+                block,
+                image.image_type,
+                data_type,
+                normalization_bounds=normalization_bounds,
+            )
             writer.write_region(selection, block)
         writer.commit()
     except BaseException:

@@ -1,3 +1,5 @@
+from collections import Counter
+
 import h5py
 import numpy as np
 import pytest
@@ -5,12 +7,14 @@ import yaml
 
 import panseg.core.image as image_module
 import panseg.io.h5 as h5_module
+import panseg.tasks.io_tasks as io_tasks_module
 from panseg.core.image import (
     ImageLayout,
     ImageProperties,
     PanSegImage,
     SemanticType,
     import_image,
+    plan_streaming_import,
     save_image,
 )
 from panseg.core.streaming import StreamingUnsupportedError, streaming_mode
@@ -453,6 +457,139 @@ def test_streaming_import_refusals_before_pixel_reads(
     assert h5_read_spy == []
 
 
+def test_streaming_import_resizable_dataset_refused_before_reads(tmp_path, h5_read_spy):
+    path = tmp_path / "resizable.h5"
+    with h5py.File(path, "w") as h5_file:
+        dataset = h5_file.create_dataset(
+            "raw",
+            data=np.zeros((4, 6), dtype=np.uint16),
+            chunks=(2, 3),
+            maxshape=(None, 6),
+        )
+        dataset.attrs["axis_order"] = "YX"
+
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            import_image_task(
+                input_path=path,
+                key="raw",
+                image_name="resizable",
+                semantic_type="raw",
+                stack_layout="YX",
+            )
+    assert exc_info.value.task_name == "import_image_task"
+    assert "resizable" in exc_info.value.reason
+    assert h5_read_spy == []
+
+
+@pytest.mark.parametrize("mismatch", ["shape", "voxel_size"])
+def test_streaming_direct_sequence_mismatch_refused_before_reads(
+    tmp_path, h5_read_spy, mismatch
+):
+    first = _write_h5(
+        tmp_path / "a.h5",
+        np.arange(4 * 6, dtype=np.uint16).reshape(4, 6),
+        key="raw",
+        axis_order="YX",
+        voxel_size=(0.5, 0.25, 0.25),
+    )
+    second_data = (
+        np.arange(3 * 6, dtype=np.uint16).reshape(3, 6)
+        if mismatch == "shape"
+        else np.arange(4 * 6, dtype=np.uint16).reshape(4, 6)
+    )
+    second = _write_h5(
+        tmp_path / "b.h5",
+        second_data,
+        key="raw",
+        axis_order="YX",
+        voxel_size=(1.0, 0.25, 0.25),
+    )
+
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            import_image(
+                path=[first, second],
+                key="raw",
+                image_name="sequence",
+                semantic_type="segmentation",
+                stack_layout="TYX",
+            )
+    assert exc_info.value.task_name == "import_image"
+    assert mismatch in exc_info.value.reason
+    assert h5_read_spy == []
+
+
+def test_streaming_direct_sequence_import_stacks_lazy_members(tmp_path, h5_read_spy):
+    paths = []
+    expected = []
+    for index, stem in enumerate(("a1", "a2", "a10")):
+        data = np.full((4, 6), index + 1, dtype=np.uint16)
+        expected.append(data)
+        paths.append(
+            _write_h5(
+                tmp_path / f"{stem}.h5",
+                data,
+                key="raw",
+                axis_order="YX",
+                voxel_size=(0.5, 0.25, 0.25),
+            )
+        )
+    # Natural order is a1, a2, a10 even when the selection is unsorted.
+    selected_paths = [paths[2], paths[0], paths[1]]
+    ordered_data = expected
+
+    with streaming_mode(True):
+        image = import_image(
+            path=selected_paths,
+            key="raw",
+            image_name="sequence",
+            semantic_type="segmentation",
+            stack_layout="TYX",
+        )
+
+    assert isinstance(image, PanSegImage)
+    assert image.is_lazy
+    assert image.image_layout == ImageLayout.TYX
+    assert image.shape == (3, 4, 6)
+    assert h5_read_spy == []
+    np.testing.assert_array_equal(
+        image.lazy_data.compute(), np.stack(ordered_data, axis=0)
+    )
+    assert h5_read_spy
+
+
+def test_streaming_empty_selection_refused_before_body_and_reads(
+    monkeypatch, h5_read_spy
+):
+    body_calls = []
+
+    def fail_body(*args, **kwargs):
+        body_calls.append((args, kwargs))
+        raise AssertionError("task body must not run for an empty selection")
+
+    monkeypatch.setattr(io_tasks_module, "import_image", fail_body)
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as plan_exc:
+            plan_streaming_import([], stack_layout="TYX", task_name="import_image_task")
+        assert plan_exc.value.task_name == "import_image_task"
+        assert "empty selection" in plan_exc.value.reason
+
+        with pytest.raises(StreamingUnsupportedError) as task_exc:
+            import_image_task(input_path=[], semantic_type="raw", stack_layout="TYX")
+        assert task_exc.value.task_name == "import_image_task"
+
+        with pytest.raises(StreamingUnsupportedError) as direct_exc:
+            import_image(
+                path=[], image_name="empty", semantic_type="raw", stack_layout="TYX"
+            )
+        assert direct_exc.value.task_name == "import_image"
+        assert "empty selection" in direct_exc.value.reason
+
+    assert body_calls == []
+    assert h5_read_spy == []
+
+
 def test_streaming_import_chunk_over_budget_refused_before_reads(
     tmp_path, h5_read_spy, low_budget
 ):
@@ -646,6 +783,96 @@ def test_streaming_export_matches_eager_metadata_and_bounded_aligned_writes(
         if semantic_type == SemanticType.SEGMENTATION:
             np.testing.assert_array_equal(streamed_dataset[...], data)
             assert np.any(streamed_dataset[...] > 1)
+
+
+@pytest.mark.parametrize(
+    "semantic_type,raw_dtype,export_dtype",
+    [
+        (SemanticType.RAW, "float32", "float32"),
+        (SemanticType.RAW, "uint16", "uint16"),
+        (SemanticType.SEGMENTATION, "uint16", "uint16"),
+    ],
+)
+def test_streaming_export_reduces_bounds_once_and_reads_bounded_blocks(
+    tmp_path, semantic_type, raw_dtype, export_dtype
+):
+    shape = (8, 12)
+    size = int(np.prod(shape))
+    if raw_dtype == "uint16":
+        data = ((np.arange(size, dtype=np.uint16) % 29) * 17 + 3).reshape(shape)
+    else:
+        data = np.linspace(-1.5, 8.25, size, dtype=np.float32).reshape(shape)
+    chunks = (2, 3)
+    voxel_size = VoxelSize(voxels_size=(1.0, 1.0, 1.0))
+    lazy_image, source = _make_lazy_image(
+        data,
+        layout=ImageLayout.YX,
+        semantic_type=semantic_type,
+        chunks=chunks,
+        voxel_size=voxel_size,
+        name="input",
+    )
+    eager_image = PanSegImage(
+        np.asarray(data),
+        ImageProperties(
+            name="input",
+            semantic_type=semantic_type,
+            voxel_size=voxel_size,
+            original_voxel_size=voxel_size,
+            image_layout=ImageLayout.YX,
+        ),
+    )
+    eager_dir = tmp_path / "eager"
+    streamed_dir = tmp_path / "streamed"
+
+    with streaming_mode(False):
+        save_image(
+            eager_image,
+            eager_dir,
+            "out",
+            key="raw",
+            scale_to_origin=False,
+            export_format="h5",
+            data_type=export_dtype,
+        )
+
+    source.reset()
+    with streaming_mode(True):
+        save_image(
+            lazy_image,
+            streamed_dir,
+            "out",
+            key="raw",
+            scale_to_origin=False,
+            export_format="h5",
+            data_type=export_dtype,
+        )
+
+    input_blocks = int(np.prod(data.shape)) // int(np.prod(chunks))
+    if semantic_type == SemanticType.SEGMENTATION:
+        # Labels cast directly with no global reduction pass.
+        assert source.request_count <= input_blocks
+        max_reads_per_block = 1
+    else:
+        # One bounded min/max reduction plus one bounded write pass.
+        assert source.request_count <= 2 * input_blocks
+        max_reads_per_block = 2
+    region_counts = Counter(
+        (region[0].start, region[0].stop, region[1].start, region[1].stop)
+        for region in source.requests
+    )
+    assert region_counts
+    assert max(region_counts.values()) <= max_reads_per_block
+    assert all(not _is_full_region(region, data.shape) for region in source.requests)
+
+    with (
+        h5py.File(eager_dir / "out.h5", "r") as eager_file,
+        h5py.File(streamed_dir / "out.h5", "r") as streamed_file,
+    ):
+        eager_dataset = eager_file["raw"]
+        streamed_dataset = streamed_file["raw"]
+        np.testing.assert_array_equal(streamed_dataset[...], eager_dataset[...])
+        assert _attrs_dict_equal(streamed_dataset.attrs, eager_dataset.attrs)
 
 
 def test_streaming_export_refuses_existing_destination_before_reads(

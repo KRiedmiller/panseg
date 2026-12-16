@@ -546,6 +546,56 @@ def test_writer_publishes_with_normal_umask_permissions(tmp_path):
     assert destination.stat().st_mode & 0o777 == expected_mode
 
 
+def test_writer_context_manager_retries_staging_unlink_on_success(
+    tmp_path, monkeypatch
+):
+    from panseg.io.adapters import iter_chunk_regions
+
+    destination = tmp_path / "staging_retry.h5"
+    writer = H5StreamingWriter(destination, "raw", shape=(4, 6), dtype="uint16")
+    staging = []
+    failures = []
+    real_unlink = Path.unlink
+
+    def flaky_unlink(self, *args, **kwargs):
+        if staging and self == staging[0] and not failures:
+            failures.append(self)
+            raise OSError("staging busy")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+    with writer:
+        staging.append(writer.staging_path)
+        assert staging[0] is not None
+        for selection in iter_chunk_regions(writer.shape, writer.chunk_shape):
+            writer.write_region(
+                selection, np.zeros(writer.shape, dtype=np.uint16)[selection]
+            )
+
+    assert failures == [staging[0]]
+    assert destination.exists()
+    assert writer.staging_path is None
+    assert not staging[0].exists()
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_writer_retries_staging_name_collision(tmp_path, monkeypatch):
+    destination = tmp_path / "collision.h5"
+    occupied = tmp_path / ".collision.h5.collision.staging"
+    occupied.write_bytes(b"keep")
+    tokens = iter(["collision", "fresh"])
+    monkeypatch.setattr(h5_module.secrets, "token_hex", lambda _n: next(tokens))
+
+    writer = H5StreamingWriter(destination, "raw", shape=(4, 6), dtype="uint16")
+    writer.open()
+    assert writer.staging_path == tmp_path / ".collision.h5.fresh.staging"
+    assert occupied.read_bytes() == b"keep"
+
+    writer.abort()
+    assert occupied.read_bytes() == b"keep"
+    assert list(tmp_path.iterdir()) == [occupied]
+
+
 def test_writer_staging_unlink_failure_can_be_retried_by_abort(tmp_path, monkeypatch):
     from panseg.io.adapters import iter_chunk_regions
 

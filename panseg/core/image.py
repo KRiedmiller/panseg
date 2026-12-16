@@ -2196,9 +2196,10 @@ def export_streaming_image(
             )
             writer.write_region(selection, block)
         writer.commit()
-    except BaseException:
+    finally:
+        # Abort is a safe no-op after a clean commit and retries any
+        # best-effort cleanup the writer still tracks after publication.
         writer.abort()
-        raise
 
 
 # Alias kept for callers that prefer the noun-first form.

@@ -197,6 +197,32 @@ def test_h5_streaming_writer_stores_destination_metadata(tmp_path):
     assert writer.destination.format_extras == {}
 
 
+def test_streaming_export_aborts_after_successful_commit(tmp_path):
+    created = []
+
+    def factory(**kwargs):
+        writer = _RecordingDummyWriter(**kwargs)
+        created.append(writer)
+        return writer
+
+    register_streaming_writer("probe_success_cleanup", factory, formats=("probe",))
+    image, _source = _make_image(np.arange(24, dtype=np.uint16).reshape(4, 6))
+
+    with streaming_mode(True):
+        save_image(
+            image,
+            tmp_path,
+            "out",
+            key="raw",
+            scale_to_origin=False,
+            export_format="probe",
+            data_type="uint16",
+        )
+
+    assert len(created) == 1
+    assert created[0].events[-2:] == ["commit", "abort"]
+
+
 def test_direct_save_image_checks_working_set_before_open(tmp_path, low_budget):
     created = []
 

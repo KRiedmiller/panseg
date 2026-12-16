@@ -245,6 +245,10 @@ class FormatWriter(ABC):
         except BaseException:
             self.abort()
             raise
+        else:
+            # Commit publishes the output; abort is a safe no-op after a clean
+            # commit and lets writers retry best-effort post-publish cleanup.
+            self.abort()
 
 
 ReaderFactory = Callable[..., FormatReader]

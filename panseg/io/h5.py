@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-import tempfile
+import secrets
 import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -116,13 +116,25 @@ def _h5_dataset_filters(dataset: h5py.Dataset) -> list[tuple[int, str]]:
     return filters
 
 
-def _umask_file_mode() -> int:
-    """Return the mode a normally created file gets under the current umask."""
-    current_umask = os.umask(0)
-    try:
-        return 0o666 & ~current_umask
-    finally:
-        os.umask(current_umask)
+def _create_staging_file(directory: Path, target_name: str) -> Path:
+    """Create an exclusive empty staging file with normal umask permissions."""
+    while True:
+        candidate = directory / f".{target_name}.{secrets.token_hex(8)}.staging"
+        try:
+            # O_CREAT with mode 0666 lets the kernel apply the process umask
+            # atomically, without mutating process-wide umask state.
+            fd = os.open(candidate, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666)
+        except FileExistsError:
+            continue
+        try:
+            os.close(fd)
+        except BaseException:
+            try:
+                candidate.unlink()
+            except OSError:
+                pass
+            raise
+        return candidate
 
 
 def read_h5_region(
@@ -678,7 +690,9 @@ class H5StreamingWriter(FormatWriter):
     touching the filesystem.  ``open`` creates a private temporary HDF5 file
     and a single chunked dataset; ``write_region`` writes bounded blocks into
     that one writer; ``commit`` links the complete staged file into place;
-    ``abort`` closes the handle and removes the staging file.
+    ``abort`` closes the handle and removes the staging file; it is also safe
+    after a successful commit and retries any cleanup the commit could not
+    finish without touching the published destination.
     """
 
     def __init__(
@@ -815,28 +829,7 @@ class H5StreamingWriter(FormatWriter):
             current = current.parent
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._created_dirs = missing_dirs
-        fd, staging_name = tempfile.mkstemp(
-            prefix=f".{self.path.name}.",
-            suffix=".staging",
-            dir=str(self.path.parent),
-        )
-        try:
-            os.close(fd)
-            # mkstemp creates 0600; give the private staging file the normal
-            # umask-derived mode so the published hard link matches a regular
-            # export instead of leaking tempfile permissions.
-            os.chmod(staging_name, _umask_file_mode())
-        except BaseException:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            try:
-                os.unlink(staging_name)
-            except OSError:
-                pass
-            raise
-        self._staging_path = Path(staging_name)
+        self._staging_path = _create_staging_file(self.path.parent, self.path.name)
         try:
             h5_file = h5py.File(self._staging_path, "w")
             self._file = h5_file

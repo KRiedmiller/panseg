@@ -1,4 +1,5 @@
 from collections import Counter
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -966,6 +967,42 @@ def test_streaming_export_failure_and_cancellation_cleanup(
     assert not (export_dir / "out.h5").exists()
     if export_dir.exists():
         assert list(export_dir.iterdir()) == []
+
+
+def test_streaming_export_retries_staging_unlink_on_success(tmp_path, monkeypatch):
+    image, _source = _make_lazy_image(
+        np.arange(24, dtype=np.uint16).reshape(4, 6),
+        layout=ImageLayout.YX,
+        chunks=(2, 3),
+    )
+    export_dir = tmp_path / "export"
+    failures = []
+    original_unlink = Path.unlink
+
+    def flaky_unlink(self, *args, **kwargs):
+        if self.name.endswith(".staging") and not failures:
+            failures.append(self)
+            raise OSError("staging busy")
+        return original_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+    with streaming_mode(True):
+        save_image(
+            image,
+            export_dir,
+            "out",
+            key="raw",
+            scale_to_origin=False,
+            export_format="h5",
+            data_type="uint16",
+        )
+
+    assert len(failures) == 1
+    assert failures[0].parent == export_dir
+    assert not failures[0].exists()
+    destination = export_dir / "out.h5"
+    assert destination.exists()
+    assert list(export_dir.iterdir()) == [destination]
 
 
 def test_streaming_export_unsupported_formats_and_params_refused_before_reads(

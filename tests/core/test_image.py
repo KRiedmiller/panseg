@@ -2084,17 +2084,55 @@ def test_import_image_sequence_tcx_layout_stacks_channels(tmp_path):
     np.testing.assert_array_equal(images[1].get_data()[0], np.full((8, 8), 1))
 
 
-@pytest.mark.parametrize("layout", ["TYX[:1,:,:]", "TYX[:,:,:]", "TZYX[:, 0:2,:,:]"])
-def test_import_image_sequence_rejects_t_slice(tmp_path, layout):
-    """Any slice entry on the time axis is rejected for a selection: the
-    time axis exists only after stacking, so no per-file meaning can be
-    preserved - not even for a bare ":"."""
+@pytest.mark.parametrize(
+    "layout,files,expected_layout,expected_shape,expected_values",
+    [
+        ("TYX[:1,:,:]", ((8, 8), (8, 8)), ImageLayout.YX, (8, 8), [1]),
+        ("TYX[:,:,:]", ((8, 8), (8, 8)), ImageLayout.TYX, (2, 8, 8), [1, 2]),
+        ("TYX[1,:,:]", ((8, 8), (8, 8)), ImageLayout.YX, (8, 8), [2]),
+        ("TYX[::-1,:,:]", ((8, 8), (8, 8)), ImageLayout.TYX, (2, 8, 8), [2, 1]),
+        (
+            "TZYX[:,0:2,:,:]",
+            ((4, 8, 8), (4, 8, 8)),
+            ImageLayout.TZYX,
+            (2, 2, 8, 8),
+            [1, 2],
+        ),
+    ],
+)
+def test_import_image_sequence_t_slice_selects_members(
+    tmp_path,
+    layout,
+    files,
+    expected_layout,
+    expected_shape,
+    expected_values,
+):
+    paths = [
+        write_still_tiff(tmp_path / f"a{index + 1}.tiff", shape, value)
+        for index, (shape, value) in enumerate(zip(files, (1, 2)))
+    ]
+    image = import_image(path=paths, semantic_type="segmentation", stack_layout=layout)
+    assert isinstance(image, PanSegImage)
+    assert image.image_layout == expected_layout
+    assert image.shape == expected_shape
+    assert image.properties.t_spacing is None
+    for timepoint_index, value in enumerate(expected_values):
+        if image.is_timeseries:
+            timepoint = image.get_data()[timepoint_index]
+        else:
+            timepoint = image.get_data()
+        assert np.all(timepoint == value)
+
+
+def test_import_image_sequence_t_selection_out_of_range_rejected(tmp_path):
     paths = [
         write_still_tiff(tmp_path / "a1.tiff", (8, 8), 1),
         write_still_tiff(tmp_path / "a2.tiff", (8, 8), 2),
     ]
-    with pytest.raises(ValueError, match="slices the time axis"):
-        import_image(path=paths, semantic_type="segmentation", stack_layout=layout)
+    for layout in ("TYX[5:6,:,:]", "TYX[1:6,:,:]", "TYX[5,:,:]"):
+        with pytest.raises(ValueError, match="out of range"):
+            import_image(path=paths, semantic_type="segmentation", stack_layout=layout)
 
 
 def test_import_image_sequence_spatial_slice_before_t(tmp_path):

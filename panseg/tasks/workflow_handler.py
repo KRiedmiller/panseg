@@ -1,6 +1,7 @@
 import json
 import logging
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -15,12 +16,21 @@ from pydantic import BaseModel, Field, field_validator
 from rich.traceback import Traceback
 
 from panseg.__version__ import __version__
-from panseg.core.image import PanSegImage, restack_timepoints
+from panseg.core.image import (
+    ImageLayout,
+    ImageProperties,
+    PanSegImage,
+    _stack_arrays,
+    restack_timepoints,
+)
 from panseg.core.streaming import (
     StreamingCapability,
     StreamingUnsupportedError,
     check_streaming_task,
+    check_working_set,
+    is_streaming,
 )
+from panseg.core.timepoint_executor import BoundedTimepointExecutor
 
 logger = logging.getLogger(__name__)
 
@@ -394,7 +404,7 @@ def register_streaming_capability(
     workflow_handler.register_streaming_capability(func_or_name, capability)
 
 
-def _effective_task_kwargs(func: Callable, kwargs: dict) -> dict:
+def _effective_task_kwargs(func: Callable, kwargs: Mapping[str, Any]) -> dict:
     """Actual invocation arguments, including defaults for omitted parameters."""
     invocation = dict(kwargs)
     func_signature = signature(func)
@@ -726,6 +736,219 @@ def _restack_timepoint_outputs(
     return restacked
 
 
+@dataclass(frozen=True)
+class _OutputSlotTemplate:
+    """Metadata of the first output frame of one frame-mapped output slot."""
+
+    name: str
+    semantic_type: Any
+    voxel_size: Any
+    original_voxel_size: Any
+    dimensionality: Any
+    image_layout: Any
+    shape: tuple[int, ...]
+    t_spacing: float | None
+    t_unit: str
+    source_file_name: str | None
+
+
+class _StreamingTimepointOutputAccumulator:
+    """Incrementally collect lazy per-timepoint outputs for streaming restack.
+
+    Each completed frame's PanSegImage result is absorbed into its output
+    slots (metadata template once, lazy array piece per frame) and then
+    released. Unlike the eager retain-all-and-restack path, no list of full
+    frame image objects is retained, and the final output is a lazy stacked
+    Dask array (or NumPy stack only when the frame body itself returned NumPy
+    data). Frame-count and time-spacing checks mirror restack_timepoints and
+    the eager wrapper's shared-spacing fallback warning.
+    """
+
+    def __init__(
+        self,
+        task_name: str,
+        timeseries_inputs: dict[str, PanSegImage],
+        shared_t_spacing: float | None,
+    ):
+        self._task_name = task_name
+        self._timeseries_inputs = timeseries_inputs
+        self._shared_t_spacing = shared_t_spacing
+        self._templates: list[_OutputSlotTemplate] | None = None
+        self._pieces: list[list[Any]] = []
+        self._saw_none = False
+
+    def _normalize_outputs(self, result: Any) -> list[PanSegImage] | None:
+        if isinstance(result, PanSegImage):
+            return [result]
+        if isinstance(result, (list, tuple)):
+            if not all(isinstance(image, PanSegImage) for image in result):
+                raise ValueError(
+                    "A frame-mapped task must return images, got "
+                    + ", ".join(str(type(image)) for image in result)
+                )
+            return list(result)
+        if result is None:
+            return None
+        raise ValueError(f"A frame-mapped task must return images, got {type(result)}")
+
+    def add(self, _index: int, result: Any) -> None:
+        outputs = self._normalize_outputs(result)
+        if outputs is None:
+            if self._templates is not None:
+                raise ValueError(
+                    "A frame-mapped task returned None only for some timepoints"
+                )
+            self._saw_none = True
+            return
+        if self._saw_none:
+            raise ValueError(
+                "A frame-mapped task returned None only for some timepoints"
+            )
+        if self._templates is not None and len(outputs) != len(self._templates):
+            raise ValueError(
+                "A frame-mapped task returned a different number of outputs per "
+                f"timepoint: {sorted({len(outputs), len(self._templates)})}"
+            )
+        for output in outputs:
+            if output.is_timeseries:
+                raise ValueError(
+                    f"Image {output.name} to restack is not a single timepoint "
+                    f"(layout {output.image_layout})"
+                )
+        if self._templates is None:
+            self._templates = [
+                _OutputSlotTemplate(
+                    name=output.name,
+                    semantic_type=output.semantic_type,
+                    voxel_size=output.voxel_size,
+                    original_voxel_size=output.original_voxel_size,
+                    dimensionality=output.dimensionality,
+                    image_layout=output.image_layout,
+                    shape=output.shape,
+                    t_spacing=output.properties.t_spacing,
+                    t_unit=output.properties.t_unit,
+                    source_file_name=output.source_file_name,
+                )
+                for output in outputs
+            ]
+            self._pieces = [[output.lazy_data] for output in outputs]
+            return
+        for slot, (template, output) in enumerate(
+            zip(self._templates, outputs, strict=True)
+        ):
+            if not all(
+                (
+                    output.semantic_type == template.semantic_type,
+                    output.voxel_size == template.voxel_size,
+                    output.dimensionality == template.dimensionality,
+                    output.image_layout == template.image_layout,
+                    output.shape == template.shape,
+                    output.properties.t_spacing == template.t_spacing,
+                )
+            ):
+                raise ValueError(
+                    f"Timepoints {template.name} and {output.name} can't be "
+                    "restacked, not compatible!"
+                )
+            self._pieces[slot].append(output.lazy_data)
+
+    def finish(self) -> PanSegImage | list[PanSegImage] | None:
+        if self._templates is None:
+            return None
+        restacked = []
+        for template, pieces in zip(self._templates, self._pieces, strict=True):
+            t_spacing = template.t_spacing
+            if t_spacing is None and self._shared_t_spacing is not None:
+                logger.warning(
+                    "Task %s: per-timepoint outputs carry no t_spacing, "
+                    "falling back to the inputs' shared t_spacing (%g s). "
+                    "Derive task outputs from their input (derive_new) or "
+                    "set t_spacing explicitly to avoid this.",
+                    self._task_name,
+                    self._shared_t_spacing,
+                )
+                t_spacing = self._shared_t_spacing
+            properties = ImageProperties(
+                name=_restacked_name(template.name, self._timeseries_inputs),
+                semantic_type=template.semantic_type,
+                voxel_size=template.voxel_size,
+                image_layout=ImageLayout("T" + template.image_layout.value),
+                original_voxel_size=template.original_voxel_size,
+                source_file_name=template.source_file_name,
+                t_spacing=t_spacing,
+                t_unit=template.t_unit,
+            )
+            data = _stack_arrays(pieces, axis=0)
+            restacked.append(PanSegImage(data, properties))
+        if len(restacked) == 1:
+            return restacked[0]
+        return restacked
+
+
+def _timepoint_map_streaming(
+    func: Callable,
+    kwargs: dict,
+    *,
+    broadcast: bool,
+    timeseries_inputs: dict[str, PanSegImage],
+    task_name: str,
+) -> Any:
+    """Bounded-timepoint streaming path of @timepoint_map.
+
+    Frame bodies receive lazy single-timepoint views; a streaming-aware body
+    composes lazy output without reading pixels, so constructing the result
+    graph reports no pixel progress and reads nothing. Each admitted frame is
+    checked through the task's declared streaming capability immediately
+    before the body runs, and the frame result is published incrementally
+    into the lazy output accumulator then released.
+
+    Metadata-only frame bodies (for example property or metadata edits that
+    return a derived lazy view) never split or compute pixel data: timepoints
+    are non-computing views, every body receives lazy data, and no source
+    pixel read or progress happens while the result graph is built. Such
+    tasks still run one metadata-only body per admitted timepoint and add no
+    stacked pixel graph beyond their lazy pieces; a dedicated metadata-only
+    pass that skips per-frame bodies entirely is deferred to ticket 24.
+    """
+    capability = workflow_handler.func_registry.get_streaming_capability(task_name)
+
+    def _admit_frame(_index: int, frame_kwargs: Mapping[str, Any]) -> None:
+        # Dispatch already validated axes/undeclared capability for the full
+        # invocation. Each admitted timepoint re-runs the metadata-only
+        # capability working-set check on the actual frame inputs before the
+        # frame body can read pixels. Axes are not rechecked here because a
+        # timepoint's layout drops T (e.g. TZYX -> ZYX) while the capability
+        # was declared for the full invocation.
+        if capability is not None and capability.check is not None:
+            working_set = capability.check(_effective_task_kwargs(func, frame_kwargs))
+            check_working_set(task_name, working_set, context="admitted timepoint")
+
+    executor = BoundedTimepointExecutor(task_name, admission_check=_admit_frame)
+    plan = executor.plan(kwargs, broadcast=broadcast)
+    tracker = kwargs.get("_tracker")
+    if tracker is not None:
+        tracker.total = plan.n_timepoints
+    accumulator = _StreamingTimepointOutputAccumulator(
+        func.__name__, timeseries_inputs, plan.shared_t_spacing
+    )
+
+    def _frame_fn(**frame_kwargs: Any) -> Any:
+        call_kwargs = dict(frame_kwargs)
+        if "_tracker" in call_kwargs:
+            call_kwargs["_tracker"] = None
+        return func(**call_kwargs)
+
+    outcome = executor.run(
+        _frame_fn,
+        kwargs,
+        broadcast=broadcast,
+        publish=accumulator.add,
+    )
+    if outcome.stopped_result is not None:
+        return outcome.stopped_result
+    return accumulator.finish()
+
+
 def timepoint_map(
     func: Callable | None = None,
     *,
@@ -767,6 +990,12 @@ def timepoint_map(
     - Timepoints are locals of the wrapper: they never enter var_space or
       the DAG node, which records the timeseries in and the restacked
       timeseries out with the same parameters as a still-image call.
+    - In streaming mode the bounded timepoint executor is used and
+      ``split_timepoints`` is never called: inputs are paired and sliced as
+      non-computing lazy views, metadata-only task bodies do not split or
+      compute pixel data (zero pixel reads and zero progress while the output
+      graph is constructed), and frame contexts inherit streaming mode so
+      working-set rechecks stay active inside frame bodies.
 
     Args:
         func (Callable): The task function wrapped by this decorator.
@@ -792,6 +1021,15 @@ def timepoint_map(
 
             if not timeseries_inputs:
                 return func(*args, **kwargs)
+
+            if is_streaming():
+                return _timepoint_map_streaming(
+                    func,
+                    kwargs,
+                    broadcast=broadcast,
+                    timeseries_inputs=timeseries_inputs,
+                    task_name=_task_name(func),
+                )
 
             t_lengths = {
                 name: _timepoint_count(image)

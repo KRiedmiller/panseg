@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from panseg.core.image import (
+    _DEFAULT_IMAGE_NAME,
     PanSegImage,
     import_image,
     plan_streaming_export,
@@ -78,8 +79,10 @@ def import_image_task(
         semantic_type (str): semantic type of the image (raw, segmentation, prediction)
         stack_layout (str): stack layout of the image
             (any of the letters tczyx), optionally followed by a slice to
-            truncate before importing, e.g. "TYXC[:3,:,:,:]"
-            Multi-file imports can not be sliced.
+            truncate before importing, e.g. "TYXC[:3,:,:,:]".
+            For multi-file imports a time-axis slice selects members from the
+            natural filename order before any file is opened, and spatial
+            slices apply to every selected member.
         image_name (str): name of the image, if None the name will be the
             same as the file name.
         key (str | None): key for the image (used only for h5 and zarr formats)
@@ -89,7 +92,13 @@ def import_image_task(
         if isinstance(input_path, Path):
             image_name = input_path.stem
         elif input_path:
-            image_name = min(input_path, key=natural_sort_key).stem
+            if len(input_path) == 1:
+                image_name = min(input_path, key=natural_sort_key).stem
+            else:
+                # Let the sequence import resolve the default name from the
+                # first selected member after any T-axis selection, matching
+                # direct import_image behavior.
+                image_name = _DEFAULT_IMAGE_NAME
         else:
             # a placeholder name: import_image rejects the empty selection
             image_name = "image"

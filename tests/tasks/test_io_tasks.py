@@ -645,9 +645,9 @@ def test_import_image_task_list_t_layout_stacks(tmp_path):
     assert image.shape[0] == 2
 
 
-def test_import_image_task_list_t_slice_returns_task_message(tmp_path):
-    """The GUI wrapper converts the time-slice rejection into a
-    Task_message: the time axis of a selection comes from stacking."""
+def test_import_image_task_list_t_slice_selects_one_still(tmp_path):
+    """A time slice over a file sequence selects members from the natural
+    order before reads; selecting one timepoint produces a still image."""
     paths = [
         write_still_tiff(tmp_path / f"{stem}.tiff", (8, 8), value)
         for stem, value in (("a1", 1), ("a2", 2))
@@ -655,5 +655,8 @@ def test_import_image_task_list_t_slice_returns_task_message(tmp_path):
     result = import_image_task(
         input_path=paths, semantic_type="segmentation", stack_layout="TYX[:1,:,:]"
     )
-    assert isinstance(result, Task_message)
-    assert "slices the time axis" in result.message
+    assert isinstance(result, PanSegImage)
+    assert result.image_layout == ImageLayout.YX
+    assert result.shape == (8, 8)
+    assert np.all(result.get_data() == 1)
+    assert result.properties.t_spacing is None

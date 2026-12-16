@@ -1,6 +1,7 @@
 import logging
 import re
 import time
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Literal, Optional, Sequence, TypeGuard
@@ -34,11 +35,14 @@ from panseg.io.adapters import (
 from panseg.io.h5 import H5_EXTENSIONS, create_h5, read_h5_time_spacing
 from panseg.io.io import natural_sort_key, smart_load_with_vs
 from panseg.io.mesh import create_mesh
+from panseg.io.pil import PIL_EXTENSIONS
 from panseg.io.tiff import (
     TIFF_EXTENSIONS,
     check_ome_single_file,
     create_tiff,
     read_ome_time_spacing,
+    read_tiff_series_shape,
+    read_tiff_voxel_size,
 )
 from panseg.io.voxelsize import VoxelSize
 from panseg.io.zarr import ZARR_EXTENSIONS, create_zarr, read_zarr_time_spacing
@@ -510,6 +514,35 @@ class PanSegImage:
             )
         return images
 
+    def timepoint_view(self, t_index: int) -> "PanSegImage":
+        """Return one timepoint as a still-image view without computing data.
+
+        The T axis is dropped from the layout (TZYX->ZYX, TYX->YX,
+        TCZYX->CZYX, TCYX->CYX), and the selected slice is taken through the
+        array without materializing lazy Dask data. The name follows the
+        split_timepoints convention (``f"{name}_t{t_index}"``). A timepoint
+        is not a timeseries and carries no time spacing; callers that need
+        the parent spacing stamp it through ``set_t_spacing``.
+        """
+        if not self.is_timeseries:
+            return self
+        assert self.time_axis is not None, "No time axis known!"
+        n_timepoints = self.shape[self.time_axis]
+        if not -n_timepoints <= t_index < n_timepoints:
+            raise IndexError(
+                f"Timepoint index {t_index} is out of range for a timeseries "
+                f"with {n_timepoints} timepoints"
+            )
+        if t_index < 0:
+            t_index += n_timepoints
+        new_image_layout = ImageLayout(self.image_layout.value.replace("T", ""))
+        return self.derive_new(
+            data=_take_axis(self._data, t_index, self.time_axis),
+            name=self.name + f"_t{t_index}",
+            image_layout=new_image_layout,
+            t_spacing=None,
+        )
+
     def split_timepoints(self) -> list["PanSegImage"]:
         """Split a timeseries into single-timepoint images, one per timepoint.
 
@@ -526,21 +559,10 @@ class PanSegImage:
         if not self.is_timeseries:
             return [self]
         assert self.time_axis is not None, "No time axis known!"
-
-        # The split image keeps every axis except T.
-        new_image_layout = ImageLayout(self.image_layout.value.replace("T", ""))
-
-        images = []
-        for t_index in range(self.shape[self.time_axis]):
-            images.append(
-                self.derive_new(
-                    data=_take_axis(self._data, t_index, self.time_axis),
-                    name=self.name + f"_t{t_index}",
-                    image_layout=new_image_layout,
-                    t_spacing=None,
-                )
-            )
-        return images
+        return [
+            self.timepoint_view(t_index)
+            for t_index in range(self.shape[self.time_axis])
+        ]
 
     def merge_with(self, image: "PanSegImage"):
         """Merge two images along the channel dimension."""
@@ -1205,6 +1227,83 @@ def _parse_slicing(slicing: str) -> list[slice | int]:
     return entries
 
 
+def _validate_index_entry(
+    entry: slice | int, extent: int, *, axis: str, layout: str
+) -> None:
+    """Validate one stack-layout slice entry against an axis extent.
+
+    Python slicing silently clamps bounds; stack-layout selections instead
+    reject out-of-range and empty selections before any pixel read so a bad
+    request never decodes a chunk or returns an empty image. Negative bounds
+    follow Python indexing semantics within ``[-extent, extent]``.
+    """
+    if not isinstance(entry, (slice, int)):
+        raise ValueError(
+            f"Slicing entry {entry!r} on axis {axis!r} of stack layout "
+            f"{layout!r} is not an integer or slice."
+        )
+    if isinstance(entry, int):
+        if not -extent <= entry < extent:
+            raise ValueError(
+                f"Slice index {entry} on axis {axis!r} of stack layout "
+                f"{layout!r} is out of range for extent {extent}"
+            )
+        return
+    if entry.step == 0:
+        raise ValueError(
+            f"Slicing step 0 on axis {axis!r} of stack layout {layout!r} "
+            "is not allowed."
+        )
+    for bound_name, bound in (("start", entry.start), ("stop", entry.stop)):
+        if bound is None:
+            continue
+        if not isinstance(bound, int):
+            raise ValueError(
+                f"Slice {bound_name} {bound!r} on axis {axis!r} of stack "
+                f"layout {layout!r} is not an integer."
+            )
+        if bound < -extent or bound > extent:
+            raise ValueError(
+                f"Slice {bound_name} {bound} on axis {axis!r} of stack layout "
+                f"{layout!r} is out of range for extent {extent}"
+            )
+    start, stop, step = entry.indices(extent)
+    if len(range(start, stop, step)) == 0:
+        raise ValueError(
+            f"Slice entry {entry!r} on axis {axis!r} of stack layout "
+            f"{layout!r} selects no elements for extent {extent}."
+        )
+
+
+def validate_stack_layout_slicing(
+    stack_layout: str,
+    slicing: str,
+    shape: Sequence[int],
+) -> None:
+    """Validate a stack-layout slice spec against the actual data shape."""
+    entries = _parse_slicing(slicing)
+    tokens = _layout_tokens(stack_layout)
+    n_axes = len(tokens)
+    if len(entries) > n_axes:
+        raise ValueError(
+            f"Slicing {slicing!r} has {len(entries)} entries but the stack "
+            f"layout {stack_layout!r} has {n_axes} axes."
+        )
+    if len(shape) != n_axes:
+        raise ValueError(
+            f"Data to import has shape {tuple(shape)}, incompatible with "
+            f"chosen layout {stack_layout.replace('-', '')}"
+        )
+    for index, entry in enumerate(entries):
+        axis_letter, _inverted = tokens[index]
+        _validate_index_entry(
+            entry,
+            int(shape[index]),
+            axis=axis_letter.upper(),
+            layout=stack_layout,
+        )
+
+
 def crop_to_stack_layout(
     data: ArrayLike, stack_layout: str, slicing: str
 ) -> tuple[str, ArrayLike]:
@@ -1226,6 +1325,7 @@ def crop_to_stack_layout(
             f"Slicing {slicing!r} has {len(entries)} entries but the stack "
             f"layout {stack_layout!r} has {n_axes} axes."
         )
+    validate_stack_layout_slicing(stack_layout, slicing, data.shape)
     dropped = {i for i, entry in enumerate(entries) if isinstance(entry, int)}
     data = data[tuple(entries)]
     if dropped:
@@ -1238,68 +1338,293 @@ def crop_to_stack_layout(
     return stack_layout, data
 
 
-def _strip_stacked_time_axis(stack_layout: str) -> str:
-    """Drop the time axis from a stack layout for a multi-file import.
+@dataclass(frozen=True)
+class _SequenceImportPlan:
+    """Resolved ordered selection of an explicitly grouped file sequence."""
 
-    The reconciliation is keyed on the job shape: a selection of files is
-    one stacked series, so the layout's `t` describes the series the job
-    produces and stacking supplies that axis - the spatial remainder is
-    what applies to every file. This is what lets one exported workflow -
-    whose stack_layout is one value for all jobs - take its input as a
-    single T-bearing file (the layout matches the file exactly) or as a
-    selection of files (the t is stripped and stacking adds the axis). A
-    single-file job, by contrast, imports through the exact-match path: a
-    still file into a time series workflow errors instead of losing its t.
+    sorted_paths: tuple[Path, ...]
+    selected_paths: tuple[Path, ...]
+    per_file_stack_layout: str
+    has_explicit_time_slice: bool
+    has_time_axis: bool
 
-    A slice entry on the time axis is rejected outright: the time axis of
-    a selection exists only after stacking, so there is no per-file meaning
-    to preserve - not even for a bare ":". Slicing entries that sit before
-    the time axis are kept: their axes keep their positions when the time
-    axis is dropped, so they apply to every file unchanged.
 
-    Args:
-        stack_layout (str): layout spec, letters with an optional slice
+def _prepare_sequence_import_plan(
+    paths: Sequence[Path], stack_layout: str
+) -> _SequenceImportPlan:
+    """Resolve the spatial per-file layout and time selection of a sequence.
 
-    Returns:
-        str: the spatial layout spec to apply to every file
+    The layout's ``T`` describes the stacked series, so its spatial remainder
+    (and spatial slice entries) apply to every file. A slice entry on the
+    time axis selects members from the natural filename order before any file
+    is opened: unselected members are never touched for validation or pixels.
+    An integer entry or a slice selecting one member yields a single selected
+    timepoint, which the stacking path squeezes to a still image.
 
-    Raises:
-        ValueError: if the layout slices the time axis at all, carries the
-            time axis twice, or has no spatial axes left without it
+    This is metadata-only: it parses the layout spec, natural-sorts the path
+    names and applies the time selection, without opening or reading any
+    file.
     """
-    letters, slicing = split_stack_layout(stack_layout)
-    tokens = _layout_tokens(letters)
+    paths = tuple(Path(entry) if isinstance(entry, str) else entry for entry in paths)
+    if not paths:
+        raise ValueError(
+            "Importing a time series needs at least one file, got an empty selection"
+        )
+    axes, slicing = split_stack_layout(stack_layout.upper())
+    tokens = _layout_tokens(axes)
     t_positions = [i for i, (char, _) in enumerate(tokens) if char.upper() == "T"]
-    if not t_positions:
-        return stack_layout
     if len(t_positions) > 1:
         raise ValueError(
             f"Stack layout {stack_layout!r} carries the time axis more than once."
         )
-    t_position = t_positions[0]
+    has_time_axis = bool(t_positions)
+    entries: list[slice | int] = []
+    raw_parts: list[str] = []
     if slicing is not None:
         entries = _parse_slicing(slicing)
-        if len(entries) > t_position:
+        if len(entries) > len(tokens):
             raise ValueError(
-                f"Stack layout {stack_layout!r} slices the time axis, but a "
-                "multi-file import gets the time axis from stacking: the "
-                "spatial entries apply to every file, and the stacked "
-                "series cannot be truncated through the layout."
+                f"Slicing {slicing!r} has {len(entries)} entries but the stack "
+                f"layout {axes!r} has {len(tokens)} axes."
             )
-    spatial = "".join(
-        f"{'-' if inverted else ''}{char}"
-        for i, (char, inverted) in enumerate(tokens)
-        if i != t_position
-    )
-    if not spatial:
+        raw_parts = [part.strip() for part in slicing.split(",")]
+
+    has_explicit_time_slice = False
+    if has_time_axis:
+        t_position = t_positions[0]
+        if not any(i != t_position for i in range(len(tokens))):
+            raise ValueError(
+                f"Stack layout {stack_layout!r} has no spatial axes left without "
+                "the time axis: a multi-file import stacks the files along time "
+                "and every file needs at least one spatial axis."
+            )
+        spatial_axes = "".join(
+            f"{'-' if inverted else ''}{char}"
+            for i, (char, inverted) in enumerate(tokens)
+            if i != t_position
+        )
+        spatial_entry_parts: list[str] = []
+        for i, (char, _inverted) in enumerate(tokens):
+            if i == t_position:
+                continue
+            if i >= len(entries):
+                break
+            spatial_entry_parts.append(raw_parts[i])
+        per_file_stack_layout = spatial_axes
+        if spatial_entry_parts:
+            per_file_stack_layout += f"[{','.join(spatial_entry_parts)}]"
+        t_entry = entries[t_position] if t_position < len(entries) else None
+        has_explicit_time_slice = t_entry is not None
+    else:
+        per_file_stack_layout = stack_layout
+        t_entry = None
+
+    sorted_paths = tuple(sorted(paths, key=natural_sort_key))
+    if t_entry is None:
+        selected_paths = sorted_paths
+    else:
+        _validate_index_entry(
+            t_entry, len(sorted_paths), axis="T", layout=stack_layout.upper()
+        )
+        if isinstance(t_entry, int):
+            index = t_entry if t_entry >= 0 else t_entry + len(sorted_paths)
+            selected_paths = (sorted_paths[index],)
+        else:
+            selected_paths = tuple(
+                sorted_paths[index]
+                for index in range(*t_entry.indices(len(sorted_paths)))
+            )
+    if not selected_paths:
         raise ValueError(
-            f"Stack layout {stack_layout!r} has no spatial axes left without "
-            "the time axis: a multi-file import stacks the files along time "
-            "and every file needs at least one spatial axis."
+            "The time selection of the selected files is empty: at least one "
+            "timepoint must remain"
+        )
+    return _SequenceImportPlan(
+        sorted_paths=sorted_paths,
+        selected_paths=selected_paths,
+        per_file_stack_layout=per_file_stack_layout,
+        has_explicit_time_slice=has_explicit_time_slice,
+        has_time_axis=has_time_axis,
+    )
+
+
+def _strip_stacked_time_axis(stack_layout: str) -> str:
+    """Compatibility helper returning the per-file spatial layout spec.
+
+    New code uses :func:`_prepare_sequence_import_plan`, which also returns
+    the time selection slice. This helper keeps the older call shape for the
+    spatial-only reconciliation.
+    """
+    plan = _prepare_sequence_import_plan((Path("placeholder"),), stack_layout)
+    return plan.per_file_stack_layout
+
+
+def _normalize_layout_metadata(layout: str | None) -> str | None:
+    """Normalize a recorded or requested layout to comparable axis letters."""
+    if layout is None:
+        return None
+    normalized = str(layout).strip().replace("-", "").upper()
+    return normalized or None
+
+
+def _requested_sequence_layout(per_file_stack_layout: str) -> str | None:
+    letters, _slicing = split_stack_layout(per_file_stack_layout.upper())
+    return _normalize_layout_metadata(letters)
+
+
+@dataclass(frozen=True)
+class _SequenceMemberMetadata:
+    path: Path
+    shape: tuple[int, ...]
+    layout: str
+    recorded_layout: str | None
+    voxel_size: VoxelSize
+    channel_count: int
+
+
+def _read_eager_member_metadata(
+    path: Path, key: str | None, per_file_stack_layout: str
+) -> _SequenceMemberMetadata:
+    """Read one selected sequence member's metadata without pixel decoding.
+
+    Supports the eager formats PanSeg can import (hdf5, OME/TIFF, native and
+    OME-Zarr, PIL) through their metadata-only readers. Shared by eager
+    sequence validation so incompatible members are reported before any
+    member's pixels are loaded.
+    """
+    letters, slicing = split_stack_layout(per_file_stack_layout.upper())
+    ext = path.suffix.lower()
+    if ext in H5_EXTENSIONS:
+        from panseg.io.h5 import read_h5_axis_order, read_h5_shape, read_h5_voxel_size
+
+        shape = read_h5_shape(path, key)
+        voxel_size = read_h5_voxel_size(path, key)
+        axis_order = read_h5_axis_order(path, key)
+    elif ext in TIFF_EXTENSIONS:
+        check_ome_single_file(path)
+        shape = read_tiff_series_shape(path)
+        voxel_size = read_tiff_voxel_size(path)
+        axis_order = None
+    elif ext in ZARR_EXTENSIONS:
+        from panseg.io.zarr import (
+            read_zarr_axis_order,
+            read_zarr_shape,
+            read_zarr_voxel_size,
+        )
+
+        shape = tuple(int(size) for size in read_zarr_shape(path, key))
+        voxel_size = read_zarr_voxel_size(path, key)
+        axis_order = read_zarr_axis_order(path, key)
+    elif ext in PIL_EXTENSIONS:
+        from PIL import Image as PILImage
+
+        with PILImage.open(path) as pil_image:
+            shape = (int(pil_image.height), int(pil_image.width))
+        voxel_size = VoxelSize()
+        axis_order = None
+    else:
+        raise ValueError(
+            f"selected sequence member '{path}' is not in a supported input format"
+        )
+
+    if not letters:
+        raise ValueError(
+            f"selected sequence member '{path}' has shape {shape}, incompatible "
+            "with chosen layout"
+        )
+    layout = letters.upper()
+    if len(layout.replace("-", "")) != len(shape):
+        raise ValueError(
+            f"selected sequence member '{path}' has shape {shape}, incompatible "
+            f"with chosen layout {layout}"
         )
     if slicing is not None:
-        spatial = f"{spatial}[{slicing}]"
-    return spatial
+        try:
+            validate_stack_layout_slicing(layout, slicing, shape)
+        except ValueError as error:
+            raise ValueError(f"selected sequence member '{path}': {error}") from error
+    return _SequenceMemberMetadata(
+        path=path,
+        shape=shape,
+        layout=layout,
+        recorded_layout=_normalize_layout_metadata(axis_order),
+        voxel_size=voxel_size,
+        channel_count=_layout_channel_count(shape, layout),
+    )
+
+
+def _sequence_member_mismatch(
+    first: _SequenceMemberMetadata, member: _SequenceMemberMetadata
+) -> tuple[str, object, object] | None:
+    fields = [
+        ("layout", first.layout, member.layout),
+        ("channel count", first.channel_count, member.channel_count),
+        ("shape", first.shape, member.shape),
+        ("voxel_size", first.voxel_size, member.voxel_size),
+    ]
+    for field_name, expected, actual in fields:
+        if actual != expected:
+            return field_name, expected, actual
+    return None
+
+
+def _sequence_mismatch_reason(
+    first: _SequenceMemberMetadata,
+    member: _SequenceMemberMetadata,
+    field_name: str,
+    expected: object,
+    actual: object,
+    members: Sequence[_SequenceMemberMetadata] = (),
+) -> str:
+    reason = (
+        f"selected sequence member '{member.path}' differs in {field_name}: "
+        f"got {actual!r}, expected {expected!r} from '{first.path}'"
+    )
+    if field_name == "channel count" and members:
+        reason = (
+            "The selected files have different channel counts: "
+            + ", ".join(f"{item.path.stem} ({item.channel_count})" for item in members)
+            + "; "
+            + reason
+        )
+    return reason
+
+
+def _validate_eager_sequence_members(
+    selected_paths: Sequence[Path],
+    key: str | None,
+    per_file_stack_layout: str,
+) -> None:
+    members = [
+        _read_eager_member_metadata(path, key, per_file_stack_layout)
+        for path in selected_paths
+    ]
+    requested_layout = _requested_sequence_layout(per_file_stack_layout)
+    if requested_layout is not None:
+        for member in members:
+            if (
+                member.recorded_layout is not None
+                and member.recorded_layout != requested_layout
+            ):
+                raise ValueError(
+                    f"selected sequence member '{member.path}' differs in layout: "
+                    f"recorded layout {member.recorded_layout!r} does not match "
+                    f"requested layout {requested_layout!r}"
+                )
+    first = members[0]
+    for member in members[1:]:
+        mismatch = _sequence_member_mismatch(first, member)
+        if mismatch is None:
+            continue
+        field_name, expected, actual = mismatch
+        reason = _sequence_mismatch_reason(
+            first, member, field_name, expected, actual, members
+        )
+        if field_name == "voxel_size":
+            reason += "; timepoints can't be restacked, not compatible!"
+        else:
+            reason += f"; data is incompatible with chosen layout {first.layout}"
+        raise ValueError(reason)
 
 
 def _import_array_to_images(
@@ -1467,77 +1792,28 @@ def _import_array_to_images(
     return images
 
 
-def _import_image_sequence(
-    paths: Sequence[Path],
+def _import_resolved_sequence(
+    plan: _SequenceImportPlan,
     key: str | None,
     image_name: str,
     semantic_type: str,
-    stack_layout: str,
 ) -> PanSegImage | list[PanSegImage]:
-    """Import a selection of independent files as one time series.
+    """Import the already selected/validated members of a sequence lazily or
+    eagerly and restack them per channel along the time axis.
 
-    Every file is one timepoint: the files are ordered by alphanumeric
-    (natural) file name, each is imported through the single-file path with
-    the same key, semantic type and stack layout, and the results are
-    restacked per channel index with restack_timepoints. A t in the layout
-    describes the stacked series; the spatial axes without t are applied to
-    every file (_strip_stacked_time_axis). The result is one PanSegImage
-    for single-channel selections, a list of one PanSegImage per channel
-    otherwise - the same shape the channel-split single-file path returns.
-
-    Args:
-        paths (Sequence[Path]): the selected file paths; str entries are
-            coerced to Path
-        key (str | None): key for h5/zarr files, forwarded to every file
-        image_name (str): name of the result; the default sentinel names it
-            after the first file in natural order
-        semantic_type (str): semantic type of the image
-        stack_layout (str): spatial stack layout applied to every file
-
-    Returns:
-        PanSegImage | list[PanSegImage]: the stacked time series, one image
-            per channel
+    The per-file spatial layout is applied to every selected member; the
+    selected members are in natural filename order, and a one-member result
+    squeezes to a still image through the shared constructor rule.
     """
-    paths = [Path(entry) if isinstance(entry, str) else entry for entry in paths]
-    if not paths:
-        raise ValueError(
-            "Importing a time series needs at least one file, got an empty selection"
-        )
-    if len(paths) == 1:
-        # a one-file selection imports exactly as a single path: no
-        # sorting and no selection guard
-        return import_image(
-            path=paths[0],
-            key=key,
-            image_name=image_name,
-            semantic_type=semantic_type,
-            stack_layout=stack_layout,
-        )
-
-    missing = [entry for entry in paths if not entry.exists()]
-    if missing:
-        raise ValueError(
-            f"All selected files must exist, missing: {sorted(map(str, missing))}"
-        )
-
-    paths = sorted(paths, key=natural_sort_key)
-    # a member of a multifile OME-TIFF chain (or a BinaryOnly placeholder)
-    # is rejected by the per-file check during the first file's import,
-    # before any pixel data is read
-
-    # the layout may carry T: it describes the stacked series, so the
-    # spatial remainder is what applies to every file
-    per_file_stack_layout = _strip_stacked_time_axis(stack_layout)
-
     per_file = [
         import_image(
             path=entry,
             key=key,
             image_name=entry.stem,
             semantic_type=semantic_type,
-            stack_layout=per_file_stack_layout,
+            stack_layout=plan.per_file_stack_layout,
         )
-        for entry in paths
+        for entry in plan.selected_paths
     ]
 
     counts = [
@@ -1547,7 +1823,8 @@ def _import_image_sequence(
         raise ValueError(
             "The selected files have different channel counts: "
             + ", ".join(
-                f"{entry.stem} ({count})" for entry, count in zip(paths, counts)
+                f"{entry.stem} ({count})"
+                for entry, count in zip(plan.selected_paths, counts)
             )
             + "; one time series is stacked per channel, so the counts must "
             "be equal"
@@ -1556,7 +1833,7 @@ def _import_image_sequence(
     if image_name and image_name != _DEFAULT_IMAGE_NAME:
         result_name = image_name
     else:
-        result_name = paths[0].stem
+        result_name = plan.selected_paths[0].stem
 
     stacked = []
     n_channels = counts[0]
@@ -1574,6 +1851,48 @@ def _import_image_sequence(
             )
         )
     return stacked[0] if len(stacked) == 1 else stacked
+
+
+def _import_image_sequence(
+    paths: Sequence[Path],
+    key: str | None,
+    image_name: str,
+    semantic_type: str,
+    stack_layout: str,
+) -> PanSegImage | list[PanSegImage]:
+    """Import a selection of independent files as one time series.
+
+    Every file is one timepoint: the files are ordered by alphanumeric
+    (natural) file name, the layout's time slice selects which ordered
+    members belong to the series before any member is opened, and the
+    remaining spatial layout applies to every selected member. Unselected
+    members are skipped entirely. Selected members are validated
+    metadata-only for matching shape, layout, channel count and voxel size
+    before any pixels are loaded and then restacked per channel index.
+    A selection yielding one member produces a still image.
+    """
+    paths = [Path(entry) if isinstance(entry, str) else entry for entry in paths]
+    plan = _prepare_sequence_import_plan(paths, stack_layout)
+    if len(paths) == 1 and not plan.has_explicit_time_slice:
+        # a one-file selection without a time slice imports exactly as a
+        # single path: no selection guard, preserving exact-layout checks
+        return import_image(
+            path=plan.selected_paths[0],
+            key=key,
+            image_name=image_name,
+            semantic_type=semantic_type,
+            stack_layout=stack_layout,
+        )
+
+    missing = [entry for entry in plan.selected_paths if not entry.exists()]
+    if missing:
+        raise ValueError(
+            f"All selected files must exist, missing: {sorted(map(str, missing))}"
+        )
+    _validate_eager_sequence_members(
+        plan.selected_paths, key, plan.per_file_stack_layout
+    )
+    return _import_resolved_sequence(plan, key, image_name, semantic_type)
 
 
 def _working_set_list(working_set) -> list[WorkingSet]:
@@ -1621,10 +1940,106 @@ def _prepare_streaming_single_import(
                     f"Slicing {slicing!r} has {len(entries)} entries but the "
                     f"stack layout {resolved_layout!r} has {n_axes} axes.",
                 )
+            try:
+                validate_stack_layout_slicing(
+                    resolved_layout, slicing, reader.metadata.shape
+                )
+            except ValueError as error:
+                raise StreamingUnsupportedError(task_name, str(error)) from error
         return reader, resolved_layout, slicing
     except BaseException:
         reader.close()
         raise
+
+
+def _plan_streaming_sequence(
+    plan: _SequenceImportPlan,
+    key: str | None,
+    *,
+    task_name: str,
+) -> list[WorkingSet]:
+    """Validate only the selected sequence members metadata-only.
+
+    Unselected members are skipped before existence checks, local-path
+    validation, reader opening or any metadata access. Selected members are
+    opened for metadata, checked for matching layout, channel count, shape
+    and voxel size, and their declared working sets collected without pixel
+    reads.
+    """
+    missing = []
+    for entry in plan.selected_paths:
+        validate_local_streaming_path(entry, task_name)
+        if not entry.exists():
+            missing.append(entry)
+    if missing:
+        raise StreamingUnsupportedError(
+            task_name,
+            f"All selected files must exist, missing: {sorted(map(str, missing))}",
+        )
+
+    members = []
+    working_sets: list[WorkingSet] = []
+    for entry in plan.selected_paths:
+        entry_path = Path(entry)
+        try:
+            reader, resolved_layout, slicing = _prepare_streaming_single_import(
+                entry_path,
+                key,
+                plan.per_file_stack_layout,
+                task_name=task_name,
+            )
+        except StreamingUnsupportedError as error:
+            raise StreamingUnsupportedError(
+                task_name,
+                f"selected sequence member '{entry_path}': {error.reason}",
+            ) from error
+        try:
+            working_sets.extend(_working_set_list(reader.working_set()))
+            members.append(
+                (
+                    entry_path,
+                    reader.metadata,
+                    resolved_layout,
+                    _normalize_layout_metadata(reader.metadata.axis_order),
+                    slicing,
+                )
+            )
+        finally:
+            reader.close()
+
+    requested_layout = _requested_sequence_layout(plan.per_file_stack_layout)
+    if requested_layout is not None:
+        for entry_path, _metadata, _layout, recorded_layout, _slicing in members:
+            if recorded_layout is not None and recorded_layout != requested_layout:
+                raise StreamingUnsupportedError(
+                    task_name,
+                    f"selected sequence member '{entry_path}' differs in layout: "
+                    f"recorded layout {recorded_layout!r} does not match "
+                    f"requested layout {requested_layout!r}",
+                )
+
+    first_path, first_metadata, first_layout, _recorded, _ = members[0]
+    first_channel_count = _layout_channel_count(first_metadata.shape, first_layout)
+    for entry_path, metadata, layout, _recorded, _ in members[1:]:
+        fields = [
+            ("layout", first_layout, layout),
+            (
+                "channel count",
+                first_channel_count,
+                _layout_channel_count(metadata.shape, layout),
+            ),
+            ("shape", first_metadata.shape, metadata.shape),
+            ("voxel_size", first_metadata.voxel_size, metadata.voxel_size),
+        ]
+        for field, expected, actual in fields:
+            if actual != expected:
+                raise StreamingUnsupportedError(
+                    task_name,
+                    f"selected sequence member '{entry_path}' differs in "
+                    f"{field}: got {actual!r}, expected {expected!r} from "
+                    f"'{first_path}'",
+                )
+    return working_sets
 
 
 def plan_streaming_import(
@@ -1638,78 +2053,37 @@ def plan_streaming_import(
 
     This is the shared dispatch capability check for ``import_image_task`` and
     the matching metadata-only planning helper for direct streaming imports.
-    It opens readers for their metadata, resolves axes/layouts, checks storage
-    layout/filter/chunk admission, and validates selected sequence members
-    before any pixel is read.
+    It opens readers for their metadata, resolves axes/layouts and validates
+    selections against metadata before any pixel is read, checks storage
+    layout/filter/chunk admission, and validates every selected sequence
+    member (skipping unselected members entirely).
     """
     if isinstance(input_path, (str, Path)):
         validate_local_streaming_path(input_path, task_name)
     if isinstance(input_path, str):
         input_path = Path(input_path)
     if not isinstance(input_path, Path):
-        paths = list(input_path)
+        paths = [
+            Path(entry) if isinstance(entry, str) else entry for entry in input_path
+        ]
         if not paths:
             raise StreamingUnsupportedError(
                 task_name,
                 "Importing a time series needs at least one file, got an "
                 "empty selection",
             )
-        if len(paths) == 1:
-            return plan_streaming_import(
-                paths[0], key=key, stack_layout=stack_layout, task_name=task_name
-            )
         try:
-            per_file_layout = _strip_stacked_time_axis(stack_layout)
+            plan = _prepare_sequence_import_plan(paths, stack_layout)
         except ValueError as error:
             raise StreamingUnsupportedError(task_name, str(error)) from error
-
-        members = []
-        working_sets: list[WorkingSet] = []
-        for entry in paths:
-            validate_local_streaming_path(entry, task_name)
-            entry_path = Path(entry) if isinstance(entry, str) else entry
-            if not entry_path.exists():
-                raise StreamingUnsupportedError(
-                    task_name,
-                    f"All selected files must exist, missing: {entry_path}",
-                )
-            reader, resolved_layout, slicing = _prepare_streaming_single_import(
-                entry_path,
-                key,
-                per_file_layout,
+        if len(paths) == 1 and not plan.has_explicit_time_slice:
+            return plan_streaming_import(
+                plan.selected_paths[0],
+                key=key,
+                stack_layout=stack_layout,
                 task_name=task_name,
             )
-            try:
-                working_sets.extend(_working_set_list(reader.working_set()))
-                members.append((entry_path, reader.metadata, resolved_layout, slicing))
-            finally:
-                reader.close()
-
-        first_path, first_metadata, first_layout, _ = members[0]
-        for entry_path, metadata, layout, _ in members[1:]:
-            fields = [
-                ("shape", first_metadata.shape, metadata.shape),
-                ("layout", first_layout, layout),
-                (
-                    "channel count",
-                    _layout_channel_count(first_metadata.shape, first_layout),
-                    _layout_channel_count(metadata.shape, layout),
-                ),
-                (
-                    "voxel_size",
-                    first_metadata.voxel_size,
-                    metadata.voxel_size,
-                ),
-            ]
-            for field, expected, actual in fields:
-                if actual != expected:
-                    raise StreamingUnsupportedError(
-                        task_name,
-                        f"selected sequence member '{entry_path}' differs in "
-                        f"{field}: got {actual!r}, expected {expected!r} from "
-                        f"'{first_path}'",
-                    )
-        return working_sets
+        return _plan_streaming_sequence(plan, key, task_name=task_name)
 
     reader, _resolved_layout, _slicing = _prepare_streaming_single_import(
         input_path, key, stack_layout, task_name=task_name
@@ -1731,27 +2105,31 @@ def _import_streaming_sequence(
 ) -> PanSegImage | list[PanSegImage]:
     """Streaming multi-file import through shared metadata validation.
 
-    Direct streaming imports of a path selection validate and plan through the
-    same metadata-only helper used by task dispatch before loading any member,
-    so mismatched members and empty selections are refused before pixel reads.
-    The lazy per-file images then go through the existing sequence stacking
-    path.
+    The layout's time selection resolves the selected members from their
+    natural filename order before any member is touched, so unselected
+    members are skipped entirely. Direct streaming imports validate and plan
+    only selected members through the same metadata-only helper used by task
+    dispatch before loading any member, then import and stack the selected
+    members lazily.
     """
-    paths = list(paths)
-    for entry in paths:
-        validate_local_streaming_path(entry, task_name)
     paths = [Path(entry) if isinstance(entry, str) else entry for entry in paths]
-    working_sets = plan_streaming_import(
-        paths, key=key, stack_layout=stack_layout, task_name=task_name
-    )
+    try:
+        plan = _prepare_sequence_import_plan(paths, stack_layout)
+    except ValueError as error:
+        raise StreamingUnsupportedError(task_name, str(error)) from error
+    if len(paths) == 1 and not plan.has_explicit_time_slice:
+        validate_local_streaming_path(plan.selected_paths[0], task_name)
+        return _import_streaming_single(
+            plan.selected_paths[0],
+            key=key,
+            image_name=image_name,
+            semantic_type=semantic_type,
+            stack_layout=stack_layout,
+            task_name=task_name,
+        )
+    working_sets = _plan_streaming_sequence(plan, key, task_name=task_name)
     check_working_set(task_name, working_sets)
-    return _import_image_sequence(
-        paths,
-        key=key,
-        image_name=image_name,
-        semantic_type=semantic_type,
-        stack_layout=stack_layout,
-    )
+    return _import_resolved_sequence(plan, key, image_name, semantic_type)
 
 
 def _import_streaming_single(
@@ -1853,7 +2231,18 @@ def import_image(
             task_name="import_image",
         )
 
-    stack_layout, slicing = split_stack_layout(stack_layout.upper())
+    layout_spec = stack_layout.upper()
+    stack_layout, slicing = split_stack_layout(layout_spec)
+    if slicing is not None:
+        ext = path.suffix.lower()
+        known_metadata_format = ext in (
+            H5_EXTENSIONS + TIFF_EXTENSIONS + ZARR_EXTENSIONS + PIL_EXTENSIONS
+        )
+        if known_metadata_format:
+            # Reject invalid/out-of-range selections from metadata before the
+            # eager load path reads pixels; keep the full spec (with its slice)
+            # so bounds and emptiness are validated too.
+            _read_eager_member_metadata(path, key, layout_spec)
     is_tiff = path.suffix.lower() in TIFF_EXTENSIONS
     if is_tiff:
         # Multi-file OME-TIFF (UUID/FileName chain) is rejected at import.

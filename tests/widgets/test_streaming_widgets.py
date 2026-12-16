@@ -1,3 +1,4 @@
+import h5py
 import numpy as np
 import pytest
 from napari.utils.notifications import (
@@ -119,6 +120,31 @@ def test_output_export_streaming_refusal_is_presented_without_writing(
     assert error.task_name == "export_image_task"
     assert error.reason
     assert list(tmp_path.iterdir()) == []
+
+
+def test_output_export_hdf5_streaming_success_writes_fresh_file(
+    output_tab, napari_raw, tmp_path
+):
+    output_tab.widget_export_image.n_channels.value = 1
+
+    with streaming_mode(True):
+        output_tab.widget_export_image(
+            image=napari_raw,
+            directory=tmp_path,
+            name_pattern="gui_out",
+            export_format="h5",
+            key="raw",
+            scale_to_origin=False,
+            data_type="uint16",
+        )
+
+    output_path = tmp_path / "gui_out.h5"
+    assert output_path.exists()
+    with h5py.File(output_path, "r") as h5_file:
+        dataset = h5_file["raw"]
+        assert dataset.shape == napari_raw.data.shape
+        assert dataset.chunks is not None
+        assert dataset.attrs["axis_order"] == "ZYX"
 
 
 def test_output_merge_streaming_refusal_is_presented(

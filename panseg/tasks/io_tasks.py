@@ -79,8 +79,10 @@ def import_image_task(
         semantic_type (str): semantic type of the image (raw, segmentation, prediction)
         stack_layout (str): stack layout of the image
             (any of the letters tczyx), optionally followed by a slice to
-            truncate before importing, e.g. "TYXC[:3,:,:,:]"
-            Multi-file imports can not be sliced.
+            truncate before importing, e.g. "TYXC[:3,:,:,:]".
+            For multi-file imports a time-axis slice selects members from the
+            natural filename order before any file is opened, and spatial
+            slices apply to every selected member.
         image_name (str): name of the image, if None the name will be the
             same as the file name.
         key (str | None): key for the image (used only for h5 and zarr formats)

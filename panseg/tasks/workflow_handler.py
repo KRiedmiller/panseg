@@ -901,6 +901,14 @@ def _timepoint_map_streaming(
     checked through the task's declared streaming capability immediately
     before the body runs, and the frame result is published incrementally
     into the lazy output accumulator then released.
+
+    Metadata-only frame bodies (for example property or metadata edits that
+    return a derived lazy view) never split or compute pixel data: timepoints
+    are non-computing views, every body receives lazy data, and no source
+    pixel read or progress happens while the result graph is built. Such
+    tasks still run one metadata-only body per admitted timepoint and add no
+    stacked pixel graph beyond their lazy pieces; a dedicated metadata-only
+    pass that skips per-frame bodies entirely is deferred to ticket 24.
     """
     capability = workflow_handler.func_registry.get_streaming_capability(task_name)
 
@@ -982,6 +990,12 @@ def timepoint_map(
     - Timepoints are locals of the wrapper: they never enter var_space or
       the DAG node, which records the timeseries in and the restacked
       timeseries out with the same parameters as a still-image call.
+    - In streaming mode the bounded timepoint executor is used and
+      ``split_timepoints`` is never called: inputs are paired and sliced as
+      non-computing lazy views, metadata-only task bodies do not split or
+      compute pixel data (zero pixel reads and zero progress while the output
+      graph is constructed), and frame contexts inherit streaming mode so
+      working-set rechecks stay active inside frame bodies.
 
     Args:
         func (Callable): The task function wrapped by this decorator.

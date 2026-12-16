@@ -25,7 +25,6 @@ from panseg.core.image import (
 )
 from panseg.core.streaming import StreamingUnsupportedError, streaming_mode
 from panseg.headless.headless import run_headless_workflow
-from panseg.io.tiff import create_tiff
 from panseg.io.voxelsize import VoxelSize
 from panseg.tasks.io_tasks import export_image_task, import_image_task
 from panseg.tasks.workflow_handler import workflow_handler
@@ -519,12 +518,10 @@ def test_streaming_sequence_selected_member_validation_before_reads(
 ):
     if case == "channel count":
         first_data = np.zeros((2, 4, 6), dtype=np.uint16)
-        first_layout = "CYX"
         first_axis_order = "CYX"
         second_axis_order = "CYX"
     else:
         first_data = np.zeros((4, 6), dtype=np.uint16)
-        first_layout = "YX"
         first_axis_order = "YX"
         second_axis_order = second_layout
     first = _write_h5(
@@ -579,6 +576,90 @@ def test_streaming_sequence_out_of_range_selection_pre_read(tmp_path, h5_read_sp
                 semantic_type="segmentation",
                 stack_layout="TYX[1:1,:,:]",
             )
+    assert h5_read_spy == []
+
+
+@pytest.mark.parametrize(
+    "stack_layout",
+    [
+        "TYX[0:4,:,:]",
+        "TYX[3,:,:]",
+        "TYX[:,:,0:7]",
+        "TYX[1:1,:,:]",
+    ],
+)
+def test_eager_single_dataset_invalid_slice_prevalidated_metadata_only(
+    tmp_path, monkeypatch, stack_layout
+):
+    load_calls = []
+
+    def spy_load(path, key=None):
+        load_calls.append(path)
+        raise AssertionError("pixel load must not be reached for invalid slices")
+
+    monkeypatch.setattr(image_module, "smart_load_with_vs", spy_load)
+    path = _write_h5(
+        tmp_path / "series.h5",
+        np.zeros((3, 4, 6), dtype=np.uint16),
+        axis_order="TYX",
+    )
+    with pytest.raises(ValueError, match="out of range|selects no elements"):
+        import_image(
+            path=path,
+            key="raw",
+            image_name="series",
+            semantic_type="segmentation",
+            stack_layout=stack_layout,
+        )
+    assert load_calls == []
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_sequence_recorded_layout_mismatch_with_explicit_layout_prevalidated(
+    tmp_path, monkeypatch, h5_read_spy, streaming
+):
+    load_calls = []
+
+    def spy_load(path, key=None):
+        load_calls.append(path)
+        raise AssertionError("pixel load must not be reached for layout mismatch")
+
+    monkeypatch.setattr(image_module, "smart_load_with_vs", spy_load)
+    first = _write_h5(
+        tmp_path / "a1.h5",
+        np.zeros((4, 6), dtype=np.uint16),
+        axis_order="YX",
+    )
+    second = _write_h5(
+        tmp_path / "bad_member.h5",
+        np.zeros((4, 6), dtype=np.uint16),
+        axis_order="XY",
+    )
+    if streaming:
+        with streaming_mode(True):
+            with pytest.raises(StreamingUnsupportedError) as exc_info:
+                import_image(
+                    path=[first, second],
+                    key="raw",
+                    image_name="sequence",
+                    semantic_type="segmentation",
+                    stack_layout="TYX",
+                )
+            assert exc_info.value.task_name == "import_image"
+            message = exc_info.value.reason
+    else:
+        with pytest.raises(ValueError) as exc_info:
+            import_image(
+                path=[first, second],
+                key="raw",
+                image_name="sequence",
+                semantic_type="segmentation",
+                stack_layout="TYX",
+            )
+        message = str(exc_info.value)
+    assert "bad_member.h5" in message
+    assert "layout" in message
+    assert load_calls == []
     assert h5_read_spy == []
 
 

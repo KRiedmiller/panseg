@@ -32,7 +32,9 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from panseg.core.image import PanSegImage
@@ -245,6 +247,15 @@ class BoundedTimepointExecutor:
         results discarded and the exception propagates; on a result matched by
         ``failure_result`` the same cleanup happens, the failure result is
         returned in ``stopped_result`` and later frames are never admitted.
+
+        Frame bodies run on worker threads with a per-submission copy of the
+        caller's context, so context variables such as streaming mode are
+        visible and working-set rechecks inside a frame behave as at dispatch.
+
+        ``failure_result`` classifies a frame result as a failure. It defaults
+        to :func:`_is_task_message`; passing ``None`` selects that same default
+        rather than disabling failure-result detection. Pass a predicate that
+        always returns ``False`` to disable it explicitly.
         """
         plan = self.plan(kwargs, broadcast=broadcast)
         outcome = TimepointExecutionResult(
@@ -267,7 +278,11 @@ class BoundedTimepointExecutor:
                 if self.admission_check is not None:
                     # Admission always happens before this frame body can read.
                     self.admission_check(index, frame_kwargs)
-                future = pool.submit(frame_fn, **frame_kwargs)
+                # ThreadPoolExecutor workers start with a fresh context; copy
+                # the submitting context so context variables (notably
+                # streaming mode for working-set rechecks) reach frame bodies.
+                context = copy_context()
+                future = pool.submit(context.run, partial(frame_fn, **frame_kwargs))
                 pending.append((index, future))
                 next_index += 1
 
@@ -297,6 +312,7 @@ class BoundedTimepointExecutor:
                     outcome.stopped_result = result
                     drain_pending(pool)
                     return outcome
+                released = False
                 try:
                     if publish is not None:
                         publish(index, result)
@@ -305,13 +321,19 @@ class BoundedTimepointExecutor:
                     if collect:
                         outcome.collected.append(result)  # type: ignore[union-attr]
                     else:
+                        # Mark before invoking release: a release callback that
+                        # raises was still attempted and must not be retried by
+                        # the error path below.
+                        released = True
                         self._discard(result)
                     if tracker is not None:
                         tracker.progress += 1
                     if progress is not None:
                         progress(index)
                 except BaseException:
-                    self._discard_safely(result)
+                    if not released:
+                        released = True
+                        self._discard_safely(result)
                     raise
                 finally:
                     result = None
@@ -353,7 +375,12 @@ def run_bounded_timepoints(
     tracker: Any | None = None,
     failure_result: Callable[[Any], bool] | None = _is_task_message,
 ) -> TimepointExecutionResult:
-    """Convenience wrapper creating and running a bounded timepoint executor."""
+    """Convenience wrapper creating and running a bounded timepoint executor.
+
+    ``failure_result`` has the same semantics as in
+    :meth:`BoundedTimepointExecutor.run`: the default and ``None`` both use the
+    ``Task_message`` classifier; pass ``lambda result: False`` to disable it.
+    """
     executor = BoundedTimepointExecutor(
         task_name,
         max_in_flight=max_in_flight,

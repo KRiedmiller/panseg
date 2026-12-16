@@ -1459,11 +1459,25 @@ def _strip_stacked_time_axis(stack_layout: str) -> str:
     return plan.per_file_stack_layout
 
 
+def _normalize_layout_metadata(layout: str | None) -> str | None:
+    """Normalize a recorded or requested layout to comparable axis letters."""
+    if layout is None:
+        return None
+    normalized = str(layout).strip().replace("-", "").upper()
+    return normalized or None
+
+
+def _requested_sequence_layout(per_file_stack_layout: str) -> str | None:
+    letters, _slicing = split_stack_layout(per_file_stack_layout.upper())
+    return _normalize_layout_metadata(letters)
+
+
 @dataclass(frozen=True)
 class _SequenceMemberMetadata:
     path: Path
     shape: tuple[int, ...]
     layout: str
+    recorded_layout: str | None
     voxel_size: VoxelSize
     channel_count: int
 
@@ -1533,6 +1547,7 @@ def _read_eager_member_metadata(
         path=path,
         shape=shape,
         layout=layout,
+        recorded_layout=_normalize_layout_metadata(axis_order),
         voxel_size=voxel_size,
         channel_count=_layout_channel_count(shape, layout),
     )
@@ -1584,6 +1599,18 @@ def _validate_eager_sequence_members(
         _read_eager_member_metadata(path, key, per_file_stack_layout)
         for path in selected_paths
     ]
+    requested_layout = _requested_sequence_layout(per_file_stack_layout)
+    if requested_layout is not None:
+        for member in members:
+            if (
+                member.recorded_layout is not None
+                and member.recorded_layout != requested_layout
+            ):
+                raise ValueError(
+                    f"selected sequence member '{member.path}' differs in layout: "
+                    f"recorded layout {member.recorded_layout!r} does not match "
+                    f"requested layout {requested_layout!r}"
+                )
     first = members[0]
     for member in members[1:]:
         mismatch = _sequence_member_mismatch(first, member)
@@ -1968,13 +1995,32 @@ def _plan_streaming_sequence(
             ) from error
         try:
             working_sets.extend(_working_set_list(reader.working_set()))
-            members.append((entry_path, reader.metadata, resolved_layout, slicing))
+            members.append(
+                (
+                    entry_path,
+                    reader.metadata,
+                    resolved_layout,
+                    _normalize_layout_metadata(reader.metadata.axis_order),
+                    slicing,
+                )
+            )
         finally:
             reader.close()
 
-    first_path, first_metadata, first_layout, _ = members[0]
+    requested_layout = _requested_sequence_layout(plan.per_file_stack_layout)
+    if requested_layout is not None:
+        for entry_path, _metadata, _layout, recorded_layout, _slicing in members:
+            if recorded_layout is not None and recorded_layout != requested_layout:
+                raise StreamingUnsupportedError(
+                    task_name,
+                    f"selected sequence member '{entry_path}' differs in layout: "
+                    f"recorded layout {recorded_layout!r} does not match "
+                    f"requested layout {requested_layout!r}",
+                )
+
+    first_path, first_metadata, first_layout, _recorded, _ = members[0]
     first_channel_count = _layout_channel_count(first_metadata.shape, first_layout)
-    for entry_path, metadata, layout, _ in members[1:]:
+    for entry_path, metadata, layout, _recorded, _ in members[1:]:
         fields = [
             ("layout", first_layout, layout),
             (
@@ -2185,7 +2231,8 @@ def import_image(
             task_name="import_image",
         )
 
-    stack_layout, slicing = split_stack_layout(stack_layout.upper())
+    layout_spec = stack_layout.upper()
+    stack_layout, slicing = split_stack_layout(layout_spec)
     if slicing is not None:
         ext = path.suffix.lower()
         known_metadata_format = ext in (
@@ -2193,8 +2240,9 @@ def import_image(
         )
         if known_metadata_format:
             # Reject invalid/out-of-range selections from metadata before the
-            # eager load path reads pixels.
-            _read_eager_member_metadata(path, key, stack_layout)
+            # eager load path reads pixels; keep the full spec (with its slice)
+            # so bounds and emptiness are validated too.
+            _read_eager_member_metadata(path, key, layout_spec)
     is_tiff = path.suffix.lower() in TIFF_EXTENSIONS
     if is_tiff:
         # Multi-file OME-TIFF (UUID/FileName chain) is rejected at import.

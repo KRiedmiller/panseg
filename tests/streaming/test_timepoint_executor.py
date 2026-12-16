@@ -23,6 +23,8 @@ from panseg.core.streaming import (
     StreamingCapability,
     StreamingUnsupportedError,
     WorkingSet,
+    check_working_set,
+    is_streaming,
     streaming_mode,
 )
 from panseg.core.timepoint_executor import (
@@ -223,6 +225,55 @@ def test_executor_admission_check_runs_before_frame_read_and_stops_refusal():
     for request in source.requests:
         start, stop, _step = request[0].indices(image.shape[0])
         assert (start, stop) == (0, 1)
+
+
+def test_executor_propagates_streaming_context_into_frame_bodies_and_rechecks(
+    monkeypatch,
+):
+    image, source = _make_lazy_image(
+        np.zeros((2, 2, 4, 4), dtype=np.float32),
+        layout="TZYX",
+        chunks=(1, 1, 2, 2),
+        t_spacing=1.0,
+    )
+    admission_modes = []
+    frame_modes = []
+
+    def admission(index, frame_kwargs):
+        admission_modes.append(is_streaming())
+
+    def frame_fn(**frame_kwargs):
+        frame_modes.append(is_streaming())
+        # A metadata-only working-set recheck is only active in streaming mode.
+        check_working_set("context_probe", WorkingSet(task_scratch=1))
+        return _FrameResult(_frame_index(frame_kwargs["image"]))
+
+    with streaming_mode(True):
+        outcome = BoundedTimepointExecutor(
+            "context_probe",
+            max_in_flight=2,
+            admission_check=admission,
+        ).run(frame_fn, {"image": image})
+    assert outcome.completed == 2
+    assert admission_modes == [True, True]
+    assert frame_modes == [True, True]
+    assert source.request_count == 0
+
+    # With streaming mode propagated to the worker, an over-budget check in
+    # the frame body is enforced instead of silently no-oping in eager mode.
+    monkeypatch.setenv("PANSEG_STREAMING_BUDGET_BYTES", "4")
+    rejected_modes = []
+
+    def recheck_fn(**frame_kwargs):
+        rejected_modes.append(is_streaming())
+        check_working_set("context_probe", WorkingSet(task_scratch=5))
+        return _FrameResult(_frame_index(frame_kwargs["image"]))
+
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            BoundedTimepointExecutor("context_probe").run(recheck_fn, {"image": image})
+    assert exc_info.value.task_name == "context_probe"
+    assert rejected_modes == [True]
 
 
 def test_executor_pairs_timepoints_by_index_and_broadcasts_still_inputs():
@@ -603,6 +654,74 @@ def test_executor_task_message_result_stops_and_returns_stopped_result():
     assert tracker.progress == 1
 
 
+def test_executor_releases_at_most_once_when_progress_fails():
+    image, _source = _make_lazy_image(
+        np.zeros((2, 2, 4, 4), dtype=np.float32),
+        layout="TZYX",
+        chunks=(1, 1, 2, 2),
+        t_spacing=1.0,
+    )
+    released = []
+
+    class FailingProgressTracker:
+        total = 0
+
+        def __init__(self):
+            self._progress = 0
+
+        @property
+        def progress(self):
+            return self._progress
+
+        @progress.setter
+        def progress(self, value):
+            raise RuntimeError("progress failed")
+
+    def frame_fn(**frame_kwargs):
+        return _FrameResult(_frame_index(frame_kwargs["image"]))
+
+    executor = BoundedTimepointExecutor(
+        "progress_failure_probe",
+        release=lambda result: released.append(result.index),
+    )
+    with pytest.raises(RuntimeError, match="progress failed"):
+        executor.run(
+            frame_fn,
+            {"image": image},
+            tracker=FailingProgressTracker(),
+        )
+    # The result was released once before tracker.progress raised; the error
+    # cleanup must not release it a second time.
+    assert released == [0]
+
+
+def test_executor_releases_at_most_once_when_release_fails():
+    image, _source = _make_lazy_image(
+        np.zeros((2, 2, 4, 4), dtype=np.float32),
+        layout="TZYX",
+        chunks=(1, 1, 2, 2),
+        t_spacing=1.0,
+    )
+    release_calls = []
+
+    def failing_release(result):
+        release_calls.append(result.index)
+        raise RuntimeError("release failed")
+
+    def frame_fn(**frame_kwargs):
+        return _FrameResult(_frame_index(frame_kwargs["image"]))
+
+    executor = BoundedTimepointExecutor(
+        "release_failure_probe",
+        release=failing_release,
+    )
+    with pytest.raises(RuntimeError, match="release failed"):
+        executor.run(frame_fn, {"image": image})
+    # A release callback that raised was still attempted once; the competing
+    # error path must not call it again.
+    assert release_calls == [0]
+
+
 def test_executor_progress_reports_completed_frames_and_graph_planning_is_zero():
     image, source = _make_lazy_image(
         np.zeros((3, 2, 4, 4), dtype=np.float32),
@@ -779,7 +898,11 @@ def test_task_level_metadata_only_streaming_does_not_split_or_read(
     def fail_split(*args, **kwargs):
         raise AssertionError("metadata-only streaming must not split timepoints")
 
+    def fail_materialize(*args, **kwargs):
+        raise AssertionError("metadata-only streaming must not materialize pixels")
+
     monkeypatch.setattr(PanSegImage, "split_timepoints", fail_split)
+    monkeypatch.setattr(PanSegImage, "materialize_data", fail_materialize)
     tracker = _Tracker()
     with streaming_mode(True):
         result = streaming_metadata_only_task(image=image, _tracker=tracker)

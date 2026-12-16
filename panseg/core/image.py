@@ -16,6 +16,7 @@ from napari.types import LayerDataTuple
 from pydantic import BaseModel, model_validator
 
 import panseg.functionals.dataprocessing as dp
+from panseg.core.runtime_resources import RuntimeResources, runtime_resources_for
 from panseg.core.streaming import (
     StreamingUnsupportedError,
     WorkingSet,
@@ -380,6 +381,10 @@ class PanSegImage:
 
         self._check_labels_have_no_channels()
         self._id = uuid4()
+        # Runtime-only resource leases and the declared storage decode unit
+        # stay off the serialized properties and out of task parameters.
+        self._runtime_resources = RuntimeResources()
+        self._storage_decode_bytes = 0
 
     def derive_new(self, data: ArrayLike, name: str, **kwargs) -> "PanSegImage":
         """
@@ -415,7 +420,10 @@ class PanSegImage:
                 )
 
         new_properties = ImageProperties(**property_dict)
-        return PanSegImage(data, new_properties)
+        derived = PanSegImage(data, new_properties)
+        derived._runtime_resources.extend(self._runtime_resources)
+        derived._storage_decode_bytes = self._storage_decode_bytes
+        return derived
 
     def set_t_spacing(self, t_spacing: float | None, t_unit: str = "s") -> None:
         """Replace the time spacing of this image, in place.
@@ -505,6 +513,14 @@ class PanSegImage:
 
         ps_image = cls(layer.data, properties)  # type: ignore
         ps_image._id = id
+        layer_resources = runtime_resources_for(layer)
+        if layer_resources is not None:
+            ps_image._runtime_resources.extend(layer_resources)
+        storage_decode_bytes = getattr(layer, "_panseg_storage_decode_bytes", 0)
+        try:
+            ps_image._storage_decode_bytes = int(storage_decode_bytes or 0)
+        except (TypeError, ValueError):
+            ps_image._storage_decode_bytes = 0
         return ps_image
 
     def split_channels(self) -> list["PanSegImage"]:
@@ -605,7 +621,13 @@ class PanSegImage:
 
         stack_axis = 1 if self.is_timeseries else 0
         data = _stack_arrays([im.lazy_data for im in images], axis=stack_axis)
-        return PanSegImage(data, new_props)
+        merged = PanSegImage(data, new_props)
+        merged._runtime_resources.extend(self._runtime_resources)
+        merged._runtime_resources.extend(image._runtime_resources)
+        merged._storage_decode_bytes = max(
+            self._storage_decode_bytes, image._storage_decode_bytes
+        )
+        return merged
 
     def to_napari_layer_tuple(self) -> LayerDataTuple:
         """
@@ -973,6 +995,28 @@ class PanSegImage:
         return _is_lazy_array(self._data)
 
     @property
+    def runtime_resources(self) -> RuntimeResources:
+        """Runtime-only backing-resource leases carried by this image."""
+        return self._runtime_resources
+
+    @property
+    def storage_decode_bytes(self) -> int:
+        """Largest declared storage decode unit for this lazy image, in bytes."""
+        return self._storage_decode_bytes
+
+    def attach_runtime_resource(self, owner) -> None:
+        """Retain a lease on a live backing resource owner."""
+        self._runtime_resources.attach(owner)
+
+    def retain_runtime_resources(self) -> RuntimeResources:
+        """Return an independent lease collection for a dependent consumer."""
+        return self._runtime_resources.copy()
+
+    def release_runtime_resources(self) -> None:
+        """Drop this image's runtime resource leases."""
+        self._runtime_resources.release()
+
+    @property
     def properties(self) -> ImageProperties:
         """Returns the properties of the image."""
         return self._properties
@@ -1113,7 +1157,13 @@ def restack_timepoints(
         t_unit=t_unit,
     )
     data = _stack_arrays([timepoint.lazy_data for timepoint in timepoints], axis=0)
-    return PanSegImage(data, new_props)
+    restacked = PanSegImage(data, new_props)
+    for timepoint in timepoints:
+        restacked._runtime_resources.extend(timepoint._runtime_resources)
+        restacked._storage_decode_bytes = max(
+            restacked._storage_decode_bytes, timepoint._storage_decode_bytes
+        )
+    return restacked
 
 
 def _layout_tokens(stack_layout: str) -> list[tuple[str, bool]]:
@@ -2156,10 +2206,11 @@ def _import_streaming_single(
         path, key, stack_layout, task_name=task_name
     )
     try:
-        check_working_set(task_name, reader.working_set())
+        working_sets = _working_set_list(reader.working_set())
+        check_working_set(task_name, working_sets)
         metadata = reader.metadata
         data = reader.lazy_array()
-        return _import_array_to_images(
+        result = _import_array_to_images(
             data,
             voxel_size=metadata.voxel_size,
             t_spacing=metadata.t_spacing,
@@ -2170,6 +2221,11 @@ def _import_streaming_single(
             semantic_type=semantic_type,
             source_file_name=Path(path).stem,
         )
+        decode_bytes = max((unit.total_bytes for unit in working_sets), default=0)
+        results = result if isinstance(result, list) else [result]
+        for image in results:
+            image._storage_decode_bytes = max(image._storage_decode_bytes, decode_bytes)
+        return result
     finally:
         reader.close()
 

@@ -1,4 +1,5 @@
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Optional
 
@@ -14,7 +15,11 @@ from panseg.core.image import (
     resolve_export_name_pattern,
     zarr_export_target,
 )
-from panseg.core.streaming import StreamingUnsupportedError, is_streaming
+from panseg.core.streaming import (
+    StreamingUnsupportedError,
+    is_streaming,
+    streaming_mode,
+)
 from panseg.io.ome_zarr import ome_zarr_slot_occupied
 from panseg.tasks.io_tasks import export_image_task, merge_channels_task
 from panseg.tasks.workflow_handler import Task_message, workflow_handler
@@ -222,6 +227,51 @@ class Output_Tab:
             )
             return
 
+        # A guarded streaming layer always exports through the streaming path,
+        # even if the main-thread execution context has already left streaming
+        # mode.  Eager layers keep their eager export behavior unchanged.
+        from panseg.viewer_napari.streaming_display import (
+            is_guarded_streaming_layer,
+        )
+
+        selected_layers = [image]
+        if n_channels > 1:
+            selected_layers.extend(
+                selection.value
+                for selection in self.additional_layers
+                if isinstance(selection.value, Layer)
+            )
+        needs_streaming = not is_streaming() and any(
+            is_guarded_streaming_layer(layer) for layer in selected_layers
+        )
+        context = streaming_mode(True) if needs_streaming else nullcontext()
+        with context:
+            return self._do_export_image(
+                image=image,
+                directory=directory,
+                n_channels=n_channels,
+                name_pattern=name_pattern,
+                export_format=export_format,
+                key=key,
+                export_mesh=export_mesh,
+                close_mesh=close_mesh,
+                scale_to_origin=scale_to_origin,
+                data_type=data_type,
+            )
+
+    def _do_export_image(
+        self,
+        image: Layer,
+        directory: Path,
+        n_channels: int,
+        name_pattern: str,
+        export_format: str,
+        key: str,
+        export_mesh: str,
+        close_mesh: bool,
+        scale_to_origin: bool,
+        data_type: str,
+    ) -> None | bool:
         ps_image = PanSegImage.from_napari_layer(image)
 
         # merge channels if necessary

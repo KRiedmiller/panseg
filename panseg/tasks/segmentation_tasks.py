@@ -15,6 +15,10 @@ from panseg.functionals.segmentation import (
     multicut,
     mutex_ws,
 )
+from panseg.functionals.segmentation.aio_streaming import (
+    check_aio_watershed_streaming,
+    streaming_aio_watershed_gasp,
+)
 from panseg.functionals.segmentation.gasp_streaming import (
     check_clustering_segmentation_streaming,
     streaming_gasp,
@@ -206,12 +210,6 @@ def clustering_segmentation_task(
                 "clustering_segmentation_task",
                 "streaming GASP requires an over_segmentation superpixel layer",
             )
-        if post_min_size > 0:
-            raise StreamingUnsupportedError(
-                "clustering_segmentation_task",
-                "streaming GASP post_min_size filtering is deferred to ticket "
-                "33; pass post_min_size=0",
-            )
         seg = streaming_gasp(
             boundary_pmaps=image.lazy_data,
             superpixels=over_segmentation.lazy_data,
@@ -328,7 +326,12 @@ def lmc_segmentation_task(
     return ps_seg
 
 
-@task_tracker
+@task_tracker(
+    streaming=StreamingCapability(
+        axes=frozenset({"YX", "ZYX"}),
+        check=check_aio_watershed_streaming,
+    )
+)
 @timepoint_map
 def aio_watershed_task(
     image: PanSegImage,
@@ -407,6 +410,39 @@ def aio_watershed_task(
             "Stack, or 'per slice' is only for 3D images (ZYX). The stack option will be disabled."
         )
         stacked = False
+
+    if is_streaming():
+        if mode != "gasp":
+            raise StreamingUnsupportedError(
+                "aio_watershed_task",
+                f"streaming aio watershed supports only mode='gasp', got "
+                f"{mode!r}; other agglomeration modes have no bounded "
+                "streaming implementation",
+            )
+        seg = streaming_aio_watershed_gasp(
+            image.lazy_data,
+            layout=image.image_layout.spatial_axes,
+            image_dtype=image.dtype,
+            normalize_01=image.image_type != ImageType.LABEL,
+            is_nuclei_image=is_nuclei_image,
+            threshold=threshold,
+            sigma_seeds=sigma_seeds,
+            sigma_weights=sigma_weights,
+            min_size=min_size,
+            alpha=alpha,
+            pixel_pitch=pixel_pitch,
+            apply_nonmax_suppression=apply_nonmax_suppression,
+            beta=beta,
+            post_minsize=min_size,
+            task_name="aio_watershed_task",
+            streaming_enabled=True,
+            timepoint_context=current_streaming_frame_context(),
+            watershed_fn=stacked_watershed_streaming,
+            gasp_fn=streaming_gasp,
+        )
+        return image.derive_new(
+            seg, name=f"{image.name}_{mode}", semantic_type=SemanticType.SEGMENTATION
+        )
 
     if is_nuclei_image:
         boundary_pmaps = image.get_data(normalize_01=True)

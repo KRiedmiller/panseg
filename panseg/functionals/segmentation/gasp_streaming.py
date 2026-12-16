@@ -62,20 +62,24 @@ timepoint aborts only staging states registered in the same timepoint-run
 group; concurrent independent runs keep their handles and never read zeros
 from an aborted stage.
 
-Seams reserved for ticket 33 (post-minsize filtering and composite aio task):
+Post-minsize filtering and component fill:
 
 * :func:`accumulate_streaming_gasp_rag` always returns per-superpixel pixel
   counts and, with ``collect_bboxes=True``, per-superpixel half-open bounding
-  boxes (:attr:`GaspRagFeatures.bbox_lower` / ``bbox_upper``);
+  boxes (:attr:`GaspRagFeatures.bbox_lower` / ``bbox_upper``) plus the
+  background pixel bounding box;
 * :func:`build_gasp_projection_lut` and :func:`project_superpixel_plane` are
-  the shared node-label projection helpers;
-* the staging write in :func:`_solve_timepoint_task` happens before the
-  :class:`_StagingHandle` is published, leaving one place for ticket 33 to
-  zero removed clusters and run component-local/checkerboard fill in the
-  staging array;
+  the shared node-label projection helpers; clusters below the threshold are
+  zeroed during projection and post-minsize output uses ``uint32`` markers;
+* zeroed components are built as a union-find over removed final cluster IDs
+  using RAG edges with both endpoints removed; each component's pixels are the
+  union of its superpixels and its bounding box is the union of their boxes;
 * :func:`gasp_component_working_set` and
   :func:`check_gasp_component_bounding_box` check a component bounding box
-  against the shared budget before reading or allocating it.
+  against the shared budget before reading or allocating it.  A fitting box is
+  filled by seeded watershed on the box plus one-voxel halo; an oversized box
+  falls back to bounded checkerboard Z-slabs (or 2D blocks) with one-plane /
+  one-voxel halo and bounded retries before refusing.
 
 No full-volume affinity copies, eager fallback, graph spill or automatic disk
 caching of the image are used.  Task-private staging of the projected output
@@ -224,6 +228,9 @@ class GaspRagFeatures:
     shape: tuple[int, ...]
     bbox_lower: np.ndarray | None = None
     bbox_upper: np.ndarray | None = None
+    background_bbox_lower: np.ndarray | None = None
+    background_bbox_upper: np.ndarray | None = None
+    background_adjacent_nodes: np.ndarray | None = None
 
 
 def gasp_graph_working_set(
@@ -321,6 +328,125 @@ def check_gasp_component_bounding_box(
                 context="before reading or allocating GASP component bounding box",
             )
     return working_set
+
+
+_GASP_CHECKERBOARD_RETRY_SLACK = 1
+
+
+@dataclass(frozen=True)
+class _GaspZeroComponent:
+    """One zeroed GASP component and its spatial bounding box."""
+
+    component_id: int
+    bbox_lower: tuple[int, ...]
+    bbox_upper: tuple[int, ...]
+    cluster_indices: tuple[int, ...]
+    include_background: bool = False
+
+
+def _cluster_sizes_and_removed(
+    lut: np.ndarray,
+    features: GaspRagFeatures,
+    post_minsize: int,
+    *,
+    task_name: str,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Derive cluster pixel sizes from superpixel counts and mark removals.
+
+    Returns ``(unique_clusters, cluster_sizes, present_indices,
+    present_cluster_indices, node_cluster_index, removed_mask)``.  Label ``0``
+    is always treated as an unseeded marker after size filtering, matching the
+    seeded watershed's marker semantics in the eager path.
+    """
+    present_mask = features.pixel_counts > 0
+    present_indices = np.flatnonzero(present_mask)
+    if present_indices.size == 0:
+        raise StreamingUnsupportedError(
+            task_name,
+            "streaming GASP has no superpixel pixels to size-filter",
+        )
+    present_labels = np.asarray(lut[present_indices], dtype=np.int64)
+    unique_clusters, present_cluster_indices = np.unique(
+        present_labels, return_inverse=True
+    )
+    cluster_sizes = np.zeros(unique_clusters.size, dtype=np.int64)
+    np.add.at(
+        cluster_sizes,
+        present_cluster_indices,
+        features.pixel_counts[present_indices].astype(np.int64, copy=False),
+    )
+    removed_mask = (cluster_sizes < int(post_minsize)) | (unique_clusters == 0)
+    node_cluster_index = np.full(features.node_range, -1, dtype=np.int64)
+    node_cluster_index[present_indices] = present_cluster_indices
+    return (
+        unique_clusters,
+        cluster_sizes,
+        present_indices,
+        present_cluster_indices,
+        node_cluster_index,
+        removed_mask,
+    )
+
+
+def _build_gasp_projection_lut(
+    node_labels: np.ndarray,
+    features: GaspRagFeatures,
+    post_minsize: int = 0,
+    *,
+    task_name: str = "clustering_segmentation_task",
+) -> tuple[np.ndarray, int | None]:
+    labels = np.asarray(node_labels)
+    node_range = features.node_range
+    if labels.shape[0] != node_range:
+        raise ValueError(
+            f"node labels length {labels.shape[0]} does not match node range "
+            f"{node_range}"
+        )
+    lut = labels.astype(np.int64, copy=True)
+    background_value: int | None = None
+    if features.has_background_label:
+        present = features.pixel_counts > 0
+        if np.any(present):
+            present_labels = lut[present]
+            zero_present = bool(np.any(present_labels == 0))
+            max_present_label = int(np.max(present_labels))
+        else:  # pragma: no cover - pass 0 refuses background-only labels
+            zero_present = False
+            max_present_label = int(np.max(lut)) if lut.size else 0
+        if zero_present:
+            remapped = max_present_label + 1
+            warnings.warn(f"Zero segment remapped to {remapped} in final segmentation")
+            lut = np.where(lut == 0, remapped, lut).astype(np.int64, copy=False)
+        background_value = 0
+    if post_minsize > 0:
+        (
+            unique_clusters,
+            _cluster_sizes,
+            _present_indices,
+            _present_cluster_indices,
+            _node_cluster_index,
+            removed_mask,
+        ) = _cluster_sizes_and_removed(lut, features, post_minsize, task_name=task_name)
+        if not np.any(~removed_mask):
+            raise StreamingUnsupportedError(
+                task_name,
+                f"no GASP cluster survives post_minsize={int(post_minsize)}; "
+                "streaming GASP does not reproduce eager's unseeded minima "
+                "fallback",
+            )
+        removed_labels = unique_clusters[removed_mask]
+        if removed_labels.size:
+            removed_nodes = np.isin(lut, removed_labels)
+            lut = lut.copy()
+            lut[removed_nodes] = 0
+    return lut, background_value
 
 
 def _reader_identity(func: Any) -> tuple[Any, Any]:
@@ -851,6 +977,7 @@ def _accumulate_edge_segment(
     node_range: int,
     node_working_set_bytes: int = 0,
     decoded_source_bytes: int = 0,
+    background_adjacent: np.ndarray | None = None,
 ) -> None:
     """Deduplicate one plane/interface's edges and merge into the graph."""
     ua = np.asarray(ua)
@@ -860,6 +987,21 @@ def _accumulate_edge_segment(
     values = np.asarray(values)
     if values.shape != ua.shape:
         raise ValueError("affinity values and edge labels must have the same shape")
+    if background_adjacent is not None:
+        u_background = ua < 0
+        v_background = va < 0
+        touches_background = np.concatenate(
+            [
+                va[u_background & (va >= 0)],
+                ua[v_background & (ua >= 0)],
+            ]
+        )
+        if touches_background.size:
+            touches_background = touches_background[
+                (touches_background >= 0) & (touches_background < node_range)
+            ]
+            if touches_background.size:
+                background_adjacent[touches_background.astype(np.intp)] = True
     mask = (ua >= 0) & (va >= 0) & (ua != va)
     if not np.any(mask):
         return
@@ -1080,7 +1222,11 @@ def _accumulate_from_sources(
     pixel_counts = np.zeros(node_range, dtype=np.int64)
     bbox_lower = None
     bbox_upper = None
+    background_bbox_lower = None
+    background_bbox_upper = None
+    background_adjacent_nodes = None
     if collect_bboxes:
+        background_adjacent_nodes = np.zeros(node_range, dtype=bool)
         spatial_ndim = 3 if superpixels_source.ndim == 3 else 2
         initial_lower = (
             np.array([z_count, plane_shape[0], plane_shape[1]], dtype=np.int64)
@@ -1089,6 +1235,8 @@ def _accumulate_from_sources(
         )
         bbox_lower = np.broadcast_to(initial_lower, (node_range, spatial_ndim)).copy()
         bbox_upper = np.zeros((node_range, spatial_ndim), dtype=np.int64)
+        background_bbox_lower = initial_lower.copy()
+        background_bbox_upper = np.zeros(spatial_ndim, dtype=np.int64)
 
     edge_sums: dict[int, float] = {}
     edge_counts: dict[int, int] = {}
@@ -1141,6 +1289,34 @@ def _accumulate_from_sources(
                     bbox_upper=bbox_upper,
                     spatial_ndim=spatial_ndim,
                 )
+                if (
+                    signed
+                    and background_bbox_lower is not None
+                    and background_bbox_upper is not None
+                ):
+                    negative = superpixels_plane < 0
+                    if np.any(negative):
+                        ys, xs = np.nonzero(negative)
+                        y_min = int(ys.min())
+                        y_max = int(ys.max()) + 1
+                        x_min = int(xs.min())
+                        x_max = int(xs.max()) + 1
+                        if spatial_ndim == 3:
+                            plane_lower = np.array(
+                                [z_index, y_min, x_min], dtype=np.int64
+                            )
+                            plane_upper = np.array(
+                                [z_index + 1, y_max, x_max], dtype=np.int64
+                            )
+                        else:
+                            plane_lower = np.array([y_min, x_min], dtype=np.int64)
+                            plane_upper = np.array([y_max, x_max], dtype=np.int64)
+                        background_bbox_lower = np.minimum(
+                            background_bbox_lower, plane_lower
+                        )
+                        background_bbox_upper = np.maximum(
+                            background_bbox_upper, plane_upper
+                        )
 
         boundary_f32 = np.asarray(boundary_plane, dtype=np.float32)
         affinity = np.float32(1.0) - boundary_f32
@@ -1159,6 +1335,7 @@ def _accumulate_from_sources(
                 node_range=node_range,
                 node_working_set_bytes=node_working_set_bytes,
                 decoded_source_bytes=decoded_source_bytes,
+                background_adjacent=background_adjacent_nodes,
             )
         if plane_shape[0] > 1:
             _accumulate_edge_segment(
@@ -1173,6 +1350,7 @@ def _accumulate_from_sources(
                 node_range=node_range,
                 node_working_set_bytes=node_working_set_bytes,
                 decoded_source_bytes=decoded_source_bytes,
+                background_adjacent=background_adjacent_nodes,
             )
         # Cross-plane +Z edge between z-1 (lower) and z uses labels from both
         # planes and the lower plane's boundary value.
@@ -1189,6 +1367,7 @@ def _accumulate_from_sources(
                 node_range=node_range,
                 node_working_set_bytes=node_working_set_bytes,
                 decoded_source_bytes=decoded_source_bytes,
+                background_adjacent=background_adjacent_nodes,
             )
         previous_superpixels = superpixels_plane
         previous_affinity = affinity
@@ -1221,6 +1400,13 @@ def _accumulate_from_sources(
         edge_sizes = np.zeros((0,), dtype=np.float32)
         mergeable = np.ones((0,), dtype=bool)
 
+    if (
+        background_bbox_lower is not None
+        and background_bbox_upper is not None
+        and np.any(background_bbox_lower >= background_bbox_upper)
+    ):
+        background_bbox_lower = None
+        background_bbox_upper = None
     return GaspRagFeatures(
         uv=uv,
         edge_means=edge_means,
@@ -1233,6 +1419,9 @@ def _accumulate_from_sources(
         shape=tuple(spatial_shape),
         bbox_lower=bbox_lower,
         bbox_upper=bbox_upper,
+        background_bbox_lower=background_bbox_lower,
+        background_bbox_upper=background_bbox_upper,
+        background_adjacent_nodes=background_adjacent_nodes,
     )
 
 
@@ -1311,37 +1500,25 @@ def _solve_gasp_node_labels(
 def build_gasp_projection_lut(
     node_labels: np.ndarray,
     features: GaspRagFeatures,
+    post_minsize: int = 0,
+    *,
+    task_name: str = "clustering_segmentation_task",
 ) -> tuple[np.ndarray, int | None]:
     """Build the superpixel-to-output lookup table and eager background rule.
 
     Reproduces eager GASP's output rule when ``-1`` background is present:
     background pixels restore to ``0``, and if a zero-valued solver cluster is
     present it is remapped to ``max_label + 1`` (with the existing warning).
+    With ``post_minsize > 0`` clusters derived from superpixel pixel counts as
+    below the threshold (including label ``0``, whose marker is unseeded) are
+    zeroed in the lookup table during projection.
     """
-    labels = np.asarray(node_labels)
-    node_range = features.node_range
-    if labels.shape[0] != node_range:
-        raise ValueError(
-            f"node labels length {labels.shape[0]} does not match node range "
-            f"{node_range}"
-        )
-    lut = labels.astype(np.int64, copy=True)
-    background_value: int | None = None
-    if features.has_background_label:
-        present = features.pixel_counts > 0
-        if np.any(present):
-            present_labels = lut[present]
-            zero_present = bool(np.any(present_labels == 0))
-            max_present_label = int(np.max(present_labels))
-        else:  # pragma: no cover - pass 0 refuses background-only labels
-            zero_present = False
-            max_present_label = int(np.max(lut)) if lut.size else 0
-        if zero_present:
-            remapped = max_present_label + 1
-            warnings.warn(f"Zero segment remapped to {remapped} in final segmentation")
-            lut = np.where(lut == 0, remapped, lut).astype(np.int64, copy=False)
-        background_value = 0
-    return lut, background_value
+    return _build_gasp_projection_lut(
+        node_labels,
+        features,
+        post_minsize,
+        task_name=task_name,
+    )
 
 
 def project_superpixel_plane(
@@ -1372,6 +1549,741 @@ def project_superpixel_plane(
         return result.astype(np.int64, copy=False)
     safe = plane.astype(np.int64, copy=False)
     return lut[safe].astype(np.int64, copy=False)
+
+
+def _slices_for_bounds(
+    lower: tuple[int, ...], upper: tuple[int, ...]
+) -> tuple[slice, ...]:
+    return tuple(slice(int(lo), int(hi)) for lo, hi in zip(lower, upper))
+
+
+def _clipped_expanded_bounds(
+    lower: tuple[int, ...],
+    upper: tuple[int, ...],
+    spatial_shape: tuple[int, ...],
+    halo: int = 1,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    expanded_lower = tuple(max(0, int(lo) - int(halo)) for lo in lower)
+    expanded_upper = tuple(
+        min(int(extent), int(hi) + int(halo))
+        for hi, extent in zip(upper, spatial_shape)
+    )
+    return expanded_lower, expanded_upper
+
+
+def _check_gasp_fill_budget(
+    task_name: str,
+    working_set: WorkingSet,
+    *,
+    streaming_enabled: bool,
+    context: str,
+) -> None:
+    if streaming_enabled:
+        with execution_mode(True):
+            check_working_set(task_name, working_set, context=context)
+
+
+def _build_zero_components(
+    lut_clusters: np.ndarray,
+    features: GaspRagFeatures,
+    post_minsize: int,
+    *,
+    task_name: str,
+) -> tuple[np.ndarray, np.ndarray, list[_GaspZeroComponent]]:
+    """Build zeroed-component union-find, bounding boxes and node map.
+
+    Removed clusters are united through RAG edges and, when ``-1`` background
+    is present, background is included as a zero component united with every
+    removed cluster whose superpixels are face-adjacent to background.  This
+    keeps each maximal zero flood region in one seeded watershed, matching
+    eager ``apply_size_filter``.  Returns ``(filtered_lut, node_component,
+    components)``.
+    """
+    if features.bbox_lower is None or features.bbox_upper is None:
+        raise ValueError("post_minsize filtering requires superpixel bounding boxes")
+    (
+        unique_clusters,
+        _cluster_sizes,
+        present_indices,
+        present_cluster_indices,
+        node_cluster_index,
+        removed_mask,
+    ) = _cluster_sizes_and_removed(
+        lut_clusters, features, post_minsize, task_name=task_name
+    )
+    if not np.any(~removed_mask):
+        raise StreamingUnsupportedError(
+            task_name,
+            f"no GASP cluster survives post_minsize={int(post_minsize)}; "
+            "streaming GASP does not reproduce eager's unseeded minima fallback",
+        )
+    background_present = bool(
+        features.has_background_label
+        and features.background_bbox_lower is not None
+        and features.background_bbox_upper is not None
+        and np.all(features.background_bbox_lower < features.background_bbox_upper)
+    )
+    cluster_count = int(unique_clusters.size)
+    background_index = cluster_count if background_present else -1
+    union_count = cluster_count + (1 if background_present else 0)
+    parent = np.arange(union_count, dtype=np.int64)
+    rank = np.zeros(union_count, dtype=np.int8)
+
+    def find(index: int) -> int:
+        root = index
+        while parent[root] != root:
+            parent[root] = parent[parent[root]]
+            root = int(parent[root])
+        while parent[index] != root:
+            nxt = int(parent[index])
+            parent[index] = root
+            index = nxt
+        return root
+
+    def union(left_index: int, right_index: int) -> None:
+        left_root = find(left_index)
+        right_root = find(right_index)
+        if left_root == right_root:
+            return
+        if rank[left_root] < rank[right_root]:
+            left_root, right_root = right_root, left_root
+        parent[right_root] = left_root
+        if rank[left_root] == rank[right_root]:
+            rank[left_root] += 1
+
+    if features.uv.size:
+        uv = np.asarray(features.uv, dtype=np.uint64)
+        left_nodes = uv[:, 0].astype(np.int64, copy=False)
+        right_nodes = uv[:, 1].astype(np.int64, copy=False)
+        left_clusters = node_cluster_index[left_nodes]
+        right_clusters = node_cluster_index[right_nodes]
+        valid = (left_clusters >= 0) & (right_clusters >= 0)
+        both_removed = (
+            valid
+            & removed_mask[np.maximum(left_clusters, 0)]
+            & removed_mask[np.maximum(right_clusters, 0)]
+            & (left_clusters != right_clusters)
+        )
+        for left_index, right_index in zip(
+            left_clusters[both_removed].tolist(),
+            right_clusters[both_removed].tolist(),
+        ):
+            union(int(left_index), int(right_index))
+
+    if (
+        background_present
+        and features.background_adjacent_nodes is not None
+        and features.background_adjacent_nodes.size
+    ):
+        adjacent_nodes = np.flatnonzero(features.background_adjacent_nodes)
+        if adjacent_nodes.size:
+            adjacent_clusters = node_cluster_index[adjacent_nodes]
+            adjacent_clusters = adjacent_clusters[adjacent_clusters >= 0]
+            if adjacent_clusters.size:
+                adjacent_clusters = adjacent_clusters[removed_mask[adjacent_clusters]]
+            for cluster_index in np.unique(adjacent_clusters).tolist():
+                union(background_index, int(cluster_index))
+
+    removed_indices = np.flatnonzero(removed_mask)
+    root_groups: dict[int, list[int]] = {}
+    for cluster_index in removed_indices.tolist():
+        root_groups.setdefault(find(int(cluster_index)), []).append(int(cluster_index))
+    background_root = find(background_index) if background_present else -1
+    if background_present and background_root not in root_groups:
+        root_groups[background_root] = []
+
+    spatial_ndim = features.bbox_lower.shape[1]
+    find_inf = np.iinfo(np.int64).max
+    cluster_lower = np.full((cluster_count, spatial_ndim), find_inf, dtype=np.int64)
+    cluster_upper = np.zeros((cluster_count, spatial_ndim), dtype=np.int64)
+    np.minimum.at(
+        cluster_lower,
+        present_cluster_indices,
+        features.bbox_lower[present_indices],
+    )
+    np.maximum.at(
+        cluster_upper,
+        present_cluster_indices,
+        features.bbox_upper[present_indices],
+    )
+
+    cluster_component = np.full(cluster_count, -1, dtype=np.int64)
+    components: list[_GaspZeroComponent] = []
+    for root in sorted(root_groups):
+        group = tuple(sorted(root_groups[root]))
+        include_background = background_present and root == background_root
+        if group:
+            lower = np.min(cluster_lower[list(group)], axis=0)
+            upper = np.max(cluster_upper[list(group)], axis=0)
+        else:
+            assert include_background
+            lower = np.asarray(features.background_bbox_lower, dtype=np.int64).copy()
+            upper = np.asarray(features.background_bbox_upper, dtype=np.int64).copy()
+        if include_background:
+            assert features.background_bbox_lower is not None
+            assert features.background_bbox_upper is not None
+            lower = np.minimum(
+                lower,
+                np.asarray(features.background_bbox_lower, dtype=np.int64),
+            )
+            upper = np.maximum(
+                upper,
+                np.asarray(features.background_bbox_upper, dtype=np.int64),
+            )
+        if np.any(lower >= upper):
+            continue
+        component_id = len(components)
+        for cluster_index in group:
+            cluster_component[cluster_index] = component_id
+        components.append(
+            _GaspZeroComponent(
+                component_id=component_id,
+                bbox_lower=tuple(int(value) for value in lower),
+                bbox_upper=tuple(int(value) for value in upper),
+                cluster_indices=group,
+                include_background=include_background,
+            )
+        )
+
+    node_component = np.full(features.node_range, -1, dtype=np.int64)
+    node_component[present_indices] = cluster_component[present_cluster_indices]
+
+    filtered_lut = lut_clusters.copy()
+    removed_nodes = np.zeros(features.node_range, dtype=bool)
+    removed_nodes[present_indices] = removed_mask[present_cluster_indices]
+    filtered_lut[removed_nodes] = 0
+    return filtered_lut, node_component, components
+
+
+def _component_pixel_mask(
+    superpixel_source: _PlaneSource,
+    node_component: np.ndarray | None,
+    component_id: int,
+    region_lower: tuple[int, ...],
+    region_upper: tuple[int, ...],
+    spatial_ndim: int,
+    *,
+    include_background: bool = False,
+) -> np.ndarray:
+    """Boolean mask of one component's pixels in a spatial region."""
+    region_shape = tuple(
+        int(hi) - int(lo) for lo, hi in zip(region_lower, region_upper)
+    )
+    mask = np.zeros(region_shape, dtype=bool)
+    if spatial_ndim == 2:
+        y_lower, x_lower = int(region_lower[0]), int(region_lower[1])
+        y_upper, x_upper = int(region_upper[0]), int(region_upper[1])
+        plane = superpixel_source.read_plane(0)
+        region = plane[y_lower:y_upper, x_lower:x_upper]
+        signed = np.issubdtype(region.dtype, np.signedinteger)
+        if include_background and signed:
+            mask |= region == -1
+        if node_component is not None:
+            if signed:
+                valid = region >= 0
+                safe = np.where(valid, region, 0).astype(np.intp, copy=False)
+                mapped = node_component[safe]
+                mask |= valid & (mapped == component_id)
+            else:
+                safe = region.astype(np.intp, copy=False)
+                mask |= node_component[safe] == component_id
+        return mask
+    z_lower, y_lower, x_lower = (
+        int(region_lower[0]),
+        int(region_lower[1]),
+        int(region_lower[2]),
+    )
+    z_upper, y_upper, x_upper = (
+        int(region_upper[0]),
+        int(region_upper[1]),
+        int(region_upper[2]),
+    )
+    for z_index in range(z_lower, z_upper):
+        plane = superpixel_source.read_plane(z_index)
+        region = plane[y_lower:y_upper, x_lower:x_upper]
+        row = mask[z_index - z_lower]
+        signed = np.issubdtype(region.dtype, np.signedinteger)
+        if include_background and signed:
+            row |= region == -1
+        if node_component is not None:
+            if signed:
+                valid = region >= 0
+                safe = np.where(valid, region, 0).astype(np.intp, copy=False)
+                mapped = node_component[safe]
+                row |= valid & (mapped == component_id)
+            else:
+                safe = region.astype(np.intp, copy=False)
+                row |= node_component[safe] == component_id
+    return mask
+
+
+def _read_height_roi(
+    boundary_source: _PlaneSource,
+    region_lower: tuple[int, ...],
+    region_upper: tuple[int, ...],
+    spatial_ndim: int,
+) -> np.ndarray:
+    region_shape = tuple(
+        int(hi) - int(lo) for lo, hi in zip(region_lower, region_upper)
+    )
+    height = np.empty(region_shape, dtype=np.float32)
+    if spatial_ndim == 2:
+        y_lower, x_lower = int(region_lower[0]), int(region_lower[1])
+        y_upper, x_upper = int(region_upper[0]), int(region_upper[1])
+        plane = boundary_source.read_plane(0)
+        height[...] = np.asarray(
+            plane[y_lower:y_upper, x_lower:x_upper], dtype=np.float32
+        )
+        return height
+    z_lower, y_lower, x_lower = (
+        int(region_lower[0]),
+        int(region_lower[1]),
+        int(region_lower[2]),
+    )
+    z_upper, y_upper, x_upper = (
+        int(region_upper[0]),
+        int(region_upper[1]),
+        int(region_upper[2]),
+    )
+    for z_index in range(z_lower, z_upper):
+        plane = boundary_source.read_plane(z_index)
+        height[z_index - z_lower] = np.asarray(
+            plane[y_lower:y_upper, x_lower:x_upper], dtype=np.float32
+        )
+    return height
+
+
+def _read_staging_roi_uint32(
+    staging: np.memmap,
+    region_lower: tuple[int, ...],
+    region_upper: tuple[int, ...],
+) -> np.ndarray:
+    slices = _slices_for_bounds(region_lower, region_upper)
+    return np.array(staging[slices], dtype=np.uint32, copy=True)
+
+
+def _write_staging_roi_mask(
+    staging: np.memmap,
+    region_lower: tuple[int, ...],
+    region_upper: tuple[int, ...],
+    mask: np.ndarray,
+    values: np.ndarray,
+) -> None:
+    slices = _slices_for_bounds(region_lower, region_upper)
+    target = staging[slices]
+    target[mask] = values
+
+
+def _fill_component_local(
+    component: _GaspZeroComponent,
+    *,
+    superpixel_source: _PlaneSource,
+    boundary_source: _PlaneSource,
+    node_component: np.ndarray,
+    staging: np.memmap,
+    spatial_shape: tuple[int, ...],
+    spatial_ndim: int,
+    task_name: str,
+) -> None:
+    expanded_lower, expanded_upper = _clipped_expanded_bounds(
+        component.bbox_lower, component.bbox_upper, spatial_shape, halo=1
+    )
+    height = _read_height_roi(
+        boundary_source, expanded_lower, expanded_upper, spatial_ndim
+    )
+    markers = _read_staging_roi_uint32(staging, expanded_lower, expanded_upper)
+    component_mask = _component_pixel_mask(
+        superpixel_source,
+        node_component,
+        component.component_id,
+        expanded_lower,
+        expanded_upper,
+        spatial_ndim,
+        include_background=component.include_background,
+    )
+    result = np.asarray(
+        bic.segmentation.watershed(height, markers),
+        dtype=np.uint32,
+    )
+    if result.shape != markers.shape:
+        raise StreamingUnsupportedError(
+            task_name,
+            "seeded watershed returned an unexpected component shape "
+            f"{result.shape}, expected {markers.shape}",
+        )
+    if np.any(component_mask & (result == 0)):
+        raise StreamingUnsupportedError(
+            task_name,
+            "component-local seeded watershed left zero pixels in a removed "
+            "GASP component",
+        )
+    _write_staging_roi_mask(
+        staging,
+        expanded_lower,
+        expanded_upper,
+        component_mask,
+        result[component_mask],
+    )
+
+
+@dataclass(frozen=True)
+class _CheckerboardTile:
+    tile_id: int
+    parity: int
+    inner_lower: tuple[int, ...]
+    inner_upper: tuple[int, ...]
+    expanded_lower: tuple[int, ...]
+    expanded_upper: tuple[int, ...]
+
+
+def _checkerboard_tiles_3d(
+    component: _GaspZeroComponent,
+    *,
+    spatial_shape: tuple[int, ...],
+    task_name: str,
+    streaming_enabled: bool,
+    bbox_error: StreamingUnsupportedError | None,
+) -> list[_CheckerboardTile]:
+    z_extent, y_extent, x_extent = spatial_shape
+    z_lower, z_upper = component.bbox_lower[0], component.bbox_upper[0]
+    span = int(z_upper - z_lower)
+    if streaming_enabled:
+        budget = host_memory_budget()
+        plane_cost = (
+            int(y_extent) * int(x_extent) * _GASP_COMPONENT_FILL_BYTES_PER_VOXEL
+        )
+        max_slab_thickness = budget // plane_cost - 2 if plane_cost > 0 else 0
+        if max_slab_thickness < 1:
+            working_set = WorkingSet(
+                unit_name=(
+                    "streaming GASP component checkerboard slab "
+                    f"{(1, int(y_extent), int(x_extent))} with one-plane halo"
+                ),
+                task_scratch=int(
+                    3
+                    * int(y_extent)
+                    * int(x_extent)
+                    * _GASP_COMPONENT_FILL_BYTES_PER_VOXEL
+                ),
+            )
+            context = "before reading or allocating GASP component checkerboard slab"
+            if bbox_error is not None:
+                bbox_shape = tuple(
+                    int(hi) - int(lo)
+                    for lo, hi in zip(component.bbox_lower, component.bbox_upper)
+                )
+                context += (
+                    f" (component bounding box {bbox_shape} exceeded: "
+                    f"{bbox_error.reason})"
+                )
+            _check_gasp_fill_budget(
+                task_name,
+                working_set,
+                streaming_enabled=True,
+                context=context,
+            )
+            raise StreamingUnsupportedError(
+                task_name,
+                "streaming GASP component bounding box exceeds the host memory "
+                "budget and no checkerboard Z-slab fits the remaining budget",
+            )
+        thickness = max(1, min(span, int(max_slab_thickness)))
+    else:
+        thickness = max(1, span)
+    tiles: list[_CheckerboardTile] = []
+    tile_index = 0
+    for z_start in range(int(z_lower), int(z_upper), thickness):
+        z_end = min(int(z_upper), z_start + thickness)
+        expanded_lower, expanded_upper = _clipped_expanded_bounds(
+            (z_start, 0, 0),
+            (z_end, int(y_extent), int(x_extent)),
+            spatial_shape,
+            halo=1,
+        )
+        tiles.append(
+            _CheckerboardTile(
+                tile_id=tile_index,
+                parity=tile_index % 2,
+                inner_lower=(z_start, 0, 0),
+                inner_upper=(z_end, int(y_extent), int(x_extent)),
+                expanded_lower=expanded_lower,
+                expanded_upper=expanded_upper,
+            )
+        )
+        tile_index += 1
+    return tiles
+
+
+def _checkerboard_tiles_2d(
+    component: _GaspZeroComponent,
+    *,
+    spatial_shape: tuple[int, ...],
+    task_name: str,
+    streaming_enabled: bool,
+    bbox_error: StreamingUnsupportedError | None,
+) -> list[_CheckerboardTile]:
+    y_extent, x_extent = spatial_shape
+    y_lower, y_upper = component.bbox_lower[0], component.bbox_upper[0]
+    x_lower, x_upper = component.bbox_lower[1], component.bbox_upper[1]
+    block_y = max(1, int(y_upper - y_lower))
+    block_x = max(1, int(x_upper - x_lower))
+    if streaming_enabled:
+        budget = host_memory_budget()
+        while (
+            gasp_component_working_set((block_y, block_x), halo=1).total_bytes > budget
+        ):
+            if block_y <= 1 and block_x <= 1:
+                working_set = gasp_component_working_set((1, 1), halo=1)
+                context = (
+                    "before reading or allocating GASP component checkerboard 2D block"
+                )
+                if bbox_error is not None:
+                    context += f" ({bbox_error.reason})"
+                _check_gasp_fill_budget(
+                    task_name,
+                    working_set,
+                    streaming_enabled=True,
+                    context=context,
+                )
+                raise StreamingUnsupportedError(
+                    task_name,
+                    "streaming GASP component bounding box exceeds the host "
+                    "memory budget and no checkerboard 2D block fits it",
+                )
+            if block_y >= block_x and block_y > 1:
+                block_y = max(1, (block_y + 1) // 2)
+            else:
+                block_x = max(1, (block_x + 1) // 2)
+    tiles: list[_CheckerboardTile] = []
+    tile_index = 0
+    y_starts = list(range(int(y_lower), int(y_upper), block_y))
+    x_starts = list(range(int(x_lower), int(x_upper), block_x))
+    for row_index, y_start in enumerate(y_starts):
+        y_end = min(int(y_upper), y_start + block_y)
+        for column_index, x_start in enumerate(x_starts):
+            x_end = min(int(x_upper), x_start + block_x)
+            expanded_lower, expanded_upper = _clipped_expanded_bounds(
+                (y_start, x_start),
+                (y_end, x_end),
+                spatial_shape,
+                halo=1,
+            )
+            tiles.append(
+                _CheckerboardTile(
+                    tile_id=tile_index,
+                    parity=(row_index + column_index) % 2,
+                    inner_lower=(y_start, x_start),
+                    inner_upper=(y_end, x_end),
+                    expanded_lower=expanded_lower,
+                    expanded_upper=expanded_upper,
+                )
+            )
+            tile_index += 1
+    return tiles
+
+
+def _fill_component_checkerboard(
+    component: _GaspZeroComponent,
+    *,
+    superpixel_source: _PlaneSource,
+    boundary_source: _PlaneSource,
+    node_component: np.ndarray,
+    staging: np.memmap,
+    spatial_shape: tuple[int, ...],
+    spatial_ndim: int,
+    task_name: str,
+    streaming_enabled: bool,
+    bbox_error: StreamingUnsupportedError | None,
+) -> None:
+    """Fill one oversized zero component with checkerboard slabs or 2D blocks.
+
+    This fallback is bounded and keeps surviving labels immutable, but unlike
+    exact component-local fill its sequential parity passes can change which
+    surviving seed reaches a removed pixel compared with eager's single global
+    watershed.  Only partition-level invariants (no zeros, surviving labels
+    exact, every removed pixel assigned to a surviving seed label, bounded
+    convergence) are guaranteed for components that take this path.
+    """
+    if spatial_ndim == 3:
+        tiles = _checkerboard_tiles_3d(
+            component,
+            spatial_shape=spatial_shape,
+            task_name=task_name,
+            streaming_enabled=streaming_enabled,
+            bbox_error=bbox_error,
+        )
+        tile_kind = "slab"
+    else:
+        tiles = _checkerboard_tiles_2d(
+            component,
+            spatial_shape=spatial_shape,
+            task_name=task_name,
+            streaming_enabled=streaming_enabled,
+            bbox_error=bbox_error,
+        )
+        tile_kind = "2D block"
+    for tile in tiles:
+        expanded_shape = tuple(
+            int(hi) - int(lo)
+            for lo, hi in zip(tile.expanded_lower, tile.expanded_upper)
+        )
+        working_set = WorkingSet(
+            unit_name=(
+                f"streaming GASP component checkerboard {tile_kind} "
+                f"{tuple(int(hi) - int(lo) for hi, lo in zip(tile.expanded_upper, tile.expanded_lower))}"
+            ),
+            task_scratch=int(
+                math.prod(expanded_shape) * _GASP_COMPONENT_FILL_BYTES_PER_VOXEL
+            ),
+        )
+        _check_gasp_fill_budget(
+            task_name,
+            working_set,
+            streaming_enabled=streaming_enabled,
+            context=(
+                "before reading or allocating GASP component checkerboard "
+                f"{tile_kind} for bounding box {tuple(int(hi) - int(lo) for hi, lo in zip(component.bbox_upper, component.bbox_lower))}"
+            ),
+        )
+
+    max_rounds = max(2, len(tiles) + _GASP_CHECKERBOARD_RETRY_SLACK)
+    last_tile_zeros = [0] * len(tiles)
+    for _round_index in range(max_rounds):
+        changed_any = False
+        for parity in (0, 1):
+            for tile in tiles:
+                if tile.parity != parity:
+                    continue
+                height = _read_height_roi(
+                    boundary_source,
+                    tile.expanded_lower,
+                    tile.expanded_upper,
+                    spatial_ndim,
+                )
+                markers = _read_staging_roi_uint32(
+                    staging, tile.expanded_lower, tile.expanded_upper
+                )
+                inner_in_expanded = tuple(
+                    slice(
+                        int(inner_lo) - int(expanded_lo),
+                        int(inner_hi) - int(expanded_lo),
+                    )
+                    for inner_lo, inner_hi, expanded_lo in zip(
+                        tile.inner_lower,
+                        tile.inner_upper,
+                        tile.expanded_lower,
+                    )
+                )
+                inner_mask = _component_pixel_mask(
+                    superpixel_source,
+                    node_component,
+                    component.component_id,
+                    tile.inner_lower,
+                    tile.inner_upper,
+                    spatial_ndim,
+                    include_background=component.include_background,
+                )
+                before_values = markers[inner_in_expanded][inner_mask].copy()
+                result = np.asarray(
+                    bic.segmentation.watershed(height, markers),
+                    dtype=np.uint32,
+                )
+                if result.shape != markers.shape:
+                    raise StreamingUnsupportedError(
+                        task_name,
+                        "seeded watershed returned an unexpected checkerboard "
+                        f"{tile_kind} shape {result.shape}, expected {markers.shape}",
+                    )
+                values = result[inner_in_expanded][inner_mask]
+                changed = bool(np.any(values != before_values))
+                changed_any = changed_any or changed
+                last_tile_zeros[tile.tile_id] = int(np.count_nonzero(values == 0))
+                _write_staging_roi_mask(
+                    staging,
+                    tile.inner_lower,
+                    tile.inner_upper,
+                    inner_mask,
+                    values,
+                )
+        zeros_remaining = int(sum(last_tile_zeros))
+        if zeros_remaining == 0:
+            return
+        if not changed_any:
+            raise StreamingUnsupportedError(
+                task_name,
+                "streaming GASP component checkerboard fill made no progress "
+                f"while filling bounding box "
+                f"{tuple(int(hi) - int(lo) for hi, lo in zip(component.bbox_upper, component.bbox_lower))}: "
+                f"{zeros_remaining} zero pixel(s) remain after {_round_index + 1} "
+                "pass(es)",
+            )
+    raise StreamingUnsupportedError(
+        task_name,
+        "streaming GASP component checkerboard fill did not converge within "
+        f"{max_rounds} bounded retry pass(es); "
+        f"{int(sum(last_tile_zeros))} zero pixel(s) remain in component "
+        f"bounding box {tuple(int(hi) - int(lo) for hi, lo in zip(component.bbox_upper, component.bbox_lower))}",
+    )
+
+
+def _fill_post_minsize_components(
+    components: list[_GaspZeroComponent],
+    *,
+    superpixel_source: _PlaneSource,
+    boundary_source: _PlaneSource,
+    node_component: np.ndarray,
+    staging_path: Path,
+    out_shape: tuple[int, ...],
+    task_name: str,
+    streaming_enabled: bool,
+) -> None:
+    if not components:
+        return
+    spatial_ndim = len(out_shape)
+    staging = np.memmap(staging_path, mode="r+", dtype=np.int64, shape=out_shape)
+    try:
+        for component in components:
+            bbox_shape = tuple(
+                int(hi) - int(lo)
+                for lo, hi in zip(component.bbox_lower, component.bbox_upper)
+            )
+            try:
+                check_gasp_component_bounding_box(
+                    bbox_shape,
+                    halo=1,
+                    task_name=task_name,
+                    streaming_enabled=streaming_enabled,
+                )
+            except StreamingUnsupportedError as bbox_error:
+                _fill_component_checkerboard(
+                    component,
+                    superpixel_source=superpixel_source,
+                    boundary_source=boundary_source,
+                    node_component=node_component,
+                    staging=staging,
+                    spatial_shape=tuple(int(size) for size in out_shape),
+                    spatial_ndim=spatial_ndim,
+                    task_name=task_name,
+                    streaming_enabled=streaming_enabled,
+                    bbox_error=bbox_error,
+                )
+            else:
+                _fill_component_local(
+                    component,
+                    superpixel_source=superpixel_source,
+                    boundary_source=boundary_source,
+                    node_component=node_component,
+                    staging=staging,
+                    spatial_shape=tuple(int(size) for size in out_shape),
+                    spatial_ndim=spatial_ndim,
+                    task_name=task_name,
+                )
+        staging.flush()
+    finally:
+        mmap_handle = getattr(staging, "_mmap", None)
+        if mmap_handle is not None:
+            mmap_handle.close()
+        del staging
 
 
 def _write_projection_staging(
@@ -1468,9 +2380,11 @@ class _StreamingGaspState:
     The staging file path is attached after pass 2 succeeds.  A
     ``ResourceOwner``/``ResourceLease`` pair owns the file: releasing the
     result's runtime resource, dropping the lazy output (lease finalizer),
-    failure/cancellation, or consuming all planes unlinks the file.  Reads
-    after release, abort, or full consumption raise a structured error and
-    never return zero labels.
+    failure/cancellation, or consuming each plane exactly once unlinks the
+    file.  For the composite aio task, repeated bounded plane requests (for
+    example sub-plane export chunks) keep the seekable file alive until
+    explicit release/GC.  Reads after release, abort, or full consumption
+    raise a structured error and never return zero labels.
     """
 
     def __init__(
@@ -1479,10 +2393,14 @@ class _StreamingGaspState:
         shape: tuple[int, ...],
         n_planes: int,
         group: _StagingGroup,
+        out_dtype: np.dtype | type = np.int64,
+        retain_on_repeated_reads: bool = False,
     ):
         self.task_name = str(task_name)
         self.shape = tuple(int(size) for size in shape)
         self.n_planes = int(n_planes)
+        self.out_dtype = np.dtype(out_dtype)
+        self._retain_on_repeated_reads = bool(retain_on_repeated_reads)
         self._group = group
         self._lock = threading.RLock()
         self._path_holder: list[Path | None] = [None]
@@ -1494,6 +2412,8 @@ class _StreamingGaspState:
         self._abort_reason: str | None = None
         self._consumed = False
         self._remaining_planes = set(range(self.n_planes))
+        self._read_planes: set[int] = set()
+        self._repeated_read = False
         with self._lock:
             self._install_owner_locked()
         self._group.register(self)
@@ -1570,6 +2490,8 @@ class _StreamingGaspState:
                 return
             self._consumed = False
             self._remaining_planes = set(range(self.n_planes))
+            self._read_planes = set()
+            self._repeated_read = False
             if self._stage_lease is None or self._stage_lease.is_released:
                 self._install_owner_locked()
             self._path_holder[0] = path
@@ -1605,9 +2527,9 @@ class _StreamingGaspState:
                 ) from error_path
             try:
                 if len(self.shape) == 2:
-                    result = np.array(memmap, dtype=np.int64, copy=True)
+                    result = np.array(memmap, dtype=self.out_dtype, copy=True)
                 else:
-                    result = np.array(memmap[index], dtype=np.int64, copy=True)
+                    result = np.array(memmap[index], dtype=self.out_dtype, copy=True)
             finally:
                 mmap_handle = getattr(memmap, "_mmap", None)
                 if mmap_handle is not None:
@@ -1625,8 +2547,17 @@ class _StreamingGaspState:
                 or self._path_holder[0] is None
             ):
                 return
+            if index in self._read_planes:
+                # A bounded consumer (for example streaming export with
+                # sub-plane writer chunks) requested the same staged plane
+                # again.  Keep the seekable staging file alive until explicit
+                # release/GC instead of exhausting it after one full pass.
+                self._repeated_read = True
+            else:
+                self._read_planes.add(index)
             self._remaining_planes.discard(index)
-            if not self._remaining_planes:
+            keep_for_repeated = self._retain_on_repeated_reads and self._repeated_read
+            if not self._remaining_planes and not keep_for_repeated:
                 self._consumed = True
                 lease = self._stage_lease
                 self._stage_lease = None
@@ -1707,60 +2638,89 @@ def _solve_timepoint_task(
     out_shape: tuple[int, ...],
     state: _StreamingGaspState,
     _previous_timepoint: Any = None,
+    cleanup_state: Any = None,
 ) -> None:
     """Run passes 0-2 for one timepoint and attach staging only on success."""
     state.check_available_for_solve()
-    with _GASP_SOLVE_LOCK:
-        state.check_available_for_solve()
-        if state.has_active_staging():
-            # A separate lazy compute request reuses the already staged output.
-            return None
-        try:
-            if post_minsize > 0:
-                raise StreamingUnsupportedError(
-                    task_name,
-                    "streaming GASP post_minsize filtering is deferred to ticket "
-                    "33; pass post_minsize=0",
-                )
-            features = _accumulate_from_sources(
-                superpixel_source,
-                boundary_source,
-                collect_bboxes=False,
-                task_name=task_name,
-                streaming_enabled=streaming_enabled,
-            )
-            node_labels = _solve_gasp_node_labels(
-                features,
-                beta,
-                gasp_linkage_criteria,
-                task_name=task_name,
-            )
-            lut, background_value = build_gasp_projection_lut(node_labels, features)
-            fd, path_string = tempfile.mkstemp(prefix="panseg-gasp-", suffix=".staging")
-            os.close(fd)
-            staging_path = Path(path_string)
-            try:
-                _write_projection_staging(
-                    superpixel_source,
-                    out_shape,
-                    lut,
-                    background_value,
-                    staging_path,
-                )
-                # Ticket 33 seam: before publishing the staged timepoint output,
-                # zero clusters below post_minsize and fill removed components in
-                # this private staging file using features.pixel_counts/bboxes and
-                # RAG edges.  Only after that succeeds do we attach the path.
-                state.attach_staging_path(staging_path)
+    try:
+        with _GASP_SOLVE_LOCK:
+            state.check_available_for_solve()
+            if state.has_active_staging():
+                # A separate lazy compute request reuses the already staged output.
                 return None
+            try:
+                features = _accumulate_from_sources(
+                    superpixel_source,
+                    boundary_source,
+                    collect_bboxes=post_minsize > 0,
+                    task_name=task_name,
+                    streaming_enabled=streaming_enabled,
+                )
+                node_labels = _solve_gasp_node_labels(
+                    features,
+                    beta,
+                    gasp_linkage_criteria,
+                    task_name=task_name,
+                )
+                remapped_lut, background_value = _build_gasp_projection_lut(
+                    node_labels, features, 0, task_name=task_name
+                )
+                node_component = None
+                components: list[_GaspZeroComponent] = []
+                if post_minsize > 0:
+                    lut, node_component, components = _build_zero_components(
+                        remapped_lut,
+                        features,
+                        int(post_minsize),
+                        task_name=task_name,
+                    )
+                else:
+                    lut = remapped_lut
+                fd, path_string = tempfile.mkstemp(
+                    prefix="panseg-gasp-", suffix=".staging"
+                )
+                os.close(fd)
+                staging_path = Path(path_string)
+                try:
+                    _write_projection_staging(
+                        superpixel_source,
+                        out_shape,
+                        lut,
+                        background_value,
+                        staging_path,
+                    )
+                    if post_minsize > 0 and node_component is not None:
+                        _fill_post_minsize_components(
+                            components,
+                            superpixel_source=superpixel_source,
+                            boundary_source=boundary_source,
+                            node_component=node_component,
+                            staging_path=staging_path,
+                            out_shape=out_shape,
+                            task_name=task_name,
+                            streaming_enabled=streaming_enabled,
+                        )
+                    state.attach_staging_path(staging_path)
+                    return None
+                except BaseException:
+                    _unlink_staging_path(staging_path)
+                    raise
             except BaseException:
-                _unlink_staging_path(staging_path)
+                if not state.is_permanently_unavailable:
+                    state.abort("failed while solving streaming GASP timepoint")
+                    state.abort_group(
+                        "discarded after a streaming GASP timepoint failed"
+                    )
                 raise
-        except BaseException:
-            if not state.is_permanently_unavailable:
-                state.abort("failed while solving streaming GASP timepoint")
-                state.abort_group("discarded after a streaming GASP timepoint failed")
-            raise
+    finally:
+        if cleanup_state is not None:
+            try:
+                cleanup_state.release()
+            except Exception:  # pragma: no cover - cleanup must not mask failure
+                logger.debug(
+                    "failed to release task-private streaming GASP state",
+                    exc_info=True,
+                )
 
 
 def _read_staging_plane_task(
@@ -1796,24 +2756,39 @@ def streaming_gasp(
     task_name: str = "clustering_segmentation_task",
     streaming_enabled: bool | None = None,
     timepoint_context: Any = None,
+    cleanup_state: Any = None,
 ) -> da.Array:
     """Streaming GASP over a materialized superpixel and boundary source.
 
     Returns a lazy Dask array of shape ``YX`` or ``ZYX`` with dtype ``int64``
-    when ``post_minsize == 0``.  Constructing the graph performs metadata-only
-    source/provenance/chunk checks and reads no pixels; computing it runs the
-    bounded plane sweep, solver and staged projection.  The returned array
-    carries runtime-only staging resources via ``_panseg_runtime_resources``
-    (non-serialized) that are inherited by derived ``PanSegImage`` results.
+    when ``post_minsize == 0`` and ``uint32`` after post-minsize filtering.
+    Constructing the graph performs metadata-only source/provenance/chunk
+    checks and reads no pixels; computing it runs the bounded plane sweep,
+    solver, staged projection and post-minsize component fill.  Components
+    whose bounding box fits the budget use exact component-local seeded
+    watershed; oversized components fall back to bounded checkerboard slabs or
+    2D blocks, whose sequential parity passes may acceptably change the
+    removed-pixel partition relative to eager (surviving labels stay exact and
+    all removed pixels receive valid surviving labels without zeros).  The
+    returned array carries runtime-only staging resources via
+    ``_panseg_runtime_resources`` (non-serialized) that are inherited by
+    derived ``PanSegImage`` results.
     """
     if streaming_enabled is None:
         streaming_enabled = is_streaming()
-    if post_minsize > 0:
+    if not isinstance(post_minsize, (int, np.integer)) or isinstance(
+        post_minsize, bool
+    ):
         raise StreamingUnsupportedError(
             task_name,
-            "streaming GASP post_minsize filtering is deferred to ticket 33; "
-            "pass post_minsize=0",
+            f"post_minsize must be an integer, got {post_minsize!r}",
         )
+    if int(post_minsize) < 0:
+        raise StreamingUnsupportedError(
+            task_name,
+            f"post_minsize must be non-negative, got {post_minsize!r}",
+        )
+    post_minsize = int(post_minsize)
     if not (0.0 <= float(beta) <= 1.0):
         raise StreamingUnsupportedError(
             task_name,
@@ -1847,7 +2822,15 @@ def streaming_gasp(
         else None
     )
     group = _staging_group_for(timepoint_context)
-    state = _StreamingGaspState(task_name, out_shape, n_planes, group)
+    result_dtype = np.dtype(np.uint32) if post_minsize > 0 else np.dtype(np.int64)
+    state = _StreamingGaspState(
+        task_name,
+        out_shape,
+        n_planes,
+        group,
+        out_dtype=result_dtype,
+        retain_on_repeated_reads=cleanup_state is not None,
+    )
     solve_token = dask.delayed(_solve_timepoint_task, pure=False)(
         superpixel_source,
         boundary_source,
@@ -1859,6 +2842,7 @@ def streaming_gasp(
         out_shape,
         state,
         previous_timepoint,
+        cleanup_state,
     )
     plane_delayed_tasks = []
     barrier = None
@@ -1875,11 +2859,11 @@ def streaming_gasp(
         timepoint_context.previous = barrier
     if out_ndim == 2:
         result = da.from_delayed(
-            plane_delayed_tasks[0], shape=out_shape, dtype=np.int64
+            plane_delayed_tasks[0], shape=out_shape, dtype=result_dtype
         )
     else:
         planes = [
-            da.from_delayed(plane_delayed, shape=out_shape[1:], dtype=np.int64)
+            da.from_delayed(plane_delayed, shape=out_shape[1:], dtype=result_dtype)
             for plane_delayed in plane_delayed_tasks
         ]
         result = da.stack(planes, axis=0)
@@ -1912,12 +2896,6 @@ def check_clustering_segmentation_streaming(
             f"streaming clustering segmentation supports only mode='gasp', "
             f"got {mode!r}; other modes have no bounded streaming "
             "implementation and are never fallen back to eager",
-        )
-    if post_min_size > 0:
-        raise StreamingUnsupportedError(
-            task_name,
-            "streaming GASP post_min_size filtering is deferred to ticket 33; "
-            "pass post_min_size=0 for the bounded GASP path",
         )
     if image is None:
         raise StreamingUnsupportedError(
@@ -1965,6 +2943,18 @@ def check_clustering_segmentation_streaming(
             task_name,
             "the input over_segmentation is not a segmentation map",
         )
+    if not isinstance(post_min_size, (int, np.integer)) or isinstance(
+        post_min_size, bool
+    ):
+        raise StreamingUnsupportedError(
+            task_name,
+            f"post_min_size must be an integer, got {post_min_size!r}",
+        )
+    if int(post_min_size) < 0:
+        raise StreamingUnsupportedError(
+            task_name,
+            f"post_min_size must be non-negative, got {post_min_size!r}",
+        )
     if not (0.0 <= float(beta) <= 1.0):
         raise StreamingUnsupportedError(
             task_name,
@@ -1979,8 +2969,13 @@ def check_clustering_segmentation_streaming(
         _validate_materialized_source(array, role, task_name)
         _validate_plane_chunk_alignment(array, role, task_name, layout=layout_value)
         decoded_source_bytes += _source_block_decode_bytes(array)
-    plane_shape = tuple(int(size) for size in image.shape[-2:])
-    lower_bound = gasp_graph_working_set(1, 0, plane_shape=plane_shape)
+    plane_shape = (int(image.shape[-2]), int(image.shape[-1]))
+    lower_bound = gasp_graph_working_set(
+        1,
+        0,
+        collect_bboxes=int(post_min_size) > 0,
+        plane_shape=plane_shape,
+    )
     return WorkingSet(
         unit_name=(
             "streaming GASP superpixel graph lower bound (one superpixel node, "

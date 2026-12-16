@@ -30,6 +30,9 @@ An implementation-ready architecture and rollout for Dask-backed Panseg workflow
 - [Choose the first streaming watershed method](issues/12-streaming-watershed.md#answer): Stream one XY plane at a time along Z with exact eager stacked labels; blockwise is deferred and GASP gets its own design.
 - [Define a chunked Gaussian filter with eager parity](issues/13-gaussian-streaming-parity.md#answer): Use the per-axis VIGRA kernel radius as the block halo with a global sigma clamp and `boundary="none"`; VIGRA on padded blocks is element-exact and needs no rechunking.
 - [Design bounded-memory GASP agglomeration for streaming](issues/16-gasp-streaming.md#answer): Build the superpixel RAG in one lexicographic plane sweep, solve in memory, project planes, and fill `post_minsize` removals by exact component-local seeded watershed with a checkerboard fallback.
+- [Define shared spatial resampling for streaming](issues/14-spatial-resampling-streaming.md#answer): Stream spatial orders 0/1 with exact SciPy legacy-grid parity using exact input crops owned by source anchor chunks, keep higher orders eager, and use a bounded two-pass normalization for export.
+- [Identify low-cost streaming label postprocessing](issues/15-low-cost-label-postprocessing.md#answer): Stream biggest-instance removal and foreground-probability filtering through a shared two-pass sparse label reduction and remap; keep relabeling and nuclei correction eager-only in streaming.
+- [Choose the first streaming workflow and its cheap verification](issues/09-first-workflow-and-verification.md#answer): Use the explicit tiny-CPU chain through stacked watershed and GASP, test seams unit-first with logged sources/sinks and a shared refusal error, and keep the four-cell matrix and large-fixture guards behind `slow`.
 
 ## Not yet specified
 

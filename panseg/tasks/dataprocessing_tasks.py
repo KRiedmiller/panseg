@@ -1,4 +1,5 @@
 import logging
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -8,6 +9,7 @@ from panseg.core.image import (
     ImageDimensionality,
     ImageLayout,
     ImageProperties,
+    ImageType,
     PanSegImage,
     SemanticType,
 )
@@ -19,14 +21,17 @@ from panseg.core.streaming import (
     max_chunk_bytes,
 )
 from panseg.functionals.dataprocessing import (
+    SUPPORTED_STREAMING_RESAMPLE_ORDERS,
     ImagePairOperation,
     fix_over_under_segmentation_from_nuclei,
     image_gaussian_smoothing,
     image_rescale,
+    plan_spatial_resample,
     process_images,
     process_images_lazy,
     relabel_segmentation,
     remove_false_positives_by_foreground_probability,
+    resample_lazy_array,
     set_biggest_instance_to_zero,
 )
 from panseg.functionals.dataprocessing.dataprocessing import (
@@ -40,6 +45,263 @@ from panseg.tasks import task_tracker, timepoint_map
 logger = logging.getLogger(__name__)
 
 _IMAGE_PAIR_OPERATIONS = frozenset({"add", "multiply", "subtract", "divide", "max"})
+_RESCALE_STREAMING_AXES = frozenset(
+    {"YX", "ZYX", "CYX", "CZYX", "TYX", "TZYX", "TCYX", "TCZYX"}
+)
+
+
+def _frame_layout_and_shape(image: PanSegImage) -> tuple[ImageLayout, tuple[int, ...]]:
+    """Layout and shape a frame-mapped body sees for this image."""
+    layout = image.image_layout
+    if image.is_timeseries:
+        time_axis = image.time_axis
+        assert time_axis is not None, "No time axis known!"
+        frame_layout = ImageLayout(layout.value.replace("T", ""))
+        frame_shape = tuple(
+            extent for index, extent in enumerate(image.shape) if index != time_axis
+        )
+        return frame_layout, frame_shape
+    return layout, tuple(image.shape)
+
+
+def _shape_task_factors(
+    image: PanSegImage, new_shape: tuple[int, ...]
+) -> tuple[tuple[float, ...], tuple[float, float, float], tuple[float, ...]]:
+    """Return eager data factors, voxel factors and spatial-only factors."""
+    layout, frame_shape = _frame_layout_and_shape(image)
+    if layout == ImageLayout.YX:
+        scaling_factor = (
+            new_shape[1] / frame_shape[0],
+            new_shape[2] / frame_shape[1],
+        )
+        spatial_scaling_factor = (1.0, scaling_factor[0], scaling_factor[1])
+    elif layout == ImageLayout.ZYX:
+        scaling_factor = (
+            new_shape[0] / frame_shape[0],
+            new_shape[1] / frame_shape[1],
+            new_shape[2] / frame_shape[2],
+        )
+        spatial_scaling_factor = scaling_factor
+    elif layout == ImageLayout.CYX:
+        scaling_factor = (
+            1.0,
+            new_shape[1] / frame_shape[1],
+            new_shape[2] / frame_shape[2],
+        )
+        spatial_scaling_factor = (1.0, scaling_factor[1], scaling_factor[2])
+    elif layout == ImageLayout.CZYX:
+        scaling_factor = (
+            1.0,
+            new_shape[0] / frame_shape[1],
+            new_shape[1] / frame_shape[2],
+            new_shape[2] / frame_shape[3],
+        )
+        spatial_scaling_factor = scaling_factor[1:]
+    elif layout == ImageLayout.ZCYX:
+        scaling_factor = (
+            new_shape[0] / frame_shape[0],
+            1.0,
+            new_shape[1] / frame_shape[2],
+            new_shape[2] / frame_shape[3],
+        )
+        spatial_scaling_factor = (
+            scaling_factor[0],
+            scaling_factor[2],
+            scaling_factor[3],
+        )
+    else:
+        raise ValueError(f"Unknown image layout {layout}")
+    spatial_factors = tuple(
+        scaling_factor[axis] for axis in layout.spatial_axis_indices
+    )
+    return scaling_factor, spatial_scaling_factor, spatial_factors
+
+
+def _voxel_size_task_factors(
+    image: PanSegImage,
+    new_voxels_size: tuple[float, float, float],
+    new_unit: str,
+) -> tuple[VoxelSize, tuple[float, ...], tuple[float, ...]]:
+    """Return new voxel size, eager data factors and spatial-only factors."""
+    new_voxel_size = VoxelSize(voxels_size=new_voxels_size, unit=new_unit)
+    spatial_scaling_factor = image.voxel_size.scalefactor_from_voxelsize(new_voxel_size)
+    layout, _frame_shape = _frame_layout_and_shape(image)
+    if layout == ImageLayout.YX:
+        scaling_factor = (spatial_scaling_factor[1], spatial_scaling_factor[2])
+    elif layout == ImageLayout.CYX:
+        scaling_factor = (
+            1.0,
+            spatial_scaling_factor[1],
+            spatial_scaling_factor[2],
+        )
+    elif layout == ImageLayout.ZYX:
+        scaling_factor = spatial_scaling_factor
+    elif layout == ImageLayout.CZYX:
+        scaling_factor = (1.0, *spatial_scaling_factor)
+    elif layout == ImageLayout.ZCYX:
+        scaling_factor = (
+            spatial_scaling_factor[0],
+            1.0,
+            *spatial_scaling_factor[1:],
+        )
+    else:
+        raise ValueError(f"Unknown image layout {layout}")
+    spatial_factors = tuple(
+        scaling_factor[axis] for axis in layout.spatial_axis_indices
+    )
+    return new_voxel_size, scaling_factor, spatial_factors
+
+
+def _check_spatial_rescale_streaming(
+    task_name: str,
+    image: Any,
+    spatial_factors: tuple[float, ...],
+    order: Any,
+) -> WorkingSet:
+    """Shared metadata-only streaming capability check for rescale tasks."""
+    if not isinstance(image, PanSegImage):
+        raise StreamingUnsupportedError(task_name, "image input is required")
+    if image.image_type == ImageType.LABEL and order != 0:
+        raise StreamingUnsupportedError(
+            task_name,
+            "label images require nearest-neighbour interpolation (order 0) "
+            f"in streaming mode, got order {order}",
+        )
+    if order not in SUPPORTED_STREAMING_RESAMPLE_ORDERS:
+        raise StreamingUnsupportedError(
+            task_name,
+            "streaming spatial resampling supports interpolation orders 0 and 1 "
+            f"only, got order {order}",
+        )
+    try:
+        layout = image.image_layout
+        spatial_axes = layout.spatial_axis_indices
+        spatial_shape = tuple(image.shape[axis] for axis in spatial_axes)
+        array = image.lazy_data
+        chunk_metadata = getattr(array, "chunks", None)
+        if isinstance(chunk_metadata, tuple):
+            spatial_chunks = tuple(
+                tuple(int(chunk) for chunk in chunk_metadata[axis])
+                for axis in spatial_axes
+            )
+        else:
+            spatial_chunks = tuple((int(image.shape[axis]),) for axis in spatial_axes)
+        plan = plan_spatial_resample(
+            spatial_shape,
+            spatial_factors,
+            order,
+            spatial_chunks=spatial_chunks,
+        )
+        if all(float(factor) == 1.0 for factor in spatial_factors):
+            return WorkingSet(unit_name="metadata-only identity spatial resampling")
+
+        time_axis = image.time_axis if image.is_timeseries else None
+        leading_axes = [
+            axis
+            for axis in range(len(image.shape))
+            if axis not in spatial_axes and axis != time_axis
+        ]
+        if isinstance(chunk_metadata, tuple):
+            leading_voxels = math.prod(
+                max(int(chunk) for chunk in chunk_metadata[axis])
+                for axis in leading_axes
+            )
+        else:
+            leading_voxels = math.prod(int(image.shape[axis]) for axis in leading_axes)
+        itemsize = np.dtype(image.dtype).itemsize
+        largest_block = max(
+            plan.blocks,
+            key=lambda block: (
+                math.prod(block.crop_shape) + math.prod(block.output_shape)
+            ),
+        )
+        return WorkingSet(
+            unit_name="one resampled output block",
+            decoded_input=leading_voxels
+            * math.prod(largest_block.crop_shape)
+            * itemsize,
+            output_buffers=leading_voxels
+            * math.prod(largest_block.output_shape)
+            * itemsize,
+        )
+    except (TypeError, ValueError, OverflowError) as error:
+        raise StreamingUnsupportedError(
+            task_name, f"invalid spatial resampling plan: {error}"
+        ) from error
+
+
+def _check_rescale_to_shape_streaming(kwargs: Mapping[str, Any]) -> WorkingSet:
+    image = kwargs.get("image")
+    if not isinstance(image, PanSegImage):
+        raise StreamingUnsupportedError(
+            "image_rescale_to_shape_task", "image input is required"
+        )
+    new_shape = kwargs.get("new_shape")
+    if new_shape is None:
+        raise StreamingUnsupportedError(
+            "image_rescale_to_shape_task", "new_shape is required"
+        )
+    try:
+        _, _, spatial_factors = _shape_task_factors(image, new_shape)
+    except Exception as error:
+        raise StreamingUnsupportedError(
+            "image_rescale_to_shape_task", f"invalid rescale parameters: {error}"
+        ) from error
+    return _check_spatial_rescale_streaming(
+        "image_rescale_to_shape_task",
+        image,
+        spatial_factors,
+        kwargs.get("order", 0),
+    )
+
+
+def _check_rescale_to_voxel_size_streaming(kwargs: Mapping[str, Any]) -> WorkingSet:
+    image = kwargs.get("image")
+    if not isinstance(image, PanSegImage):
+        raise StreamingUnsupportedError(
+            "image_rescale_to_voxel_size_task", "image input is required"
+        )
+    new_voxels_size = kwargs.get("new_voxels_size")
+    if new_voxels_size is None:
+        raise StreamingUnsupportedError(
+            "image_rescale_to_voxel_size_task", "new_voxels_size is required"
+        )
+    try:
+        _, _, spatial_factors = _voxel_size_task_factors(
+            image,
+            new_voxels_size,
+            kwargs.get("new_unit", "um"),
+        )
+    except Exception as error:
+        raise StreamingUnsupportedError(
+            "image_rescale_to_voxel_size_task",
+            f"invalid rescale parameters: {error}",
+        ) from error
+    return _check_spatial_rescale_streaming(
+        "image_rescale_to_voxel_size_task",
+        image,
+        spatial_factors,
+        kwargs.get("order", 0),
+    )
+
+
+def _rescale_task_data(
+    image: PanSegImage,
+    scaling_factor: tuple[float, ...],
+    spatial_factors: tuple[float, ...],
+    order: int,
+):
+    """Shared streaming lazy / eager spatial rescale data path."""
+    if is_streaming() and image.is_lazy:
+        if all(factor == 1.0 for factor in spatial_factors):
+            return image.lazy_data
+        return resample_lazy_array(
+            image.lazy_data,
+            spatial_factors,
+            order,
+            spatial_axes=image.image_layout.spatial_axis_indices,
+        )
+    return image_rescale(image.get_data(), scaling_factor, order=order)
 
 
 def _chunk_bytes_or_refuse(task_name: str, data: Any) -> int:
@@ -411,7 +673,12 @@ def set_t_spacing_task(
     return new_image
 
 
-@task_tracker
+@task_tracker(
+    streaming=StreamingCapability(
+        axes=_RESCALE_STREAMING_AXES,
+        check=_check_rescale_to_shape_streaming,
+    )
+)
 @timepoint_map
 def image_rescale_to_shape_task(
     image: PanSegImage, new_shape: tuple[int, ...], order: int = 0
@@ -423,45 +690,10 @@ def image_rescale_to_shape_task(
         new_shape (tuple[int, ...]): new shape of the image
         order (int): order of the interpolation
     """
-    if image.image_layout == ImageLayout.YX:
-        scaling_factor = (new_shape[1] / image.shape[0], new_shape[2] / image.shape[1])
-        spatial_scaling_factor = (1.0, scaling_factor[0], scaling_factor[1])
-    elif image.image_layout == ImageLayout.ZYX:
-        scaling_factor = (
-            new_shape[0] / image.shape[0],
-            new_shape[1] / image.shape[1],
-            new_shape[2] / image.shape[2],
-        )
-        spatial_scaling_factor = scaling_factor
-    elif image.image_layout == ImageLayout.CYX:
-        scaling_factor = (
-            1.0,
-            new_shape[1] / image.shape[1],
-            new_shape[2] / image.shape[2],
-        )
-        spatial_scaling_factor = (1.0, scaling_factor[1], scaling_factor[2])
-    elif image.image_layout == ImageLayout.CZYX:
-        scaling_factor = (
-            1.0,
-            new_shape[0] / image.shape[1],
-            new_shape[1] / image.shape[2],
-            new_shape[2] / image.shape[3],
-        )
-        spatial_scaling_factor = scaling_factor[1:]
-    elif image.image_layout == ImageLayout.ZCYX:
-        scaling_factor = (
-            new_shape[0] / image.shape[0],
-            1.0,
-            new_shape[1] / image.shape[2],
-            new_shape[2] / image.shape[3],
-        )
-        spatial_scaling_factor = (
-            scaling_factor[0],
-            scaling_factor[2],
-            scaling_factor[3],
-        )
-
-    out_data = image_rescale(image.get_data(), scaling_factor, order=order)
+    scaling_factor, spatial_scaling_factor, spatial_factors = _shape_task_factors(
+        image, new_shape
+    )
+    out_data = _rescale_task_data(image, scaling_factor, spatial_factors, order=order)
 
     if image.has_valid_voxel_size():
         out_voxel_size = image.voxel_size.voxelsize_from_factor(spatial_scaling_factor)
@@ -474,7 +706,12 @@ def image_rescale_to_shape_task(
     return new_image
 
 
-@task_tracker
+@task_tracker(
+    streaming=StreamingCapability(
+        axes=_RESCALE_STREAMING_AXES,
+        check=_check_rescale_to_voxel_size_streaming,
+    )
+)
 @timepoint_map
 def image_rescale_to_voxel_size_task(
     image: PanSegImage,
@@ -493,23 +730,10 @@ def image_rescale_to_voxel_size_task(
         order (int): order of the interpolation
 
     """
-    new_voxel_size = VoxelSize(voxels_size=new_voxels_size, unit=new_unit)
-    spatial_scaling_factor = image.voxel_size.scalefactor_from_voxelsize(new_voxel_size)
-
-    if image.image_layout == ImageLayout.YX:
-        scaling_factor = (spatial_scaling_factor[1], spatial_scaling_factor[2])
-    elif image.image_layout == ImageLayout.CYX:
-        scaling_factor = (1.0, spatial_scaling_factor[1], spatial_scaling_factor[2])
-    elif image.image_layout == ImageLayout.ZYX:
-        scaling_factor = spatial_scaling_factor
-    elif image.image_layout == ImageLayout.CZYX:
-        scaling_factor = (1.0, *spatial_scaling_factor)
-    elif image.image_layout == ImageLayout.ZCYX:
-        scaling_factor = (spatial_scaling_factor[0], 1.0, *spatial_scaling_factor[1:])
-    else:
-        raise ValueError(f"Unknown image layout {image.image_layout}")
-
-    out_data = image_rescale(image.get_data(), scaling_factor, order=order)
+    new_voxel_size, scaling_factor, spatial_factors = _voxel_size_task_factors(
+        image, new_voxels_size, new_unit
+    )
+    out_data = _rescale_task_data(image, scaling_factor, spatial_factors, order=order)
     new_image = image.derive_new(
         out_data, name=f"{image.name}_rescaled", voxel_size=new_voxel_size
     )

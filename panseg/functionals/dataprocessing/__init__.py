@@ -33,12 +33,30 @@ from panseg.functionals.dataprocessing.labelprocessing import (
     set_biggest_instance_to_zero,
     set_value_to_value,
 )
+from panseg.functionals.dataprocessing.spatial_resampling import (
+    SUPPORTED_STREAMING_RESAMPLE_ORDERS,
+    SpatialResampleAxisBlock,
+    SpatialResampleAxisPlan,
+    SpatialResampleBlock,
+    SpatialResamplePlan,
+    apply_resample_block,
+    plan_spatial_resample,
+    resample_lazy_array,
+)
 
 # Use __all__ to let type checkers know what is part of the public API.
 __all__ = [
     # dataprocessing
     "image_gaussian_smoothing",
     "image_rescale",
+    "apply_resample_block",
+    "plan_spatial_resample",
+    "resample_lazy_array",
+    "SUPPORTED_STREAMING_RESAMPLE_ORDERS",
+    "SpatialResampleAxisBlock",
+    "SpatialResampleAxisPlan",
+    "SpatialResampleBlock",
+    "SpatialResamplePlan",
     "image_median",
     "compute_scaling_factor",
     "compute_scaling_voxelsize",

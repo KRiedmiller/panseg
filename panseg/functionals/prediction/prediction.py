@@ -1,7 +1,8 @@
 import logging
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, assert_never
+from typing import Any, Literal, assert_never
 
 import numpy as np
 import torch
@@ -14,6 +15,7 @@ from bioimageio.spec import load_model_description
 from bioimageio.spec.model import v0_4, v0_5
 from bioimageio.spec.model.v0_5 import TensorId
 
+from panseg import FILE_BEST_MODEL_PYTORCH, FILE_CONFIG_TRAIN_YAML
 from panseg.core.zoo import model_zoo, resolve_bioimageio_source
 from panseg.functionals.dataprocessing.dataprocessing import (
     ImageLayout,
@@ -25,10 +27,12 @@ from panseg.functionals.precision import AmpSetting, validate_amp
 from panseg.functionals.prediction.utils.array_dataset import ArrayDataset, pad_to_shape
 from panseg.functionals.prediction.utils.array_predictor import ArrayPredictor
 from panseg.functionals.prediction.utils.size_finder import (
+    derive_cpu_patch_and_halo_shapes,
     find_feasible_patch_and_halo_shapes,
 )
 from panseg.functionals.prediction.utils.slice_builder import SliceBuilder
 from panseg.functionals.training.augs import get_test_augmentations
+from panseg.utils import load_config
 
 logger = logging.getLogger(__name__)
 
@@ -285,6 +289,137 @@ class NativeUNetPlan:
     amp: AmpSetting
 
 
+@dataclass(frozen=True)
+class NativeUNetMetadata:
+    """Native U-Net metadata resolved without allocating a model or weights."""
+
+    source: Literal["config_path", "model_name", "model_id"]
+    model_config: dict[str, Any]
+    geometry: ModelGeometry
+    config_path: Path | None = None
+    weights_path: Any | None = None
+    model_name: str | None = None
+    model_id: str | None = None
+    model_update: bool = False
+    bioimageio_description: Any | None = None
+
+
+def _bioimageio_source_is_local(source: Any) -> bool:
+    try:
+        return isinstance(source, (str, Path)) and Path(source).exists()
+    except OSError:
+        return False
+
+
+def load_native_unet_metadata(
+    model_name: str | None,
+    model_id: str | None,
+    model_update: bool = False,
+    config_path: Path | None = None,
+    model_weights_path: Path | None = None,
+    *,
+    allow_metadata_fetch: bool = True,
+) -> NativeUNetMetadata | None:
+    """Load native U-Net config metadata and derive its geometry without a model.
+
+    No ``nn.Module`` is instantiated, no parameters are allocated and no
+    weights are downloaded. With ``allow_metadata_fetch=False`` (task-dispatch
+    admission) no file fetch or network access is attempted either: a zoo
+    model whose config is not already local, or a remote BioImage.IO source,
+    returns None so admission can defer to execution's recheck. With
+    ``allow_metadata_fetch=True`` execution may fetch only the model config /
+    BioImage.IO description metadata (never weights) before rechecking the
+    working unit and constructing the model.
+    """
+    if config_path is not None:
+        path = Path(config_path)
+        config = load_config(path)
+        model_config = dict(config["model"])
+        weights_path = (
+            Path(model_weights_path)
+            if model_weights_path is not None
+            else path.parent / FILE_BEST_MODEL_PYTORCH
+        )
+        return NativeUNetMetadata(
+            source="config_path",
+            model_config=model_config,
+            geometry=ModelGeometry.from_unet_config(model_config),
+            config_path=path,
+            weights_path=weights_path,
+        )
+
+    if model_id is not None:
+        if not allow_metadata_fetch and not _bioimageio_source_is_local(model_id):
+            return None
+        description = model_zoo.load_bioimageio_model_description(model_id)
+        model_config = model_zoo.bioimageio_model_config(description, model_id)
+        return NativeUNetMetadata(
+            source="model_id",
+            model_config=model_config,
+            geometry=ModelGeometry.from_unet_config(model_config),
+            model_id=model_id,
+            bioimageio_description=description,
+        )
+
+    if model_name is not None:
+        path = model_zoo.local_model_config_path(model_name)
+        if path is None:
+            if not allow_metadata_fetch:
+                return None
+            path = model_zoo.ensure_model_config(model_name, model_update=model_update)
+        elif allow_metadata_fetch and model_update:
+            # Execution refreshes config metadata only (never weights) before
+            # resolving the plan; dispatch keeps using the already-local copy.
+            path = model_zoo.ensure_model_config(model_name, model_update=model_update)
+        config = load_config(path)
+        model_config = dict(config["model"])
+        return NativeUNetMetadata(
+            source="model_name",
+            model_config=model_config,
+            geometry=ModelGeometry.from_unet_config(model_config),
+            config_path=path,
+            model_name=model_name,
+            model_update=model_update,
+        )
+
+    raise ValueError(
+        "Either `model_name` or `model_id` or `model_path` must be provided."
+    )
+
+
+def load_native_unet_weights_from_metadata(metadata: NativeUNetMetadata, model):
+    """Fetch/return the weights source for an already-constructed model.
+
+    For a BioImage.IO source the weights download happens here, after the
+    working-unit check; config-path and zoo weights resolve to local paths.
+    """
+    if metadata.source == "config_path":
+        return metadata.weights_path
+    if metadata.source == "model_name":
+        if metadata.model_name is None:
+            raise AssertionError("model_name metadata is missing its model name")
+        return model_zoo.ensure_model_weights(
+            metadata.model_name, model_update=metadata.model_update
+        )
+    if metadata.source == "model_id":
+        return model_zoo.bioimageio_weights_reader(metadata.bioimageio_description)
+    raise AssertionError(f"Unknown metadata source {metadata.source!r}")
+
+
+def create_native_unet_model_from_metadata(metadata: NativeUNetMetadata):
+    """Construct the native architecture from loaded metadata, without weights."""
+    return model_zoo.create_model_from_config(dict(metadata.model_config))
+
+
+def create_native_unet_from_metadata(metadata: NativeUNetMetadata):
+    """Construct the native architecture after admission, then get weights.
+
+    Returns the model and its weights reader/path.
+    """
+    model = create_native_unet_model_from_metadata(metadata)
+    return model, load_native_unet_weights_from_metadata(metadata, model)
+
+
 def load_native_unet_architecture(
     model_name: str | None,
     model_id: str | None,
@@ -327,29 +462,10 @@ def load_native_unet_weights(model, model_path) -> None:
     model.load_state_dict(state)
 
 
-def resolve_native_unet_plan(
-    input_shape: tuple[int, ...],
-    input_layout: str | ImageLayout,
-    model,
-    model_config: Mapping[str, Any],
-    patch: tuple[int, int, int] | None = None,
-    patch_halo: tuple[int, int, int] | None = None,
-    device: str = "cuda",
-    *,
-    amp: AmpSetting = "auto",
-    channels_last_3d: bool = False,
-    log_plan: bool = True,
-) -> NativeUNetPlan:
-    """Resolve the native patch/halo/domain plan for one spatial input frame.
-
-    Only metadata and the model architecture are read; input pixels are never
-    touched. Both `unet_prediction` and streaming prediction use this planner so
-    automatic/manual patch, halo, geometry, increment, stride and alignment stay
-    identical.
-    """
+def _raw_shape_for_layout(
+    input_shape: tuple[int, ...], input_layout: str | ImageLayout
+) -> tuple[tuple[int, int, int], str]:
     layout = str(getattr(input_layout, "value", input_layout))
-    amp = validate_amp(amp)
-
     if layout == "YX":
         raw_shape = (1,) + tuple(input_shape)
     elif layout == "ZYX":
@@ -360,15 +476,36 @@ def resolve_native_unet_plan(
         raw_shape = tuple(input_shape[1:])
     else:
         raise ValueError(f"Unsupported input layout {input_layout!r}")
-
     assert len(raw_shape) == 3
-    raw_shape = (int(raw_shape[0]), int(raw_shape[1]), int(raw_shape[2]))
+    return (
+        (int(raw_shape[0]), int(raw_shape[1]), int(raw_shape[2])),
+        layout,
+    )
 
-    # One architecture traversal per prediction: the default halo, the
-    # pre-probe checks and the final validation all share this geometry.
-    geometry = model_geometry(model)
-    in_channels = int(model_config["in_channels"])
-    out_channels = int(model_config["out_channels"])
+
+def _build_native_unet_plan(
+    input_shape: tuple[int, ...],
+    input_layout: str | ImageLayout,
+    geometry: ModelGeometry,
+    in_channels: int,
+    out_channels: int,
+    patch: tuple[int, int, int] | None,
+    patch_halo: tuple[int, int, int] | None,
+    device: str,
+    *,
+    amp: AmpSetting,
+    channels_last_3d: bool,
+    log_plan: bool,
+    find_patch: Callable[
+        [tuple[int, int, int], tuple[int, int, int]],
+        tuple[tuple[int, int, int], tuple[int, int, int]],
+    ]
+    | None,
+) -> NativeUNetPlan:
+    amp = validate_amp(amp)
+    raw_shape, layout = _raw_shape_for_layout(input_shape, input_layout)
+    in_channels = int(in_channels)
+    out_channels = int(out_channels)
     user_halo = patch_halo is not None
     if patch_halo is None:
         patch_halo = geometry.halo
@@ -392,16 +529,9 @@ def resolve_native_unet_plan(
                 f"Using the manually specified halo {patch_halo} while deriving a "
                 "phase-aligned patch."
             )
-        patch, patch_halo = find_feasible_patch_and_halo_shapes(
-            model,
-            in_channels,
-            domain_shape,
-            patch_halo,
-            device,
-            amp=amp,
-            channels_last_3d=channels_last_3d,
-            geometry=geometry,
-        )
+        if find_patch is None:
+            raise RuntimeError("auto-patch resolution requires a patch finder")
+        patch, patch_halo = find_patch(domain_shape, patch_halo)
 
     geometry.check_patch(patch, patch_halo)
     patch = (int(patch[0]), int(patch[1]), int(patch[2]))
@@ -441,6 +571,112 @@ def resolve_native_unet_plan(
         model_is_2d=geometry.is_2d,
         auto_patch=auto_patch,
         amp=amp,
+    )
+
+
+def resolve_native_unet_plan(
+    input_shape: tuple[int, ...],
+    input_layout: str | ImageLayout,
+    model,
+    model_config: Mapping[str, Any],
+    patch: tuple[int, int, int] | None = None,
+    patch_halo: tuple[int, int, int] | None = None,
+    device: str = "cuda",
+    *,
+    amp: AmpSetting = "auto",
+    channels_last_3d: bool = False,
+    log_plan: bool = True,
+) -> NativeUNetPlan:
+    """Resolve the native patch/halo/domain plan for one spatial input frame.
+
+    Only metadata and the model architecture are read; input pixels are never
+    touched. Both `unet_prediction` and streaming prediction use this planner so
+    automatic/manual patch, halo, geometry, increment, stride and alignment stay
+    identical.
+    """
+    amp = validate_amp(amp)
+    # One architecture traversal per prediction: the default halo, the
+    # pre-probe checks and the final validation all share this geometry.
+    geometry = model_geometry(model)
+    in_channels = int(model_config["in_channels"])
+    out_channels = int(model_config["out_channels"])
+
+    def find_patch(domain_shape, min_halo_shape):
+        return find_feasible_patch_and_halo_shapes(
+            model,
+            in_channels,
+            domain_shape,
+            min_halo_shape,
+            device,
+            amp=amp,
+            channels_last_3d=channels_last_3d,
+            geometry=geometry,
+        )
+
+    return _build_native_unet_plan(
+        input_shape,
+        input_layout,
+        geometry,
+        in_channels,
+        out_channels,
+        patch,
+        patch_halo,
+        device,
+        amp=amp,
+        channels_last_3d=channels_last_3d,
+        log_plan=log_plan,
+        find_patch=find_patch,
+    )
+
+
+def resolve_native_unet_plan_from_metadata(
+    metadata: NativeUNetMetadata,
+    input_shape: tuple[int, ...],
+    input_layout: str | ImageLayout,
+    patch: tuple[int, int, int] | None = None,
+    patch_halo: tuple[int, int, int] | None = None,
+    device: str = "cuda",
+    *,
+    amp: AmpSetting = "auto",
+    channels_last_3d: bool = False,
+    log_plan: bool = True,
+) -> NativeUNetPlan | None:
+    """Resolve the native plan from metadata only, or defer device probing.
+
+    Explicit patch/halo plans, and automatic patch derivation on CPU (whose
+    model-input budget is a fixed constant), are resolved exactly without
+    creating a model or probing a device. Automatic patch derivation on a
+    non-CPU device depends on the real model's device-memory probe, so this
+    returns ``None`` after validating layout/input metadata; the streaming body
+    resolves that plan once in execution and rechecks the working unit before
+    loading weights.
+    """
+    layout = str(getattr(input_layout, "value", input_layout))
+    geometry = metadata.geometry
+    if patch is None and device != "cpu":
+        raw_shape, _ = _raw_shape_for_layout(input_shape, layout)
+        geometry.check_input(raw_shape)
+        return None
+
+    find_patch = None
+    if patch is None:
+        find_patch = lambda domain_shape, halo: derive_cpu_patch_and_halo_shapes(
+            geometry, domain_shape, halo
+        )
+
+    return _build_native_unet_plan(
+        input_shape,
+        input_layout,
+        geometry,
+        int(metadata.model_config["in_channels"]),
+        int(metadata.model_config["out_channels"]),
+        patch,
+        patch_halo,
+        device,
+        amp=amp,
+        channels_last_3d=channels_last_3d,
+        log_plan=log_plan,
+        find_patch=find_patch,
     )
 
 

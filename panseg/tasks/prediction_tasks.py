@@ -46,7 +46,10 @@ def unet_prediction_task(
         single_batch_mode (bool): whether to use a single batch for prediction
         device (str): the computation device ('cpu', 'cuda', etc.)
         model_update (bool): whether to update the model to the latest version
-        _tracker: Tracker of progress bar. Not used in workflow as it starts with `_`
+        _tracker: Tracker of progress bar. Not used in workflow as it starts with `_`.
+            In streaming mode accelerator batching, compile, retry and progress
+            reporting are deferred to ticket 31: the streaming path ignores
+            this tracker and reports no task progress yet.
     """
     input_layout = image.image_layout
 

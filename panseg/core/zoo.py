@@ -477,6 +477,29 @@ class ModelZoo:
         self.check_models(model_name, config_only=True)
         return PATH_PANSEG_MODELS / model_name / FILE_CONFIG_TRAIN_YAML
 
+    def local_model_config_path(self, model_name: str) -> Optional[Path]:
+        """Path to an already-present zoo config, or None without downloading.
+
+        Metadata-only streaming admission uses this to inspect a local model
+        configuration without triggering ``check_models`` file fetches.
+        """
+        path = PATH_PANSEG_MODELS / model_name / FILE_CONFIG_TRAIN_YAML
+        return path if path.is_file() else None
+
+    def ensure_model_config(self, model_name: str, model_update: bool = False) -> Path:
+        """Ensure a zoo model's config file exists, downloading config only."""
+        self.check_models(model_name, update_files=model_update, config_only=True)
+        return PATH_PANSEG_MODELS / model_name / FILE_CONFIG_TRAIN_YAML
+
+    def ensure_model_weights(self, model_name: str, model_update: bool = False) -> Path:
+        """Ensure a zoo model's weights file exists, downloading after admission."""
+        self.check_models(model_name, update_files=model_update, config_only=False)
+        return PATH_PANSEG_MODELS / model_name / FILE_BEST_MODEL_PYTORCH
+
+    def create_model_from_config(self, model_config: dict):
+        """Create a native model instance from an already-loaded config dict."""
+        return self._create_model_by_config(model_config)
+
     def get_model_config_by_name(self, model_name: str) -> dict:
         """Load the training configuration for a model in zoo."""
         config_path = self._get_model_config_path_by_name(model_name)
@@ -509,11 +532,10 @@ class ModelZoo:
         logger_zoo.info(f"Loaded model from PanSeg zoo: {model_name}")
         return self.get_model_by_config_path(config_path, model_weights_path)
 
-    def get_model_by_id(self, model_id: str):
-        """Load model from BioImage.IO Model Zoo.
+    def load_bioimageio_model_description(self, model_id: str):
+        """Load and validate a BioImage.IO model description (metadata only).
 
-        `model_id` is a bioimage.io model ID such as 'efficient-chipmunk', or the
-        URL or path of an RDF or model package.
+        Does not instantiate the architecture or download weights.
         """
         rdf_source = resolve_bioimageio_source(model_id)
         model_description = load_description(rdf_source, perform_io_checks=False)
@@ -535,7 +557,12 @@ class ModelZoo:
         # Check `model_description.weights` has `pytorch_state_dict`
         if model_description.weights.pytorch_state_dict is None:
             raise ValueError(f"Model {model_id} does not have PyTorch weights")
+        return model_description
 
+    def bioimageio_model_config(
+        self, model_description, model_id: str = "model"
+    ) -> dict:
+        """Native architecture config embedded in a BioImage.IO description."""
         # Spec format version v0.4 and v0.5 have different designs to store model architecture
         if isinstance(
             model_description, ModelDescr_v0_4
@@ -561,7 +588,7 @@ class ModelZoo:
             f"Got {architecture_callable} model with kwargs {architecture_kwargs}."
         )
 
-        # Create model from architecture and kwargs
+        # Create model config from architecture and kwargs
         architecture = str(
             architecture_callable
         )  # e.g. 'panseg.functionals.training.model.UNet3D'
@@ -576,15 +603,31 @@ class ModelZoo:
             "final_sigmoid": True,
         }
         model_config.update(architecture_kwargs)
-        model = self._create_model_by_config(model_config)
+        logger_zoo.info(
+            f"Loaded model metadata for BioImage.IO Model Zoo: {model_id}: {model_config}"
+        )
+        return model_config
+
+    def bioimageio_weights_reader(self, model_description) -> io.BytesIO:
+        """Download verified BioImage.IO weights into an in-memory reader."""
         # The file description carries the sha256, so the download is verified and
         # cached. torch.load needs `readline` for PyTorch's legacy (non-zip) format,
         # which the downloaded reader lacks.
-        model_weights_path = io.BytesIO(
-            download(model_description.weights.pytorch_state_dict).read()
-        )
+        return io.BytesIO(download(model_description.weights.pytorch_state_dict).read())
 
-        logger_zoo.info(f"Created {architecture} model with kwargs {model_config}.")
+    def get_model_by_id(self, model_id: str):
+        """Load model from BioImage.IO Model Zoo.
+
+        `model_id` is a bioimage.io model ID such as 'efficient-chipmunk', or the
+        URL or path of an RDF or model package.
+        """
+        model_description = self.load_bioimageio_model_description(model_id)
+        model_config = self.bioimageio_model_config(model_description, model_id)
+        model = self._create_model_by_config(model_config)
+        model_weights_path = self.bioimageio_weights_reader(model_description)
+        logger_zoo.info(
+            f"Created {model_config['name']} model with kwargs {model_config}."
+        )
         logger_zoo.info(f"Loaded model from BioImage.IO Model Zoo: {model_id}")
         return model, model_config, model_weights_path
 

@@ -10,6 +10,7 @@ layout in a way the replay has no rule for. Any new block type in
 will fail closed rather than under-approximate the reach.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from torch import nn
@@ -19,6 +20,7 @@ from panseg.functionals.training.model import (
     Decoder,
     Encoder,
     InterpolateUpsampling,
+    number_of_features_per_level,
 )
 
 _POOLING_2D = (nn.MaxPool2d, nn.AvgPool2d)
@@ -317,3 +319,86 @@ def touches_axis(op: Conv | Pool, axis: int) -> bool:
     if isinstance(op, Conv):
         return op.radii[axis] > 0
     return op.kernels[axis] > 1 or op.strides[axis] > 1
+
+
+# Native architectures whose config fully determines the spatial layer graph.
+_NATIVE_UNET_2D = frozenset({"UNet2D", "UNet2DProbabilities"})
+_NATIVE_UNET_3D = frozenset({"UNet3D", "UNet3DProbabilities"})
+
+
+def unet_ops_from_config(
+    model_config: Mapping,
+) -> tuple[list[Op], bool]:
+    """Replay operations of a native U-Net config without allocating modules.
+
+    The native ``UNet2D``/``UNet3D`` families (including the export-only
+    probabilities variants) always build the same block topology from
+    ``f_maps``, two 3x3 convolutions per encoder/decoder level, 2x2 pooling
+    between encoder levels, nearest-neighbour upsampling between decoder levels
+    and a 1x1 final convolution.  Returning those operations lets metadata-only
+    admission derive the exact same :class:`ModelGeometry` as an instantiated
+    model, with no parameter allocation.
+
+    Raises:
+        NotImplementedError: for an architecture name outside the native U-Net
+            families, or a convolution padding the replay does not model.
+        ValueError: for malformed ``f_maps`` metadata.
+    """
+    if not isinstance(model_config, Mapping):
+        raise ValueError("model config must be a mapping")
+    name = str(model_config.get("name", ""))
+    if name in _NATIVE_UNET_2D:
+        is_2d = True
+    elif name in _NATIVE_UNET_3D:
+        is_2d = False
+    else:
+        raise NotImplementedError(
+            f"Cannot derive native U-Net geometry from config architecture {name!r}"
+        )
+
+    f_maps = model_config.get("f_maps", 64)
+    num_levels = int(model_config.get("num_levels", 4))
+    if isinstance(f_maps, int):
+        f_maps = number_of_features_per_level(f_maps, num_levels=num_levels)
+    if not isinstance(f_maps, (list, tuple)) or len(f_maps) <= 1:
+        raise ValueError("Native U-Net config requires at least two f_maps levels")
+    levels = len(f_maps)
+
+    # UNet2D/UNet3D take only `conv_padding`; the convolution and pooling
+    # kernels are fixed at 3 and 2 in AbstractUNet's constructor call.
+    kernel = 3
+    pool_kernel = 2
+    conv_padding = model_config.get("conv_padding", 1)
+    expected_padding = kernel // 2
+    if isinstance(conv_padding, (list, tuple)):
+        padding_ok = all(int(part) == expected_padding for part in conv_padding)
+    else:
+        padding_ok = conv_padding == expected_padding
+    if not padding_ok:
+        raise NotImplementedError(
+            f"Model geometry does not model convolution padding={conv_padding}; "
+            f"only padding=kernel_size // 2 (here {expected_padding}) preserves "
+            "the size."
+        )
+
+    axes = _AXES_2D if is_2d else _AXES_3D
+    conv_radii = _full_axes(kernel, axes, 1)
+    conv_radii = (conv_radii[0] // 2, conv_radii[1] // 2, conv_radii[2] // 2)
+    pool = Pool(
+        kernels=_full_axes(pool_kernel, axes, 1),
+        strides=_full_axes(pool_kernel, axes, 1),
+    )
+    conv = Conv(radii=conv_radii)
+
+    ops: list[Op] = []
+    for level in range(levels):
+        if level > 0:
+            ops.append(pool)
+        ops.extend((conv, conv))
+        if level < levels - 1:
+            ops.append(SaveSkip())
+    for _ in range(levels - 1):
+        ops.append(JoinEncoderSkip())
+        ops.extend((conv, conv))
+    ops.append(Conv(radii=(0, 0, 0)))  # final 1x1 convolution
+    return ops, is_2d

@@ -267,9 +267,14 @@ def _reduction_scratch_bytes(
     block_voxels: int, label_itemsize: int, *, foreground: bool
 ) -> int:
     # Bounded per-block temporary storage for unique/inverse/sum reductions.
+    # np.unique(return_counts=True) internally holds labels, an inverse/count
+    # index and mask temporaries (~2*itemsize+17 bytes per voxel); the
+    # foreground path additionally keeps return_inverse (~3*itemsize+25).
+    # Charge conservative per-voxel bounds with fixed headroom.
+    label_itemsize = int(label_itemsize)
     if foreground:
-        return int(block_voxels) * (int(label_itemsize) + 32)
-    return int(block_voxels) * (int(label_itemsize) + 16)
+        return int(block_voxels) * (3 * label_itemsize + 32)
+    return int(block_voxels) * (2 * label_itemsize + 32)
 
 
 def _apply_scratch_bytes(block_voxels: int, output_itemsize: int) -> int:
@@ -449,6 +454,7 @@ class _LabelTransformBudget:
         *,
         table_bytes: int = 0,
         lookup_bytes: int = 0,
+        transient_bytes: int = 0,
         context: str | None = None,
     ) -> None:
         if not self.streaming_enabled:
@@ -470,6 +476,7 @@ class _LabelTransformBudget:
                 self.block_scratch
                 + int(table_bytes)
                 + int(lookup_bytes) * self.lookup_count
+                + int(transient_bytes)
             ),
         )
         with execution_mode(True):
@@ -704,8 +711,8 @@ def _collect_label_statistics(
     if foreground_volume is not None:
         arrays.append(foreground_volume.array)
     plan = _label_block_plan(arrays)
-    stats = _SparseLabelStats(label_dtype, with_sums=(mode == "foreground_filter"))
     budget.check(context="before label statistics pass")
+    stats = _SparseLabelStats(label_dtype, with_sums=(mode == "foreground_filter"))
     for selection in _iter_boundary_selections(plan.boundaries):
         budget.check(
             table_bytes=stats.nbytes,
@@ -740,6 +747,41 @@ def _collect_label_statistics(
     return stats.freeze()
 
 
+def _largest_eligible_label(
+    labels: np.ndarray,
+    counts: np.ndarray,
+    *,
+    instance_could_be_zero: bool,
+) -> np.generic:
+    """Argmax label without copying the eligible label/count arrays.
+
+    Labels are sorted ascending and unique. When zero is excluded it is
+    skipped via slicing views; np.argmax returns the first maximum so ties
+    break toward the first sorted label ID, matching eager np.unique/argmax.
+    """
+    if labels.size == 0:
+        raise ValueError("attempt to get argmax of an empty sequence")
+    if instance_could_be_zero:
+        return labels[int(np.argmax(counts))]
+    zero_position = int(np.searchsorted(labels, 0))
+    if zero_position >= labels.size or labels[zero_position] != 0:
+        return labels[int(np.argmax(counts))]
+    left_counts = counts[:zero_position]
+    right_start = zero_position + 1
+    right_counts = counts[right_start:]
+    if left_counts.size == 0 and right_counts.size == 0:
+        raise ValueError("attempt to get argmax of an empty sequence")
+    if left_counts.size == 0:
+        return labels[right_start + int(np.argmax(right_counts))]
+    if right_counts.size == 0:
+        return labels[int(np.argmax(left_counts))]
+    left_index = int(np.argmax(left_counts))
+    right_index = right_start + int(np.argmax(right_counts))
+    if counts[left_index] >= counts[right_index]:
+        return labels[left_index]
+    return labels[right_index]
+
+
 def _build_biggest_lookup(
     statistics: _LabelStatistics,
     *,
@@ -750,27 +792,27 @@ def _build_biggest_lookup(
 ) -> _SparseLookup:
     labels = statistics.labels
     counts = statistics.counts
-    if instance_could_be_zero:
-        eligible_labels = labels
-        eligible_counts = counts
-    else:
-        eligible_mask = labels != 0
-        eligible_labels = labels[eligible_mask]
-        eligible_counts = counts[eligible_mask]
-    if eligible_labels.size == 0:
+    if labels.size == 0 or (
+        not instance_could_be_zero and labels.size == 1 and labels[0] == 0
+    ):
         raise ValueError("attempt to get argmax of an empty sequence")
-    # np.argmax returns the first maximum; labels are sorted ascending so ties
-    # break toward the first sorted label ID, matching eager np.unique/argmax.
-    largest_index = int(np.argmax(eligible_counts))
-    largest_label = eligible_labels[largest_index]
 
     label_dtype = np.dtype(label_dtype)
     output_dtype = np.dtype(output_dtype)
     lookup_bytes = int(labels.size) * _lookup_entry_bytes(label_dtype, output_dtype)
+    # Eligible-label selection is view-only. The remaining transient before
+    # the lookup table allocation is the boolean comparison mask in
+    # `new_labels[labels == largest_label]`, one byte per sparse label.
     budget.check(
         table_bytes=statistics.nbytes,
         lookup_bytes=lookup_bytes,
+        transient_bytes=int(labels.size),
         context="sparse label lookup table",
+    )
+    largest_label = _largest_eligible_label(
+        labels,
+        counts,
+        instance_could_be_zero=instance_could_be_zero,
     )
     new_labels = labels.astype(output_dtype, copy=True)
     new_labels[labels == largest_label] = 0

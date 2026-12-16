@@ -33,7 +33,10 @@ from panseg.core.streaming import (
 )
 from panseg.functionals.dataprocessing import label_transform_working_set
 from panseg.functionals.dataprocessing.labelprocessing import (
+    _build_biggest_lookup,
+    _LabelStatistics,
     _LabelTransformBudget,
+    _reduction_scratch_bytes,
     _SparseLabelStats,
     relabel_segmentation,
     set_biggest_instance_to_zero,
@@ -1089,12 +1092,14 @@ def test_foreground_outputs_share_single_statistics_pass():
     seg_source.reset()
     kept_alone.lazy_data.compute(scheduler="single-threaded")
     kept_alone_reads = fg_source.request_count
+    kept_alone_seg_reads = seg_source.request_count
 
     _, removed_alone = build()
     fg_source.reset()
     seg_source.reset()
     removed_alone.lazy_data.compute(scheduler="single-threaded")
     removed_alone_reads = fg_source.request_count
+    removed_alone_seg_reads = seg_source.request_count
 
     kept_both, removed_both = build()
     fg_source.reset()
@@ -1105,16 +1110,21 @@ def test_foreground_outputs_share_single_statistics_pass():
         scheduler="single-threaded",
     )
     both_reads = fg_source.request_count
+    both_seg_reads = seg_source.request_count
 
     # Four 2x2 statistics blocks: each foreground input block is read once
     # for the shared statistics task, whether one or both outputs are computed.
+    # Segmentation blocks are read once by statistics and once by the rewrite
+    # pass, so 8 reads of 4 distinct blocks for every output combination.
     assert kept_alone_reads == removed_alone_reads == both_reads == 4
     assert both_reads < kept_alone_reads + removed_alone_reads
-    distinct_regions = {
-        tuple((entry.start, entry.stop) for entry in region)
-        for region in fg_source.requests
-    }
-    assert len(distinct_regions) == 4
+    assert kept_alone_seg_reads == removed_alone_seg_reads == both_seg_reads == 8
+    for source in (fg_source, seg_source):
+        distinct_regions = {
+            tuple((entry.start, entry.stop) for entry in region)
+            for region in source.requests
+        }
+        assert len(distinct_regions) == 4
 
 
 # --- Structural admission, lazy graph, and sparse table budget checks ---
@@ -1232,8 +1242,9 @@ def test_sparse_table_budget_refusal_before_staged_writes(task, low_budget):
         segmentation_data, "YX", name="seg", chunks=(2, 2)
     )
     sink = _CountingStagingSink()
-    # Base dispatch working unit is 8 decoded + 8 output + 4*(2+16)=72 scratch
-    # = 88 bytes for biggest; foreground adds the foreground chunk.
+    # Base dispatch working unit is 8 decoded + 8 output + 4*(2*2+32)=144
+    # reduction scratch = 160 bytes for biggest; foreground adds the foreground
+    # chunk (16), a second output block (8) and dual apply scratch.
     if task == "biggest":
         working_set = label_transform_working_set(
             [seg.lazy_data], time_axes=(None,), foreground=False
@@ -1301,12 +1312,18 @@ def test_label_transform_working_set_estimates_apply_scratch_and_dual_outputs(
     block_voxels = 4
     label_itemsize = np.dtype(np.uint16).itemsize
     apply_scratch = block_voxels * (17 + 2 * label_itemsize)
+    biggest_reduction_scratch = _reduction_scratch_bytes(
+        block_voxels, label_itemsize, foreground=False
+    )
+    assert biggest_reduction_scratch == block_voxels * (2 * label_itemsize + 32)
+    assert biggest_reduction_scratch > apply_scratch
     biggest_working_set = label_transform_working_set(
         [seg.lazy_data], time_axes=(None,), foreground=False
     )
-    assert biggest_working_set.task_scratch == apply_scratch
+    assert biggest_working_set.task_scratch == biggest_reduction_scratch
     # The old 4*(itemsize+16)=72 scratch estimate gave an 88-byte unit; the
-    # apply temporaries need 84 scratch bytes (100 total) and must refuse.
+    # np.unique reduction temporaries need 144 scratch bytes (160 total) and
+    # must refuse.
     old_biggest_total = 8 + 8 + block_voxels * (label_itemsize + 16)
     low_budget(old_biggest_total)
     with streaming_mode(True), pytest.raises(StreamingUnsupportedError) as biggest_exc:
@@ -1314,6 +1331,10 @@ def test_label_transform_working_set_estimates_apply_scratch_and_dual_outputs(
     assert "task_scratch" in biggest_exc.value.reason
     assert seg_source.request_count == 0
 
+    foreground_reduction_scratch = _reduction_scratch_bytes(
+        block_voxels, label_itemsize, foreground=True
+    )
+    assert foreground_reduction_scratch == block_voxels * (3 * label_itemsize + 32)
     foreground_working_set = label_transform_working_set(
         [seg.lazy_data, fg.lazy_data],
         time_axes=(None, None),
@@ -1436,6 +1457,59 @@ def test_foreground_budget_accounts_for_both_live_lookups(low_budget):
             lookup_bytes=5,
             context="sparse label lookup table",
         )
+
+
+@pytest.mark.parametrize("instance_could_be_zero", [False, True])
+def test_biggest_lookup_budget_charges_comparison_transient(
+    instance_could_be_zero, low_budget
+):
+    labels = np.array([0, 1, 2], dtype=np.uint16)
+    counts = np.array([5, 2, 1], dtype=np.int64)
+    statistics = _LabelStatistics(
+        labels=labels,
+        counts=counts,
+        sums=None,
+        entry_bytes=int(labels.dtype.itemsize) + 8,
+    )
+    budget = _LabelTransformBudget(
+        task_name="set_biggest_instance_to_zero_task",
+        streaming_enabled=True,
+        decoded_input=0,
+        output_buffers=0,
+        block_scratch=0,
+    )
+    label_dtype = np.dtype(np.uint16)
+    output_dtype = np.dtype(np.uint16)
+    lookup_bytes = int(labels.size) * int(label_dtype.itemsize + output_dtype.itemsize)
+    comparison_mask_bytes = int(labels.size)
+    required = statistics.nbytes + lookup_bytes + comparison_mask_bytes
+
+    low_budget(required - 1)
+    with streaming_mode(True), pytest.raises(StreamingUnsupportedError) as exc_info:
+        _build_biggest_lookup(
+            statistics,
+            instance_could_be_zero=instance_could_be_zero,
+            budget=budget,
+            label_dtype=label_dtype,
+            output_dtype=output_dtype,
+        )
+    assert "sparse label lookup table" in exc_info.value.reason
+    assert "exceeds" in exc_info.value.reason
+
+    low_budget(required)
+    with streaming_mode(True):
+        lookup = _build_biggest_lookup(
+            statistics,
+            instance_could_be_zero=instance_could_be_zero,
+            budget=budget,
+            label_dtype=label_dtype,
+            output_dtype=output_dtype,
+        )
+    expected_new_labels = labels.copy()
+    if not instance_could_be_zero:
+        expected_new_labels[labels == 1] = 0
+    np.testing.assert_array_equal(lookup.old_labels, labels)
+    np.testing.assert_array_equal(lookup.new_labels, expected_new_labels)
 
 
 def test_label_postprocessing_headless_serial_runner_streaming(tmp_path):

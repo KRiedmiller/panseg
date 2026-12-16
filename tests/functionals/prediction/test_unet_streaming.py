@@ -3,6 +3,7 @@
 import math
 import threading
 import time
+import weakref
 from pathlib import Path
 
 import dask
@@ -437,7 +438,9 @@ def test_streaming_working_unit_is_fixed_and_refuses_before_reads(
 
     def working_set_for(layout: str, shape: tuple[int, ...]):
         raw = np.zeros(shape, dtype=np.float32)
-        image, _ = _lazy_image(raw, layout, tuple(max(1, n // 2) for n in shape))
+        # Fixed chunk shapes keep the source-chunk term of the working unit
+        # independent of extent while the output extent grows.
+        image, _ = _lazy_image(raw, layout, (2, 5, 6))
         return capability.check(
             {
                 "image": image,
@@ -1147,7 +1150,11 @@ def test_auto_patch_cpu_matches_eager_without_device_probe(tmp_path, monkeypatch
         }
     )
     assert working_set is not None
-    assert working_set.total_bytes == unet_streaming_working_set(plan).total_bytes
+    source_chunk = streaming_module._source_chunk_metadata(image.lazy_data, "YX", plan)
+    assert (
+        working_set.total_bytes
+        == unet_streaming_working_set(plan, source_chunk=source_chunk).total_bytes
+    )
 
     calls: list[str] = []
     for target, label in (
@@ -1336,6 +1343,16 @@ def test_streaming_skips_flush_tail_patch_wholly_in_aligned_padding(
         return original_forward(self, x)
 
     monkeypatch.setattr(UNet2D, "forward", counting_forward)
+    predicted_starts: list[tuple[int, int, int]] = []
+    original_predict_patch = streaming_module._predict_patch_body
+
+    def recording_predict_patch(*args, **kwargs):
+        predicted_starts.append(tuple(args[1]))
+        return original_predict_patch(*args, **kwargs)
+
+    monkeypatch.setattr(
+        streaming_module, "_predict_patch_body", recording_predict_patch
+    )
 
     eager = unet_prediction(
         raw=raw,
@@ -1366,8 +1383,14 @@ def test_streaming_skips_flush_tail_patch_wholly_in_aligned_padding(
         )
     result = np.asarray(lazy.compute())
     np.testing.assert_allclose(result, eager, rtol=1e-5, atol=1e-5)
-    expected_forward = len(starts) - len(outside_starts)
-    assert len(forward_calls) == expected_forward
+    inside_starts = [start for start in starts if start not in outside_starts]
+    assert set(predicted_starts) == set(inside_starts)
+    assert not (set(predicted_starts) & set(outside_starts))
+    # Separate bounded output groups may recompute boundary patches, but each
+    # forward still serves every output channel from this one patch result.
+    assert len(predicted_starts) >= len(inside_starts)
+    assert len(predicted_starts) < 2 * len(inside_starts)
+    assert len(forward_calls) == len(predicted_starts)
     _assert_bounded_requests(source, raw.shape)
 
 
@@ -1406,7 +1429,7 @@ def test_single_output_block_read_footprint_is_bounded(tmp_path):
             disable_tqdm=True,
         )
 
-    # One bounded output block (the first patch-shaped block).
+    # A sub-region of the first bounded output group computes only that group.
     region = (slice(0, 2), slice(0, 8), slice(0, 8))
     block = np.asarray(lazy[(0,) + region].compute())
     np.testing.assert_allclose(block, eager[(0,) + region], rtol=1e-5, atol=1e-5)
@@ -1421,12 +1444,12 @@ def test_single_output_block_read_footprint_is_bounded(tmp_path):
     for requested in source.requests:
         assert _region_volume(requested) <= source_chunk_volume
         assert _region_volume(requested) < full_volume
-    # Stats reads every source chunk once; the contributing patch tasks read
-    # only chunks overlapping their bounded source windows. A raw_f32
-    # materialization per patch task would read every chunk once per task.
+    # Stats reads every source chunk once; the one bounded output group reads
+    # only chunks overlapping its own contributor patch windows. Materializing
+    # raw_f32 per patch task would read every chunk once per patch.
     total_volume = sum(_region_volume(entry) for entry in source.requests)
-    assert source.request_count < 2 * source_chunk_count
-    assert total_volume < 2 * full_volume
+    assert source.request_count < 3 * source_chunk_count
+    assert total_volume < 3 * full_volume
     assert total_volume > full_volume
 
 
@@ -1599,7 +1622,11 @@ def test_working_unit_gate_bounds_concurrent_bodies_and_source_reads(
         }
     )
     assert working_set is not None
-    assert working_set.total_bytes == unet_streaming_working_set(plan).total_bytes
+    source_chunk = streaming_module._source_chunk_metadata(image.lazy_data, "ZYX", plan)
+    assert (
+        working_set.total_bytes
+        == unet_streaming_working_set(plan, source_chunk=source_chunk).total_bytes
+    )
 
     eager = unet_prediction(
         raw=raw,
@@ -1679,4 +1706,426 @@ def test_lowered_budget_recheck_refuses_before_source_reads(
     low_budget(0)
     with pytest.raises(StreamingUnsupportedError):
         lazy[(0, slice(0, 1), slice(0, 8), slice(0, 8))].compute()
+    assert source.request_count == 0
+
+
+def test_full_output_live_patch_results_stay_bounded_as_extent_grows(
+    tmp_path, monkeypatch
+):
+    torch.manual_seed(40)
+    model = UNet3D(1, 2, final_sigmoid=True, f_maps=[8, 16], num_groups=4)
+    config, weights = _write_model(tmp_path, model, "UNet3D", 1, 2)
+    patch = (2, 8, 8)
+    halo = (1, 2, 2)
+    chunks = (2, 4, 4)
+    base_predict_patch = streaming_module._predict_patch_body
+    base_stats_body = streaming_module._stats_body
+    observed: dict[str, tuple[int, int, int, int]] = {}
+
+    for label, raw_shape in (("small", (4, 12, 12)), ("large", (16, 12, 12))):
+        raw = np.random.default_rng(41).random(raw_shape).astype(np.float32)
+        image, source = _lazy_image(raw, "ZYX", chunks)
+        working_set = check_unet_prediction_streaming(
+            {
+                "image": image,
+                "model_name": None,
+                "model_id": None,
+                "config_path": config,
+                "model_weights_path": weights,
+                "patch": patch,
+                "patch_halo": halo,
+                "device": "cpu",
+            }
+        )
+        assert working_set is not None
+        plan = resolve_native_unet_plan(
+            raw_shape,
+            "ZYX",
+            model,
+            {"in_channels": 1, "out_channels": 2},
+            patch=patch,
+            patch_halo=halo,
+            device="cpu",
+            log_plan=False,
+        )
+        starts = patch_starts(plan.domain_shape, plan.patch, plan.stride)
+        unique_starts = {
+            start
+            for start in starts
+            if not any(p0 >= extent for p0, extent in zip(start, raw_shape))
+        }
+
+        lock = threading.Lock()
+        live_arrays = 0
+        live_bytes = 0
+        max_live_arrays = 0
+        max_live_bytes = 0
+
+        def tracking_predict_patch(*args, **kwargs):
+            nonlocal live_arrays, live_bytes, max_live_arrays, max_live_bytes
+            result = base_predict_patch(*args, **kwargs)
+            result_bytes = int(result.nbytes)
+
+            def release():
+                nonlocal live_arrays, live_bytes
+                with lock:
+                    live_arrays -= 1
+                    live_bytes -= result_bytes
+
+            with lock:
+                live_arrays += 1
+                live_bytes += result_bytes
+                max_live_arrays = max(max_live_arrays, live_arrays)
+                max_live_bytes = max(max_live_bytes, live_bytes)
+            weakref.finalize(result, release)
+            return result
+
+        stats_calls = []
+
+        def counting_stats_body(*args, **kwargs):
+            stats_calls.append(1)
+            return base_stats_body(*args, **kwargs)
+
+        monkeypatch.setattr(
+            streaming_module, "_predict_patch_body", tracking_predict_patch
+        )
+        monkeypatch.setattr(streaming_module, "_stats_body", counting_stats_body)
+        with streaming_mode(True):
+            lazy = unet_prediction_streaming(
+                raw=image.lazy_data,
+                input_layout="ZYX",
+                model_name=None,
+                model_id=None,
+                patch=patch,
+                patch_halo=halo,
+                device="cpu",
+                config_path=config,
+                model_weights_path=weights,
+                disable_tqdm=True,
+            )
+        assert source.request_count == 0
+        result = np.asarray(lazy.compute())
+        assert result.shape == (2, *raw_shape)
+        assert len(stats_calls) == 1
+        observed[label] = (
+            max_live_arrays,
+            max_live_bytes,
+            len(unique_starts),
+            working_set.total_bytes,
+        )
+
+    monkeypatch.setattr(streaming_module, "_predict_patch_body", base_predict_patch)
+    monkeypatch.setattr(streaming_module, "_stats_body", base_stats_body)
+    small_arrays, small_bytes, small_unique, small_working_set = observed["small"]
+    large_arrays, large_bytes, large_unique, large_working_set = observed["large"]
+    assert small_arrays == large_arrays
+    assert small_bytes == large_bytes
+    assert large_arrays < large_unique // 2
+    # The live patch-result bytes are bounded by the working set and do not
+    # scale with the number of unique patches / input extent.
+    assert large_bytes <= large_working_set
+    assert large_unique > small_unique * 3
+    assert small_working_set == large_working_set
+
+
+def test_coarse_source_chunk_is_budgeted_and_refuses_before_reads(
+    tmp_path, monkeypatch, low_budget
+):
+    torch.manual_seed(42)
+    model = UNet2D(1, 2, final_sigmoid=True, f_maps=[8, 16], num_groups=4)
+    config, weights = _write_model(tmp_path, model, "UNet2D", 1, 2)
+    patch = (1, 8, 8)
+    halo = (0, 2, 2)
+    raw_shape = (32, 32, 32)
+    raw = np.zeros(raw_shape, dtype=np.float32)
+    fine_image, fine_source = _lazy_image(raw, "ZYX", (1, 4, 4))
+    coarse_image, coarse_source = _lazy_image(raw, "ZYX", raw_shape)
+
+    kwargs_common = {
+        "model_name": None,
+        "model_id": None,
+        "config_path": config,
+        "model_weights_path": weights,
+        "patch": patch,
+        "patch_halo": halo,
+        "device": "cpu",
+    }
+    fine_working_set = check_unet_prediction_streaming(
+        {"image": fine_image, **kwargs_common}
+    )
+    coarse_working_set = check_unet_prediction_streaming(
+        {"image": coarse_image, **kwargs_common}
+    )
+    assert fine_working_set is not None
+    assert coarse_working_set is not None
+    assert coarse_working_set.total_bytes > fine_working_set.total_bytes
+    assert fine_source.request_count == 0
+    assert coarse_source.request_count == 0
+
+    plan = resolve_native_unet_plan(
+        raw_shape,
+        "ZYX",
+        model,
+        {"in_channels": 1, "out_channels": 2},
+        patch=patch,
+        patch_halo=halo,
+        device="cpu",
+        log_plan=False,
+    )
+    without_chunk = unet_streaming_working_set(plan, source_chunk=(0, 0))
+    coarse_chunk_voxels = math.prod(raw_shape)
+    assert coarse_working_set.total_bytes - without_chunk.total_bytes == (
+        coarse_chunk_voxels * (4 + 4 + 8 * 3)
+    )
+    assert coarse_working_set.decoded_input >= coarse_chunk_voxels * 4
+
+    # The source chunk alone is larger than this budget, while the patch/group
+    # working unit without the coarse chunk would fit.
+    chunk_raw_bytes = coarse_chunk_voxels * 4
+    budget = chunk_raw_bytes - 1
+    assert without_chunk.total_bytes < budget
+    assert coarse_working_set.total_bytes > budget
+    low_budget(budget)
+
+    calls: list[str] = []
+    _forbid(
+        monkeypatch,
+        "panseg.tasks.prediction_tasks.unet_prediction_streaming",
+        "task body",
+        calls,
+    )
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            unet_prediction_task(image=coarse_image, **kwargs_common)
+        assert exc_info.value.task_name == "unet_prediction_task"
+        assert "host memory budget" in exc_info.value.reason
+        assert calls == []
+        assert coarse_source.request_count == 0
+
+        for target, label in (
+            (
+                "panseg.core.zoo.ModelZoo.create_model_from_config",
+                "create_model",
+            ),
+            (
+                "panseg.core.zoo.ModelZoo._create_model_by_config",
+                "create_model_by_config",
+            ),
+            (
+                "panseg.functionals.prediction.streaming.load_native_unet_weights",
+                "load_weights",
+            ),
+        ):
+            _forbid(monkeypatch, target, label, calls)
+        monkeypatch.setattr(
+            UNet2D, "__init__", lambda *args, **kwargs: calls.append("UNet2D.__init__")
+        )
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            unet_prediction_streaming(
+                raw=coarse_image.lazy_data,
+                input_layout="ZYX",
+                disable_tqdm=True,
+                **kwargs_common,
+            )
+        assert exc_info.value.task_name == "unet_prediction_task"
+        assert "host memory budget" in exc_info.value.reason
+    assert calls == []
+    assert coarse_source.request_count == 0
+    assert fine_source.request_count == 0
+
+
+@pytest.mark.parametrize(
+    ("config_text", "expected_fragment"),
+    [
+        (
+            """model:
+  name: UnsupportedArchitecture
+  in_channels: 1
+  out_channels: 2
+  f_maps: [8, 16]
+  layer_order: gcr
+  num_groups: 4
+""",
+            "UnsupportedArchitecture",
+        ),
+        (
+            """model:
+  name: UNet2D
+  in_channels: 1
+  out_channels: 2
+  f_maps: [8, 16]
+  layer_order: gcr
+  num_groups: 4
+  conv_padding: 0
+""",
+            "padding",
+        ),
+        (
+            """model:
+  name: UNet2D
+  out_channels: 2
+  f_maps: [8, 16]
+  layer_order: gcr
+  num_groups: 4
+""",
+            "in_channels",
+        ),
+    ],
+    ids=["unsupported-architecture", "unsupported-padding", "missing-in-channels"],
+)
+def test_unsupported_or_malformed_config_is_structured_refusal(
+    tmp_path, monkeypatch, config_text, expected_fragment
+):
+    config = tmp_path / "bad_config.yml"
+    config.write_text(config_text)
+    weights = tmp_path / "weights.pytorch"
+    raw = np.random.default_rng(44).random((4, 8, 8)).astype(np.float32)
+    image, source = _lazy_image(raw, "ZYX", (2, 4, 4))
+    kwargs = {
+        "image": image,
+        "model_name": None,
+        "model_id": None,
+        "config_path": config,
+        "model_weights_path": weights,
+        "patch": (2, 8, 8),
+        "patch_halo": (0, 2, 2),
+        "device": "cpu",
+    }
+
+    calls: list[str] = []
+    for target, label in (
+        ("panseg.core.zoo.ModelZoo.create_model_from_config", "create_model"),
+        ("panseg.functionals.prediction.streaming.load_native_unet_weights", "weights"),
+        ("panseg.tasks.prediction_tasks.unet_prediction_streaming", "task body"),
+    ):
+        _forbid(monkeypatch, target, label, calls)
+
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as dispatch_exc:
+            unet_prediction_task(**kwargs)
+        assert dispatch_exc.value.task_name == "unet_prediction_task"
+        assert expected_fragment in dispatch_exc.value.reason
+        assert dispatch_exc.value.reason
+        assert calls == []
+        assert source.request_count == 0
+
+        execution_kwargs = {
+            key: value for key, value in kwargs.items() if key != "image"
+        }
+        with pytest.raises(StreamingUnsupportedError) as execution_exc:
+            unet_prediction_streaming(
+                raw=image.lazy_data,
+                input_layout="ZYX",
+                disable_tqdm=True,
+                **execution_kwargs,
+            )
+        assert execution_exc.value.task_name == "unet_prediction_task"
+        assert expected_fragment in execution_exc.value.reason
+    assert calls == []
+    assert source.request_count == 0
+
+
+def test_direct_execution_refuses_model_name_over_budget_before_model_or_weights(
+    tmp_path, monkeypatch, low_budget
+):
+    torch.manual_seed(45)
+    model = UNet3D(1, 2, final_sigmoid=True, f_maps=[8, 16], num_groups=4)
+    zoo_root = tmp_path / "zoo_models"
+    _write_config(zoo_root / "zoo_model" / "config_train.yml", "UNet3D", 1, 2)
+    monkeypatch.setattr(zoo_module, "PATH_PANSEG_MODELS", zoo_root)
+    raw = np.random.default_rng(46).random((8, 17, 19)).astype(np.float32)
+    image, source = _lazy_image(raw, "ZYX", (2, 5, 6))
+    kwargs = {
+        "image": image,
+        "model_name": "zoo_model",
+        "model_id": None,
+        "config_path": None,
+        "model_weights_path": None,
+        "patch": (4, 8, 8),
+        "patch_halo": (1, 2, 2),
+        "device": "cpu",
+    }
+    working_set = check_unet_prediction_streaming(kwargs)
+    assert working_set is not None
+    low_budget(working_set.total_bytes - 1)
+
+    calls: list[str] = []
+    for target, label in (
+        ("panseg.core.zoo.ModelZoo.create_model_from_config", "create_model"),
+        ("panseg.core.zoo.ModelZoo._create_model_by_config", "_create_model"),
+        ("panseg.core.zoo.ModelZoo.ensure_model_config", "ensure_config"),
+        ("panseg.core.zoo.ModelZoo.ensure_model_weights", "ensure_weights"),
+        (
+            "panseg.functionals.prediction.streaming.load_native_unet_weights",
+            "load_weights",
+        ),
+    ):
+        _forbid(monkeypatch, target, label, calls)
+    monkeypatch.setattr(
+        UNet3D, "__init__", lambda *args, **kwargs: calls.append("UNet3D.__init__")
+    )
+
+    execution_kwargs = {key: value for key, value in kwargs.items() if key != "image"}
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            unet_prediction_streaming(
+                raw=image.lazy_data,
+                input_layout="ZYX",
+                disable_tqdm=True,
+                **execution_kwargs,
+            )
+    assert exc_info.value.task_name == "unet_prediction_task"
+    assert "host memory budget" in exc_info.value.reason
+    assert calls == []
+    assert source.request_count == 0
+
+
+def test_direct_execution_refuses_local_model_id_over_budget_before_model_or_weights(
+    tmp_path, monkeypatch, low_budget, mock_biio_package
+):
+    torch.manual_seed(47)
+    raw = np.random.default_rng(48).random((4, 8, 8)).astype(np.float32)
+    image, source = _lazy_image(raw, "ZYX", (2, 4, 4))
+    kwargs = {
+        "image": image,
+        "model_name": None,
+        "model_id": str(mock_biio_package),
+        "config_path": None,
+        "model_weights_path": None,
+        "patch": (2, 8, 8),
+        "patch_halo": (0, 2, 2),
+        "device": "cpu",
+    }
+    working_set = check_unet_prediction_streaming(kwargs)
+    assert working_set is not None
+    low_budget(working_set.total_bytes - 1)
+
+    calls: list[str] = []
+    for target, label in (
+        ("panseg.core.zoo.ModelZoo.create_model_from_config", "create_model"),
+        ("panseg.core.zoo.ModelZoo._create_model_by_config", "_create_model"),
+        ("panseg.core.zoo.ModelZoo.bioimageio_weights_reader", "weights_reader"),
+        ("panseg.core.zoo.download", "download"),
+        (
+            "panseg.functionals.prediction.streaming.load_native_unet_weights",
+            "load_weights",
+        ),
+    ):
+        _forbid(monkeypatch, target, label, calls)
+    monkeypatch.setattr(
+        UNet3D, "__init__", lambda *args, **kwargs: calls.append("UNet3D.__init__")
+    )
+
+    execution_kwargs = {key: value for key, value in kwargs.items() if key != "image"}
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            unet_prediction_streaming(
+                raw=image.lazy_data,
+                input_layout="ZYX",
+                disable_tqdm=True,
+                **execution_kwargs,
+            )
+    assert exc_info.value.task_name == "unet_prediction_task"
+    assert "host memory budget" in exc_info.value.reason
+    assert calls == []
     assert source.request_count == 0

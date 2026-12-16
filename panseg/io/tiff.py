@@ -359,6 +359,54 @@ def check_ome_single_file(path: Path) -> None:
         )
 
 
+SUPPORTED_OME_TIFF_LAYOUTS = (
+    "YX",
+    "CYX",
+    "ZYX",
+    "CZYX",
+    "TYX",
+    "TCYX",
+    "TZYX",
+    "TCZYX",
+)
+
+
+def build_ome_tiff_metadata(
+    layout: str,
+    voxel_size: VoxelSize,
+    t_spacing: Optional[float] = None,
+    t_spacing_unit: str = "s",
+) -> tuple[dict, tuple[float, float]]:
+    """Build OME-XML metadata and XY resolution shared by TIFF exports.
+
+    The eager and streaming OME-TIFF writers encode the same axis names,
+    physical voxel sizes, units, and optional time increment.  Returns the
+    metadata dictionary passed to tifffile and the ``(x, y)`` resolution in
+    pixels per unit used for the resolution tags.
+    """
+    if voxel_size.voxels_size is not None:
+        assert len(voxel_size.voxels_size) == 3, (
+            "Voxel size must have 3 elements (z, y, x)"
+        )
+        spacing, y, x = voxel_size.voxels_size
+    else:
+        spacing, y, x = (1.0, 1.0, 1.0)
+
+    metadata = {
+        "axes": layout,
+        "PhysicalSizeX": x,
+        "PhysicalSizeXUnit": voxel_size.unit,
+        "PhysicalSizeY": y,
+        "PhysicalSizeYUnit": voxel_size.unit,
+        "PhysicalSizeZ": spacing,
+        "PhysicalSizeZUnit": voxel_size.unit,
+    }
+    if "T" in layout and t_spacing is not None:
+        metadata["TimeIncrement"] = t_spacing
+        metadata["TimeIncrementUnit"] = t_spacing_unit
+    return metadata, (1.0 / x, 1.0 / y)
+
+
 def create_tiff(
     path: Path,
     stack: np.ndarray,
@@ -455,19 +503,13 @@ def create_tiff(
         # OME-XML (unlike the shaped-JSON format) does not read `spacing`/`unit`
         # metadata keys and rejects the 6-D TZCYXS reshape, so write the logical
         # stack with explicit PhysicalSize* attributes to keep the voxel size.
-        ome_metadata = {
-            "axes": logical_axes,
-            "PhysicalSizeX": x,
-            "PhysicalSizeXUnit": voxel_size.unit,
-            "PhysicalSizeY": y,
-            "PhysicalSizeYUnit": voxel_size.unit,
-            "PhysicalSizeZ": spacing,
-            "PhysicalSizeZUnit": voxel_size.unit,
-        }
-        if is_timeseries and t_spacing is not None:
-            # the time spacing is canonical seconds
-            ome_metadata["TimeIncrement"] = t_spacing
-            ome_metadata["TimeIncrementUnit"] = "s"
+        # Shared with the streaming tiled OME-TIFF writer so both paths
+        # encode the same axes, voxel calibration and time spacing.
+        ome_metadata, _resolution = build_ome_tiff_metadata(
+            logical_axes,
+            voxel_size,
+            t_spacing if is_timeseries else None,
+        )
         if len(suffs := path.suffixes[-2:]) in [1, 2] and suffs[0] != ".ome":
             path = path.with_name(path.stem + ".ome" + path.suffix)
         tifffile.imwrite(
@@ -490,3 +532,25 @@ def create_tiff(
             metadata={"axes": "TZCYXS", "spacing": spacing, "unit": voxel_size.unit},
             compression="zlib",
         )
+
+
+def __getattr__(name: str):
+    """Lazily expose streaming TIFF adapters from this module.
+
+    The streaming implementation lives in :mod:`panseg.io.tiff_streaming` to
+    avoid a module import cycle with the adapter registry; importing these
+    names here keeps the eager TIFF metadata helpers and streaming adapters
+    under one intuitive module name.
+    """
+    if name in {
+        "TiffReader",
+        "TiffStreamingReader",
+        "TiffStreamingWriter",
+        "TiffWriter",
+        "TIFFStreamingReader",
+        "TIFFStreamingWriter",
+    }:
+        from panseg.io import tiff_streaming
+
+        return getattr(tiff_streaming, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

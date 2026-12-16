@@ -197,27 +197,31 @@ class TestProofreadingHandler:
             scale=mocker.DEFAULT,
             units=mocker.DEFAULT,
             update_layer=mocker.DEFAULT,
-            _write_segmentation=mocker.DEFAULT,
+            _write_segmentation_locked=mocker.DEFAULT,
         )
         proof._restore_state(mocker.sentinel)
 
-        mock["_write_segmentation"].assert_called_once()
+        mock["_write_segmentation_locked"].assert_called_once()
         mock["update_layer"].assert_called_once()
+        mock["reset_scribbles"].assert_called_once()
 
     def test__perform_undo_redo(self, proof, mocker):
         mock = mocker.patch.multiple(
             "panseg.viewer_napari.widgets.proofreading.ProofreadingHandler",
             _capture_state=mocker.DEFAULT,
-            _restore_state=mocker.DEFAULT,
+            _restore_state_locked=mocker.DEFAULT,
+            _present_restored_state=mocker.DEFAULT,
         )
         proof._perform_undo_redo(deque(), deque(), "smth")
         [m.assert_not_called() for m in mock.values()]
 
         mock["_capture_state"].return_value = "current"
+        mock["_restore_state_locked"].return_value = "restored"
         pop = deque(("history",))
         append = deque()
         proof._perform_undo_redo(pop, append, "smth")
-        mock["_restore_state"].assert_called_with("history")
+        mock["_restore_state_locked"].assert_called_with("history")
+        mock["_present_restored_state"].assert_called_with("restored")
         assert append == deque(("current",))
 
     def test_undo(self, proof, mocker):

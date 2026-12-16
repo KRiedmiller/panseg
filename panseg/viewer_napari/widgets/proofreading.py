@@ -79,6 +79,18 @@ class ProofreadingData:
     bboxes: dict[int, list[list[int]]]
 
 
+@dataclass()
+class _RestoredStatePresentation:
+    """Viewer presentation work deferred until after the state lock is released."""
+
+    layer: Any
+    scale: tuple[float, ...]
+    corrected_data: np.ndarray
+    corrected_layer_name: str
+    corrected_scale: tuple[float, ...]
+    corrected_units: tuple[str | None, ...]
+
+
 @dataclass(frozen=True)
 class ProofreadingSessionToken:
     """Snapshot of the session binding captured when a worker is spawned.
@@ -308,37 +320,44 @@ class ProofreadingHandler:
             self._connect_layer_listener(viewer)
 
     def _require_valid_seg_layer(self) -> Any:
+        stale_reason: str | None = None
+        readonly_layer: Any = None
         with self._state_lock:
             viewer = napari.current_viewer()
             if viewer is None:
                 raise RuntimeError("No viewer found")
             name = self.seg_layer_name
             if name not in viewer.layers:
-                if self._has_identity_binding():
-                    reason = self._session_stale_reason() or (
-                        f"Proofreading session is stale: segmentation layer "
-                        f"'{name}' is no longer in the viewer"
-                    )
-                    self._invalidate_session(reason)
-                    log(reason, thread="Proofreading tool", level="error")
-                    raise ProofreadingSessionInvalidatedError(reason)
-                raise ValueError(f"Layer {name} not found in viewer")
-            layer = viewer.layers[name]
-            reason = self._layer_stale_reason(layer)
-            if reason is not None:
+                if not self._has_identity_binding():
+                    raise ValueError(f"Layer {name} not found in viewer")
+                stale_reason = self._session_stale_reason() or (
+                    f"Proofreading session is stale: segmentation layer "
+                    f"'{name}' is no longer in the viewer"
+                )
+                self._invalidate_session(stale_reason)
+            else:
+                layer = viewer.layers[name]
+                reason = self._layer_stale_reason(layer)
+                if reason is None:
+                    if self._has_identity_binding() and self._seg_layer_ref is None:
+                        self._bind_layer_reference(layer)
+                        self._connect_layer_listener(viewer)
+                    return layer
                 self._invalidate_session(reason)
-                log(reason, thread="Proofreading tool", level="error")
-                if _is_streaming_readonly_layer(layer):
-                    from panseg.viewer_napari.streaming_display import display_guard
+                stale_reason = reason
+                if not self._has_identity_binding():
+                    readonly_layer = layer
+        # Logging and read-only status presentation happen after releasing the
+        # state lock so callbacks cannot re-enter it.
+        assert stale_reason is not None
+        log(stale_reason, thread="Proofreading tool", level="error")
+        if readonly_layer is not None and _is_streaming_readonly_layer(readonly_layer):
+            from panseg.viewer_napari.streaming_display import display_guard
 
-                    guard = display_guard(layer)
-                    if guard is not None and not self._has_identity_binding():
-                        guard.note_readonly_attempt("Proofreading")
-                raise ProofreadingSessionInvalidatedError(reason)
-            if self._has_identity_binding() and self._seg_layer_ref is None:
-                self._bind_layer_reference(layer)
-                self._connect_layer_listener(viewer)
-            return layer
+            guard = display_guard(readonly_layer)
+            if guard is not None:
+                guard.note_readonly_attempt("Proofreading")
+        raise ProofreadingSessionInvalidatedError(stale_reason)
 
     def session_token(self) -> ProofreadingSessionToken:
         """Capture the current session's generation and exact layer binding."""
@@ -428,9 +447,11 @@ class ProofreadingHandler:
             token_layer = self._check_token_binding_locked(token)
         if token_layer is None:
             return None
-        # Resolve the live layer without holding the lock across the lookup;
-        # recheck the binding under the lock afterwards so a reset/replacement
-        # in between is still rejected.
+        # Resolve and validate the live layer outside the token check. The
+        # live-layer helper takes the state lock only around its validation
+        # and binding work, releasing it before logging or read-only status
+        # presentation. Recheck the binding under the lock afterwards so a
+        # reset/replacement in between is still rejected.
         layer = self._require_valid_seg_layer()
         with self._state_lock:
             token_layer = self._check_token_binding_locked(token)
@@ -866,25 +887,72 @@ class ProofreadingHandler:
         with self._state_lock:
             if session_token is not None:
                 self._validate_session_token_locked(session_token)
+            # Accepted tradeoff: validation, the scribble emptiness check, the
+            # full-state history snapshot and the redo clear all run under one
+            # held lock. On large volumes scribbles.sum() and _capture_state()'s
+            # array copies can briefly block the main/UI thread while this
+            # worker holds the lock; keeping them together ensures a paused or
+            # stale worker cannot append to or clear a replacement session's
+            # history between validation and commit.
             if self.scribbles.sum() == 0:
                 return False
             self.save_to_history()
             return True
 
     def _restore_state(self, state: ProofreadingData) -> None:
-        """Restores a given state."""
-        self._write_segmentation(state.segmentation)
-        self.update_layer(
-            data=state.corrected_cells_mask,
-            layer_name=self.corrected_layer_name,
-            scale=self.helper_scale,
-            units=self.helper_units,
-        )
+        """Restores a given state.
 
-        self.reset_scribbles()
+        Validation, segmentation/helper writes and handler state updates are
+        committed atomically under the session lock; viewer presentation is
+        applied after releasing the lock.
+        """
         with self._state_lock:
-            self._state.corrected_cells = state.corrected_cells
-            self._state.bboxes = state.bboxes
+            presentation = self._restore_state_locked(state)
+        self._present_restored_state(presentation)
+
+    def _restore_state_locked(
+        self, state: ProofreadingData
+    ) -> _RestoredStatePresentation:
+        """Restore state and data writes; caller holds the session state lock."""
+        layer = self._write_segmentation_locked(state.segmentation)
+        scale = self.scale
+        presentation = _RestoredStatePresentation(
+            layer=layer,
+            scale=scale,
+            corrected_data=state.corrected_cells_mask,
+            corrected_layer_name=self.corrected_layer_name,
+            corrected_scale=self.helper_scale,
+            corrected_units=self.helper_units,
+        )
+        self._state.corrected_cells = state.corrected_cells
+        self._state.bboxes = state.bboxes
+        return presentation
+
+    def _present_restored_state(self, presentation: _RestoredStatePresentation) -> None:
+        """Apply viewer/Qt presentation for a restored state outside the lock."""
+        presentation.layer.scale = presentation.scale  # type: ignore
+        presentation.layer.refresh()
+        self.update_layer(
+            data=presentation.corrected_data,
+            layer_name=presentation.corrected_layer_name,
+            scale=presentation.corrected_scale,
+            units=presentation.corrected_units,
+        )
+        self.reset_scribbles()
+
+    def _write_segmentation_locked(self, data: np.ndarray) -> Any:
+        """Write segmentation data to the validated live layer.
+
+        Caller must hold the session state lock, keeping validation and the
+        data write in the same critical section so a stale session cannot
+        write a replacement layer.
+        """
+        layer = self._require_valid_seg_layer()
+        if self._state.timepoint is not None:
+            layer.data[self._state.timepoint] = data
+        else:
+            layer.data = data
+        return layer
 
     def _write_segmentation(self, data: np.ndarray) -> None:
         """Writes segmentation data back to the segmentation layer.
@@ -900,14 +968,11 @@ class ProofreadingHandler:
             data (np.ndarray): The segmentation data to write.
         """
         with self._state_lock:
-            layer = self._require_valid_seg_layer()
-            if self._state.timepoint is not None:
-                layer.data[self._state.timepoint] = data
-            else:
-                layer.data = data
+            layer = self._write_segmentation_locked(data)
+            scale = self.scale
         # Presentation refresh/synchronization belongs outside the session
         # state lock.
-        layer.scale = self.scale  # type: ignore
+        layer.scale = scale  # type: ignore
         layer.refresh()
 
     def _perform_undo_redo(
@@ -919,36 +984,37 @@ class ProofreadingHandler:
         """Generalized function to handle undo and redo actions."""
         with self._state_lock:
             if not history_pop:
-                log(
-                    f"No more actions to {action_name}.",
-                    thread=action_name.capitalize(),
-                )
-                return
-
-            current_state = self._capture_state()
-            last_state = history_pop.pop()
-
-            history_append.append(current_state)
-            self._restore_state(last_state)
+                presentation = None
+            else:
+                current_state = self._capture_state()
+                last_state = history_pop.pop()
+                history_append.append(current_state)
+                presentation = self._restore_state_locked(last_state)
+        if presentation is None:
+            log(
+                f"No more actions to {action_name}.",
+                thread=action_name.capitalize(),
+            )
+            return
+        # Viewer/Qt presentation belongs outside the session state lock.
+        self._present_restored_state(presentation)
         log(f"{action_name.capitalize()} completed", thread=action_name.capitalize())
 
     def undo(self):
         """Restores the previous state from the history stack."""
-        with self._state_lock:
-            self._perform_undo_redo(
-                history_pop=self._state.history_undo,
-                history_append=self._state.history_redo,
-                action_name="undo",
-            )
+        self._perform_undo_redo(
+            history_pop=self._state.history_undo,
+            history_append=self._state.history_redo,
+            action_name="undo",
+        )
 
     def redo(self):
         """Restores the next state from the redo history."""
-        with self._state_lock:
-            self._perform_undo_redo(
-                history_pop=self._state.history_redo,
-                history_append=self._state.history_undo,
-                action_name="redo",
-            )
+        self._perform_undo_redo(
+            history_pop=self._state.history_redo,
+            history_append=self._state.history_undo,
+            action_name="redo",
+        )
 
     def save_state_to_disk(
         self, filepath: Path, raw: Image | None, pmap: Image | None = None

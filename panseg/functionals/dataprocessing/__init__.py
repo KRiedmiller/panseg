@@ -27,11 +27,14 @@ from panseg.functionals.dataprocessing.dataprocessing import (
     subtract_images,
 )
 from panseg.functionals.dataprocessing.labelprocessing import (
+    label_transform_working_set,
     relabel_segmentation,
     set_background_to_value,
     set_biggest_instance_to_value,
     set_biggest_instance_to_zero,
     set_value_to_value,
+    stream_remove_false_positives_by_foreground_probability,
+    stream_set_biggest_instance_to_zero,
 )
 
 # Use __all__ to let type checkers know what is part of the public API.
@@ -61,11 +64,14 @@ __all__ = [
     "multiply_images",
     "divide_images",
     # labelprocessing
+    "label_transform_working_set",
     "relabel_segmentation",
     "set_background_to_value",
     "set_biggest_instance_to_value",
     "set_biggest_instance_to_zero",
     "set_value_to_value",
+    "stream_remove_false_positives_by_foreground_probability",
+    "stream_set_biggest_instance_to_zero",
     # advanced_dataprocessing
     "fix_over_under_segmentation_from_nuclei",
     "remove_false_positives_by_foreground_probability",

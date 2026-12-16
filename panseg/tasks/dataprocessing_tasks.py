@@ -1,4 +1,6 @@
 import logging
+import math
+import numbers
 from collections.abc import Mapping
 from typing import Any
 
@@ -23,11 +25,14 @@ from panseg.functionals.dataprocessing import (
     fix_over_under_segmentation_from_nuclei,
     image_gaussian_smoothing,
     image_rescale,
+    label_transform_working_set,
     process_images,
     process_images_lazy,
     relabel_segmentation,
     remove_false_positives_by_foreground_probability,
     set_biggest_instance_to_zero,
+    stream_remove_false_positives_by_foreground_probability,
+    stream_set_biggest_instance_to_zero,
 )
 from panseg.functionals.dataprocessing.dataprocessing import (
     _normalized_block_dtype,
@@ -516,7 +521,132 @@ def image_rescale_to_voxel_size_task(
     return new_image
 
 
-@task_tracker
+_LABEL_TRANSFORM_AXES = frozenset({"YX", "ZYX"})
+
+
+def _label_frame_spatial_shape(image: PanSegImage) -> tuple[int, ...]:
+    time_axis = image.time_axis
+    if time_axis is None:
+        return tuple(image.shape)
+    return tuple(
+        extent for index, extent in enumerate(image.shape) if index != time_axis
+    )
+
+
+def _validate_label_transform_image(
+    image: Any, *, task_name: str, input_name: str
+) -> PanSegImage:
+    if not isinstance(image, PanSegImage):
+        raise StreamingUnsupportedError(
+            task_name, f"{input_name} input must be a PanSegImage"
+        )
+    spatial_axes = image.image_layout.spatial_axes
+    if image.is_multichannel or spatial_axes not in _LABEL_TRANSFORM_AXES:
+        raise StreamingUnsupportedError(
+            task_name,
+            f"unsupported image axes {image.image_layout.value!r} for "
+            f"{input_name}; supported spatial axes: YX, ZYX",
+        )
+    return image
+
+
+def _label_working_set_or_refuse(
+    task_name: str, arrays, time_axes: tuple[int | None, ...], *, foreground: bool
+):
+    try:
+        return label_transform_working_set(
+            arrays, time_axes=time_axes, foreground=foreground
+        )
+    except (TypeError, ValueError) as error:
+        raise StreamingUnsupportedError(
+            task_name, f"cannot estimate lazy chunk working set: {error}"
+        ) from error
+
+
+def _check_biggest_instance_streaming(kwargs: Mapping[str, Any]):
+    task_name = "set_biggest_instance_to_zero_task"
+    image = _validate_label_transform_image(
+        kwargs.get("image"), task_name=task_name, input_name="image"
+    )
+    if image.semantic_type != SemanticType.SEGMENTATION:
+        raise StreamingUnsupportedError(
+            task_name, "Input image must be a segmentation or mask image."
+        )
+    return _label_working_set_or_refuse(
+        task_name,
+        [image.lazy_data],
+        (image.time_axis,),
+        foreground=False,
+    )
+
+
+def _check_foreground_probability_streaming(kwargs: Mapping[str, Any]):
+    task_name = "remove_false_positives_by_foreground_probability_task"
+    segmentation = _validate_label_transform_image(
+        kwargs.get("segmentation"), task_name=task_name, input_name="segmentation"
+    )
+    foreground = _validate_label_transform_image(
+        kwargs.get("foreground"), task_name=task_name, input_name="foreground"
+    )
+    threshold = kwargs.get("threshold")
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, numbers.Real)
+        or not math.isfinite(float(threshold))
+    ):
+        raise StreamingUnsupportedError(
+            task_name, f"threshold must be a finite number, got {threshold!r}"
+        )
+    if not np.issubdtype(np.dtype(segmentation.dtype), np.integer):
+        raise StreamingUnsupportedError(
+            task_name,
+            "segmentation labels must have an integer dtype for foreground "
+            f"probability filtering, got {segmentation.dtype}",
+        )
+    if segmentation.image_layout.spatial_axes != foreground.image_layout.spatial_axes:
+        raise StreamingUnsupportedError(
+            task_name,
+            "Segmentation and foreground probability must have the same spatial "
+            f"axes, got {segmentation.image_layout.value!r} and "
+            f"{foreground.image_layout.value!r}",
+        )
+    if _label_frame_spatial_shape(segmentation) != _label_frame_spatial_shape(
+        foreground
+    ):
+        raise StreamingUnsupportedError(
+            task_name,
+            "Segmentation and foreground probability must have the same shape.",
+        )
+    return _label_working_set_or_refuse(
+        task_name,
+        [segmentation.lazy_data, foreground.lazy_data],
+        (segmentation.time_axis, foreground.time_axis),
+        foreground=True,
+    )
+
+
+def _refuse_relabel_streaming(kwargs: Mapping[str, Any]):
+    raise StreamingUnsupportedError(
+        "relabel_segmentation_task",
+        "streaming relabeling is not supported: connected-component relabeling "
+        "needs unbounded seam metadata across spatial blocks; run it in eager mode",
+    )
+
+
+def _refuse_nuclei_correction_streaming(kwargs: Mapping[str, Any]):
+    raise StreamingUnsupportedError(
+        "fix_over_under_segmentation_from_nuclei_task",
+        "streaming nuclei-based correction is not supported: it needs dense "
+        "cell/nuclei overlap tables and ROI-sized seeded watersheds; run it in "
+        "eager mode",
+    )
+
+
+@task_tracker(
+    streaming=StreamingCapability(
+        axes=_LABEL_TRANSFORM_AXES, check=_check_foreground_probability_streaming
+    )
+)
 @timepoint_map(broadcast=True)
 def remove_false_positives_by_foreground_probability_task(
     segmentation: PanSegImage, foreground: PanSegImage, threshold: float
@@ -538,9 +668,17 @@ def remove_false_positives_by_foreground_probability_task(
             "Segmentation and foreground probability must have the same shape."
         )
 
-    kept, removed = remove_false_positives_by_foreground_probability(
-        segmentation.get_data(), foreground.get_data(), threshold
-    )
+    if is_streaming():
+        kept, removed = stream_remove_false_positives_by_foreground_probability(
+            segmentation.lazy_data,
+            foreground.lazy_data,
+            threshold,
+            task_name="remove_false_positives_by_foreground_probability_task",
+        )
+    else:
+        kept, removed = remove_false_positives_by_foreground_probability(
+            segmentation.get_data(), foreground.get_data(), threshold
+        )
     image_kept = segmentation.derive_new(
         kept,
         name=f"{segmentation.name}_fg_filtered",
@@ -552,7 +690,7 @@ def remove_false_positives_by_foreground_probability_task(
     return [image_kept, image_removed]
 
 
-@task_tracker
+@task_tracker(streaming=StreamingCapability(check=_refuse_nuclei_correction_streaming))
 @timepoint_map
 def fix_over_under_segmentation_from_nuclei_task(
     cell_seg: PanSegImage,
@@ -593,7 +731,11 @@ def fix_over_under_segmentation_from_nuclei_task(
     return cell_seg.derive_new(corrected_data, name=f"{cell_seg.name}_nuc_fixed")
 
 
-@task_tracker
+@task_tracker(
+    streaming=StreamingCapability(
+        axes=_LABEL_TRANSFORM_AXES, check=_check_biggest_instance_streaming
+    )
+)
 @timepoint_map
 def set_biggest_instance_to_zero_task(
     image: PanSegImage, instance_could_be_zero: bool = False
@@ -615,18 +757,28 @@ def set_biggest_instance_to_zero_task(
     """
     if not image.semantic_type == SemanticType.SEGMENTATION:
         raise ValueError("Input image must be a segmentation or mask image.")
-    data = image.get_data()
-    logger.info(
-        f"Processing {image.name} with shape {data.shape} and max {data.max()}, min {data.min()}."
-    )
-    new_data = set_biggest_instance_to_zero(
-        data, instance_could_be_zero=instance_could_be_zero
-    )
+    if is_streaming():
+        logger.info(
+            f"Streaming processing of {image.name} with shape {image.shape} and dtype {image.dtype}."
+        )
+        new_data = stream_set_biggest_instance_to_zero(
+            image.lazy_data,
+            instance_could_be_zero=instance_could_be_zero,
+            task_name="set_biggest_instance_to_zero_task",
+        )
+    else:
+        data = image.get_data()
+        logger.info(
+            f"Processing {image.name} with shape {data.shape} and max {data.max()}, min {data.min()}."
+        )
+        new_data = set_biggest_instance_to_zero(
+            data, instance_could_be_zero=instance_could_be_zero
+        )
     new_image = image.derive_new(new_data, name=f"{image.name}_bg0")
     return new_image
 
 
-@task_tracker
+@task_tracker(streaming=StreamingCapability(check=_refuse_relabel_streaming))
 @timepoint_map
 def relabel_segmentation_task(
     image: PanSegImage, background: int | None = None

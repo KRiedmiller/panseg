@@ -14,11 +14,16 @@ from panseg.core.image import (
     resolve_export_name_pattern,
     zarr_export_target,
 )
+from panseg.core.streaming import StreamingUnsupportedError
 from panseg.io.ome_zarr import ome_zarr_slot_occupied
 from panseg.tasks.io_tasks import export_image_task, merge_channels_task
 from panseg.tasks.workflow_handler import Task_message, workflow_handler
 from panseg.viewer_napari import log
-from panseg.viewer_napari.widgets.utils import div, get_layers
+from panseg.viewer_napari.widgets.utils import (
+    div,
+    get_layers,
+    present_streaming_refusal,
+)
 from panseg.workflow_gui.editor import Workflow_gui
 
 
@@ -231,9 +236,13 @@ class Output_Tab:
                     )
                     return
                 images.append(PanSegImage.from_napari_layer(selection.value))
-            merged = merge_channels_task(
-                **{f"image_{i}": image for i, image in enumerate(images)}
-            )
+            try:
+                merged = merge_channels_task(
+                    **{f"image_{i}": image for i, image in enumerate(images)}
+                )
+            except StreamingUnsupportedError as error:
+                present_streaming_refusal(error)
+                return
             if isinstance(merged, Task_message):
                 log(merged.message, thread=merged.name, level=merged.level)
                 return
@@ -264,18 +273,22 @@ class Output_Tab:
 
         timer = time.time()
         log("export_image_task started", thread="Output", level="info")
-        export_image_task(
-            image=ps_image,
-            export_directory=directory,
-            name_pattern=name_pattern,
-            key=key,
-            scale_to_origin=scale_to_origin,
-            export_format=export_format,
-            data_type=data_type,
-            export_mesh=export_mesh,
-            close_mesh=close_mesh,
-            overwrite=overwrite,
-        )
+        try:
+            export_image_task(
+                image=ps_image,
+                export_directory=directory,
+                name_pattern=name_pattern,
+                key=key,
+                scale_to_origin=scale_to_origin,
+                export_format=export_format,
+                data_type=data_type,
+                export_mesh=export_mesh,
+                close_mesh=close_mesh,
+                overwrite=overwrite,
+            )
+        except StreamingUnsupportedError as error:
+            present_streaming_refusal(error)
+            return
         timer = time.time() - timer
         log(
             f"export_image_task finished in {timer:.2f} seconds",

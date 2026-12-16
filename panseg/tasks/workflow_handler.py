@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from functools import wraps
-from inspect import signature
+from inspect import Parameter, signature
 from pathlib import Path
 from typing import Any, Callable, Literal
 from uuid import UUID, uuid4
@@ -16,6 +16,11 @@ from rich.traceback import Traceback
 
 from panseg.__version__ import __version__
 from panseg.core.image import PanSegImage, restack_timepoints
+from panseg.core.streaming import (
+    StreamingCapability,
+    StreamingUnsupportedError,
+    check_streaming_task,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +107,7 @@ class DAG(BaseModel):
     infos: Infos = Field(default_factory=Infos)
     inputs: dict[str, Any] = Field(default_factory=dict)
     list_tasks: list[Task] = Field(default_factory=list)
+    streaming: bool = False
 
     """
     This model represents the Directed Acyclic Graph (DAG) of the workflow.
@@ -110,6 +116,10 @@ class DAG(BaseModel):
         infos (Infos): A dictionary with the information of the workflow.
         inputs (dict[str, Any]): A dictionary of the inputs of the workflow. For example path to the images and other runtime parameters.
         list_tasks (list[Task]): A list of the tasks in the workflow.
+        streaming (bool): Workflow-level streaming-mode setting. Workflows
+            without the setting (legacy YAML or an unset field) default to
+            eager mode. This is the only execution setting serialized here;
+            runtime budgets and live execution state never enter the DAG.
 
     """
 
@@ -171,7 +181,7 @@ def prune_dag(dag: DAG) -> DAG:
             break
         size_reachable = len(reachable)
 
-    new_dag = DAG()
+    new_dag = DAG(streaming=dag.streaming)
     for task in dag.list_tasks:
         if task.id in reachable:
             new_dag.list_tasks.append(task)
@@ -201,12 +211,30 @@ class FuncsHandler(metaclass=SingletonMeta):
 
     def __init__(self):
         self._funcs = {}
+        self._streaming_capabilities: dict[str, StreamingCapability] = {}
 
-    def register_func(self, func):
-        self._funcs[func.__name__] = func
+    def register_func(self, func, streaming: StreamingCapability | None = None) -> None:
+        name = func.__name__
+        self._funcs[name] = func
+        if streaming is not None:
+            self._streaming_capabilities[name] = streaming
+        else:
+            self._streaming_capabilities.pop(name, None)
+
+    def register_streaming_capability(
+        self, func_or_name: str | Callable, capability: StreamingCapability
+    ) -> None:
+        """Declare/update streaming support for a registered task."""
+        name = _task_name(func_or_name)
+        if name not in self._funcs:
+            raise KeyError(f"Task {name!r} is not registered")
+        self._streaming_capabilities[name] = capability
 
     def get_func(self, name):
         return self._funcs[name]
+
+    def get_streaming_capability(self, name: str) -> StreamingCapability | None:
+        return self._streaming_capabilities.get(name)
 
     def list_funcs(self):
         return list(self._funcs.keys())
@@ -226,14 +254,35 @@ class WorkflowHandler:
         return self._dag
 
     @property
+    def streaming(self) -> bool:
+        """Workflow-level streaming setting recorded in the current DAG."""
+        return self._dag.streaming
+
+    @streaming.setter
+    def streaming(self, enabled: bool) -> None:
+        self._dag.streaming = bool(enabled)
+
+    def set_streaming(self, enabled: bool) -> None:
+        """Set the workflow-level streaming setting (saved in YAML)."""
+        self._dag.streaming = bool(enabled)
+
+    @property
     def func_registry(self) -> FuncsHandler:
         return self._funcs
 
-    def register_func(self, func):
+    def register_func(self, func, streaming: StreamingCapability | None = None):
         """
         Add a function to the workflow functions registry.
         """
-        self._funcs.register_func(func)
+        self._funcs.register_func(func, streaming=streaming)
+
+    def register_streaming_capability(
+        self,
+        func_or_name: str | Callable,
+        capability: StreamingCapability,
+    ) -> None:
+        """Declare streaming support for a registered task."""
+        self._funcs.register_streaming_capability(func_or_name, capability)
 
     def add_task(
         self,
@@ -332,6 +381,43 @@ class WorkflowHandler:
 workflow_handler = WorkflowHandler()
 
 
+def _task_name(func_or_name: str | Callable) -> str:
+    if isinstance(func_or_name, str):
+        return func_or_name
+    return getattr(func_or_name, "__panseg_task__", None) or func_or_name.__name__
+
+
+def register_streaming_capability(
+    func_or_name: str | Callable, capability: StreamingCapability
+) -> None:
+    """Module-level helper to declare streaming support for a registered task."""
+    workflow_handler.register_streaming_capability(func_or_name, capability)
+
+
+def _effective_task_kwargs(func: Callable, kwargs: dict) -> dict:
+    """Actual invocation arguments, including defaults for omitted parameters."""
+    invocation = dict(kwargs)
+    func_signature = signature(func)
+    for name, parameter in func_signature.parameters.items():
+        if name in invocation:
+            continue
+        if parameter.kind in (Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD):
+            continue
+        if parameter.default is not Parameter.empty:
+            invocation[name] = parameter.default
+    return invocation
+
+
+def _check_task_streaming_admission(func: Callable, kwargs: dict) -> None:
+    name = _task_name(func)
+    capability = workflow_handler.func_registry.get_streaming_capability(name)
+    check_streaming_task(
+        name,
+        _effective_task_kwargs(func, kwargs),
+        capability=capability,
+    )
+
+
 def _reject_timeseries_inputs(kwargs: dict, func_name: str) -> None:
     """Reject timeseries inputs to a task without explicit timeseries support."""
     for name, arg in kwargs.items():
@@ -366,13 +452,18 @@ def task_tracker(
     is_leaf=False,
     list_inputs: dict[str, RunTimeInputSchema] | None = None,
     stack_level: bool = False,
+    streaming: StreamingCapability | None = None,
 ):
     """
     Decorator to register a function as a task in the workflow.
     To not set a parameter in headless mode its name must start with _
 
     Every task is explicitly frame-mapped or stack-level: a task that is
-    neither rejects timeseries inputs on both execution paths.
+    neither rejects timeseries inputs on both execution paths. Streaming
+    support is opt-in per task through ``streaming``; tasks without a declared
+    :class:`StreamingCapability` are refused in streaming mode before their
+    timepoint wrapper or body runs. The same admission check runs on both the
+    GUI wrapper and the registered callable used by headless mode.
 
     Args:
         func (Callable): The function that will be registered as a task.
@@ -385,6 +476,8 @@ def task_tracker(
         stack_level (bool): If True, the task is classified stack-level: it
             operates on the whole timeseries as one object and accepts
             timeseries images (e.g. export_image_task). Defaults to False.
+        streaming (StreamingCapability | None): Optional bounded-memory
+            capability and working-unit declaration for streaming mode.
     """
 
     if is_root and is_leaf:
@@ -401,17 +494,35 @@ def task_tracker(
 
     def _inner_decorator(func):
         frame_mapped = getattr(func, "__timepoint_mapped__", False)
+        task_name = _task_name(func)
+
+        def _admit(kwargs: dict) -> None:
+            _check_task_streaming_admission(func, kwargs)
+
         if frame_mapped or stack_level:
-            workflow_handler.register_func(func)
+            registered_body = func
         else:
             # the guard makes the headless path reject timeseries inputs too
-            workflow_handler.register_func(_timeseries_guard(func))
+            registered_body = _timeseries_guard(func)
+
+        @wraps(registered_body)
+        def registered_guard(*args, **kwargs):
+            assert len(args) == 0, (
+                "Workflow functions should not have positional arguments"
+            )
+            _admit(kwargs)
+            return registered_body(*args, **kwargs)
+
+        if streaming is not None:
+            setattr(registered_guard, "__panseg_streaming__", streaming)
+        workflow_handler.register_func(registered_guard, streaming=streaming)
 
         @wraps(func)
         def wrapper(*args, **kwargs):
             assert len(args) == 0, (
                 "Workflow functions should not have positional arguments"
             )
+            _admit(kwargs)
             if not frame_mapped and not stack_level:
                 _reject_timeseries_inputs(kwargs, func.__name__)
             func_signature = signature(func)
@@ -448,6 +559,10 @@ def task_tracker(
             # Execute the function
             try:
                 out_image = func(*args, **kwargs)
+            except StreamingUnsupportedError:
+                # A structured streaming refusal must never be swallowed into a
+                # generic Task_message; the GUI/CLI presents it themselves.
+                raise
             except Exception as e:
                 out_image = Task_message(
                     message=str(e),
@@ -497,7 +612,9 @@ def task_tracker(
             )
             return out_image
 
-        wrapper.__panseg_task__ = func.__name__
+        wrapper.__panseg_task__ = task_name
+        if streaming is not None:
+            setattr(wrapper, "__panseg_streaming__", streaming)
         return wrapper
 
     if func is None:

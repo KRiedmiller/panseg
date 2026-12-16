@@ -4,6 +4,7 @@ from pathlib import Path
 import yaml
 
 from panseg.core.image import PanSegImage
+from panseg.core.streaming import streaming_mode
 from panseg.tasks.workflow_handler import DAG, Task, WorkflowHandler
 
 logger = logging.getLogger(__name__)
@@ -115,19 +116,23 @@ class SerialRunner:
                 raise ValueError(f"Missing input variable {key}")
             var_space[key] = inputs[key]
 
-        while dag.list_tasks:
-            # Find next task to run
-            next_task = self.find_next_task(dag, set(var_space.keys()))
-            if next_task is None:
-                raise ValueError(
-                    "No task to run next, the computation graph might be corrupted"
-                )
+        # Replay the workflow-level setting. There is deliberately no separate
+        # workflow preflight: each task's registered callable checks streaming
+        # admission at dispatch, the same seam napari uses.
+        with streaming_mode(dag.streaming):
+            while dag.list_tasks:
+                # Find next task to run
+                next_task = self.find_next_task(dag, set(var_space.keys()))
+                if next_task is None:
+                    raise ValueError(
+                        "No task to run next, the computation graph might be corrupted"
+                    )
 
-            # Run the task
-            var_space = self.run_task(next_task, var_space)
+                # Run the task
+                var_space = self.run_task(next_task, var_space)
 
-            # Remove from var_space the variables that are not needed anymore
-            var_space = self.clean_var_space(dag, var_space)
+                # Remove from var_space the variables that are not needed anymore
+                var_space = self.clean_var_space(dag, var_space)
 
         if var_space:
             raise ValueError(

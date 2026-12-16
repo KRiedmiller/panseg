@@ -11,6 +11,7 @@ from qtpy import QtGui
 
 from panseg import logger
 from panseg.core.image import TIME_UNIT_CHOICES, PanSegImage, SemanticType
+from panseg.core.streaming import set_streaming_mode, streaming_mode
 from panseg.io import H5_EXTENSIONS, ZARR_EXTENSIONS
 from panseg.io.h5 import list_h5_keys
 from panseg.io.io import guess_stack_layout, natural_sort_key
@@ -20,6 +21,7 @@ from panseg.io.tiff import TIFF_EXTENSIONS
 from panseg.io.zarr import list_zarr_keys
 from panseg.tasks.dataprocessing_tasks import set_t_spacing_task, set_voxel_size_task
 from panseg.tasks.io_tasks import import_image_task
+from panseg.tasks.workflow_handler import workflow_handler
 from panseg.viewer_napari import log
 from panseg.viewer_napari.widgets.utils import (
     _return_value_if_widget,
@@ -75,7 +77,8 @@ class Input_Tab:
         self.widget_open_file = self.factory_open_file()
         self._wrap_key_refresh()
         self.widget_open_file.self.bind(self)
-
+        self.widget_streaming = self.widget_open_file.streaming
+        self.widget_open_file.streaming.changed.connect(self._on_streaming_changed)
         self.widget_open_file.path_mode.changed.connect(self._on_path_mode_changed)
         self.widget_open_file.path.changed.connect(self._on_path_changed)
         self.button_key_refresh.changed.connect(self._on_refresh_keys_button)
@@ -156,6 +159,11 @@ class Input_Tab:
             "label": "Layer name",
             "tooltip": "Define the name of the output layer, default is either image or label.",
         },
+        streaming={
+            "value": False,
+            "label": "Streaming",
+            "tooltip": "Use bounded-memory streaming mode for this workflow's import, tasks, display and export. Leave unchecked for eager execution.",
+        },
         layer_type={
             "value": InputType.RAW.value,
             "label": "Layer type",
@@ -178,6 +186,7 @@ class Input_Tab:
         stack_layout: str,
         layer_type: str,
         new_layer_name: str,
+        streaming: bool = False,
     ) -> None:
         """Open a file and return a napari layer."""
 
@@ -209,16 +218,22 @@ class Input_Tab:
         else:
             raise ValueError(f"Unknown layer type {layer_type}")
 
-        schedule_task(
-            import_image_task,
-            task_kwargs={
-                "input_path": paths,
-                "key": dataset_key,
-                "image_name": new_layer_name,
-                "semantic_type": semantic_type,
-                "stack_layout": stack_layout,
-            },
-        )
+        streaming_enabled = bool(streaming)
+        workflow_handler.set_streaming(streaming_enabled)
+        # The streaming setting is workflow/runtime state, not a task
+        # parameter: it travels via the execution mode context and is never
+        # added to task_kwargs or serialized into the workflow as a parameter.
+        with streaming_mode(streaming_enabled):
+            schedule_task(
+                import_image_task,
+                task_kwargs={
+                    "input_path": paths,
+                    "key": dataset_key,
+                    "image_name": new_layer_name,
+                    "semantic_type": semantic_type,
+                    "stack_layout": stack_layout,
+                },
+            )
 
     def _selected_paths(self) -> tuple[Path, ...]:
         """The file selection in natural-sorted order.
@@ -344,6 +359,12 @@ class Input_Tab:
         self.widget_open_file.new_layer_name.value = self.generate_layer_name(
             path, self.dataset_key.value
         )
+
+    def _on_streaming_changed(self, streaming: bool):
+        logger.debug(f"_on_streaming_changed called with {streaming}!")
+        enabled = bool(_return_value_if_widget(streaming))
+        workflow_handler.set_streaming(enabled)
+        set_streaming_mode(enabled)
 
     def _on_path_mode_changed(self, path_mode: str):
         logger.debug("_on_path_mode_changed called!")

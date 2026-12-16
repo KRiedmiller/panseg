@@ -16,6 +16,11 @@ from rich.console import Console
 
 from panseg import logger
 from panseg.core.image import PanSegImage, SemanticType
+from panseg.core.streaming import (
+    StreamingUnsupportedError,
+    current_mode,
+    execution_mode,
+)
 from panseg.tasks.workflow_handler import Task_message
 from panseg.viewer_napari import log
 
@@ -138,6 +143,32 @@ def update_progressbar(pbar: ProgressBar, tracker: PBar_Tracker):
     return lambda: (setattr(pbar, "max", tracker.total), pbar.increment(1))
 
 
+def format_streaming_refusal(error: StreamingUnsupportedError) -> str:
+    """Format a streaming refusal for the napari GUI surface."""
+    return f"Streaming mode refused task '{error.task_name}': {error.reason}"
+
+
+def present_streaming_refusal(error: StreamingUnsupportedError) -> None:
+    """Present a structured streaming refusal through napari's notification log."""
+    log(
+        format_streaming_refusal(error),
+        thread=error.task_name,
+        level="error",
+    )
+
+
+@dataclass(frozen=True)
+class _ScheduledStreamingRefusal:
+    """Outcome of a scheduled task refused before or during execution.
+
+    Streaming refusals travel through the worker's normal return path instead
+    of ``errored`` so napari's worker error relay does not present a second,
+    generic notification with a traceback next to the structured refusal.
+    """
+
+    error: StreamingUnsupportedError
+
+
 def schedule_task(
     task: Callable,
     task_kwargs: dict,
@@ -157,7 +188,19 @@ def schedule_task(
 
     timer_start = timeit.default_timer()
 
-    def on_done(task_result: PanSegImage | list[PanSegImage] | Task_message | None):
+    def on_done(
+        task_result: (
+            PanSegImage
+            | list[PanSegImage]
+            | Task_message
+            | _ScheduledStreamingRefusal
+            | None
+        ),
+    ):
+        if isinstance(task_result, _ScheduledStreamingRefusal):
+            present_streaming_refusal(task_result.error)
+            return None
+
         timer = timeit.default_timer() - timer_start
         log(f"{task_name} complete in {timer:.2f}s", thread="Task")
 
@@ -202,8 +245,24 @@ def schedule_task(
         for to_hide in hide_list:
             to_hide.hide()
 
+    # Carry the workflow-level execution mode into the worker thread so the
+    # registered task callable sees the same streaming setting as the UI.
+    active_mode = current_mode()
+
+    def run_task(**kwargs):
+        with execution_mode(active_mode):
+            try:
+                return task(**kwargs)
+            except StreamingUnsupportedError as error:
+                return _ScheduledStreamingRefusal(error)
+
     # _progress displays spinner for all tasks, not necessary for magicgui progress bar.
-    worker = create_worker(task, **task_kwargs, _progress=True)
+    worker = create_worker(
+        run_task,
+        **task_kwargs,
+        _progress=True,
+        _start_thread=False,
+    )
     worker.returned.connect(on_done)
 
     # Hide progress bar after task

@@ -17,9 +17,11 @@ from rich.console import Console
 from panseg import logger
 from panseg.core.image import PanSegImage, SemanticType
 from panseg.core.streaming import (
+    ExecutionMode,
     StreamingUnsupportedError,
     current_mode,
     execution_mode,
+    is_streaming,
 )
 from panseg.tasks.workflow_handler import Task_message
 from panseg.viewer_napari import log
@@ -96,14 +98,38 @@ def get_layers(
     return relevant_layers
 
 
-def add_ps_image_to_viewer(layer: PanSegImage, replace: bool = False) -> None:
+def add_ps_image_to_viewer(
+    layer: PanSegImage,
+    replace: bool = False,
+    *,
+    streaming: bool | None = None,
+) -> None:
     """Add a PanSegImage to the viewer.
+
+    In streaming mode, lazy images are published through the guarded napari
+    streaming display path (hidden construction, per-layer slice guard, blocked
+    blank view for over-budget requests).  Eager images and eager mode keep the
+    existing layer creation behavior unchanged.
 
     Args:
         layer (PanSegImage): PanSegImage to be added to the viewer.
         replace (bool): If True, the layer with the same name will be replaced. Defaults to False.
+        streaming (bool | None): Explicit streaming publication flag; defaults
+            to the current execution mode.
     """
     viewer = napari.current_viewer()
+    streaming_enabled = is_streaming() if streaming is None else bool(streaming)
+    if streaming_enabled and layer.is_lazy:
+        from panseg.viewer_napari.streaming_display import publish_guarded_layer
+
+        publish_guarded_layer(
+            viewer,
+            layer,
+            replace=replace,
+            initial_dims=viewer.dims,
+        )
+        return
+
     data, meta, layer_type = layer.to_napari_layer_tuple()
 
     name = meta.get("name", None)
@@ -204,8 +230,11 @@ def schedule_task(
         timer = timeit.default_timer() - timer_start
         log(f"{task_name} complete in {timer:.2f}s", thread="Task")
 
+        result_streaming = active_mode is ExecutionMode.STREAMING
         if isinstance(task_result, PanSegImage):
-            add_ps_image_to_viewer(task_result, replace=True)
+            add_ps_image_to_viewer(
+                task_result, replace=True, streaming=result_streaming
+            )
 
         elif isinstance(task_result, (tuple, list)):
             for ps_im in task_result:
@@ -215,7 +244,7 @@ def schedule_task(
                     )
 
             for ps_im in task_result:
-                add_ps_image_to_viewer(ps_im, replace=True)
+                add_ps_image_to_viewer(ps_im, replace=True, streaming=result_streaming)
 
         elif isinstance(task_result, Task_message):
             console.print(task_result.trace)

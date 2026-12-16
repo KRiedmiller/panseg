@@ -17,6 +17,11 @@ from napari.types import LayerDataTuple
 from pydantic import BaseModel, model_validator
 
 import panseg.functionals.dataprocessing as dp
+from panseg.core.runtime_resources import (
+    RuntimeResources,
+    collect_attached_runtime_resources,
+    runtime_resources_for,
+)
 from panseg.core.streaming import (
     StreamingUnsupportedError,
     WorkingSet,
@@ -267,12 +272,10 @@ def _stack_arrays(arrays: Sequence[ArrayLike], axis: int) -> ArrayLike:
     arrays = list(arrays)
     if any(_is_lazy_array(array) for array in arrays):
         stacked = da.stack(arrays, axis=axis)
-        resources = []
-        for array in arrays:
-            for resource in getattr(array, "_panseg_runtime_resources", ()):
-                if not any(resource is seen for seen in resources):
-                    resources.append(resource)
+        resources = collect_attached_runtime_resources(arrays)
         if resources:
+            # Keep the non-owning raw resource reference on the lazy view;
+            # PanSegImage constructs the owning RuntimeResources collection.
             stacked._panseg_runtime_resources = resources
         if arrays and all(
             hasattr(array, "_panseg_seekable_source") for array in arrays
@@ -615,20 +618,22 @@ class PanSegImage:
 
     def __init__(self, data: ArrayLike, properties: ImageProperties):
         self._properties = properties
+        # Capture array-attached runtime resources before axis/squeeze views
+        # may drop the lazy view's metadata attribute.
+        attached_resources = collect_attached_runtime_resources((data,))
         data, properties = self._check_shape(data, properties)
         data = self._check_ndim(data)
 
         self._data = data
         self._properties = properties
-        # Runtime-only dependent resources (for example a lazy staged
-        # intermediate lease carried by the Dask graph). Never serialized into
-        # image properties, napari metadata or workflow YAML.
-        self._runtime_resources: list[Any] = list(
-            getattr(self._data, "_panseg_runtime_resources", ())
-        )
-
         self._check_labels_have_no_channels()
         self._id = uuid4()
+        # Runtime-only resource leases and the declared storage decode unit
+        # stay off the serialized properties and out of task parameters.
+        self._runtime_resources = RuntimeResources()
+        for resource in attached_resources:
+            self._runtime_resources.attach(resource)
+        self._storage_decode_bytes = 0
 
     def derive_new(self, data: ArrayLike, name: str, **kwargs) -> "PanSegImage":
         """
@@ -664,7 +669,10 @@ class PanSegImage:
                 )
 
         new_properties = ImageProperties(**property_dict)
-        return PanSegImage(data, new_properties)
+        derived = PanSegImage(data, new_properties)
+        derived._runtime_resources.extend(self._runtime_resources)
+        derived._storage_decode_bytes = self._storage_decode_bytes
+        return derived
 
     def set_t_spacing(self, t_spacing: float | None, t_unit: str = "s") -> None:
         """Replace the time spacing of this image, in place.
@@ -754,6 +762,14 @@ class PanSegImage:
 
         ps_image = cls(layer.data, properties)  # type: ignore
         ps_image._id = id
+        layer_resources = runtime_resources_for(layer)
+        if layer_resources is not None:
+            ps_image._runtime_resources.extend(layer_resources)
+        storage_decode_bytes = getattr(layer, "_panseg_storage_decode_bytes", 0)
+        try:
+            ps_image._storage_decode_bytes = int(storage_decode_bytes or 0)
+        except (TypeError, ValueError):
+            ps_image._storage_decode_bytes = 0
         return ps_image
 
     def split_channels(self) -> list["PanSegImage"]:
@@ -854,7 +870,13 @@ class PanSegImage:
 
         stack_axis = 1 if self.is_timeseries else 0
         data = _stack_arrays([im.lazy_data for im in images], axis=stack_axis)
-        return PanSegImage(data, new_props)
+        merged = PanSegImage(data, new_props)
+        merged._runtime_resources.extend(self._runtime_resources)
+        merged._runtime_resources.extend(image._runtime_resources)
+        merged._storage_decode_bytes = max(
+            self._storage_decode_bytes, image._storage_decode_bytes
+        )
+        return merged
 
     def to_napari_layer_tuple(self) -> LayerDataTuple:
         """
@@ -1222,36 +1244,31 @@ class PanSegImage:
         return _is_lazy_array(self._data)
 
     @property
-    def runtime_resources(self) -> tuple[Any, ...]:
-        """Runtime-only dependent resources attached to this image.
+    def runtime_resources(self) -> RuntimeResources:
+        """Runtime-only backing-resource leases carried by this image."""
+        return self._runtime_resources
 
-        These are non-serialized resources such as staging leases that must
-        stay alive while the lazy result may still be read. They never enter
-        properties or exported metadata.
-        """
-        return tuple(self._runtime_resources)
+    @property
+    def storage_decode_bytes(self) -> int:
+        """Largest declared storage decode unit for this lazy image, in bytes."""
+        return self._storage_decode_bytes
+
+    def attach_runtime_resource(self, owner) -> None:
+        """Retain a lease on a live ResourceOwner or release()-able resource."""
+        self._runtime_resources.attach(owner)
+
+    def retain_runtime_resources(self) -> RuntimeResources:
+        """Return an independent lease collection for a dependent consumer."""
+        return self._runtime_resources.copy()
 
     def release_runtime_resources(self) -> None:
-        """Explicitly release runtime resources owned by this lazy result.
+        """Explicitly release runtime resources held by this lazy result.
 
         Idempotent. After release, lazy tasks that require a released staged
         resource refuse further work; callers use this via the context manager
         ``with result:`` when they are done reading a temporary lazy output.
         """
-        resources = self._runtime_resources
-        self._runtime_resources = []
-        first_error: BaseException | None = None
-        for resource in resources:
-            release = getattr(resource, "release", None)
-            if not callable(release):
-                continue
-            try:
-                release()
-            except BaseException as error:  # noqa: BLE001 - release remaining
-                if first_error is None:
-                    first_error = error
-        if first_error is not None:
-            raise first_error
+        self._runtime_resources.release()
 
     def cancel_runtime_resources(self) -> None:
         """Explicitly cancel runtime resources owned by this lazy result.
@@ -1260,19 +1277,23 @@ class PanSegImage:
         ``cancel()`` hook when available so staged intermediates are marked
         cancelled (reads then raise a structured error, never zero labels).
         """
-        resources = self._runtime_resources
-        self._runtime_resources = []
+        resources = tuple(self._runtime_resources)
         first_error: BaseException | None = None
-        for resource in resources:
-            cancel = getattr(resource, "cancel", None)
-            action = cancel if callable(cancel) else getattr(resource, "release", None)
-            if not callable(action):
-                continue
-            try:
-                action()
-            except BaseException as error:  # noqa: BLE001 - cancel remaining
-                if first_error is None:
-                    first_error = error
+        try:
+            for resource in resources:
+                cancel = getattr(resource, "cancel", None)
+                action = (
+                    cancel if callable(cancel) else getattr(resource, "release", None)
+                )
+                if not callable(action):
+                    continue
+                try:
+                    action()
+                except BaseException as error:  # noqa: BLE001 - cancel remaining
+                    if first_error is None:
+                        first_error = error
+        finally:
+            self._runtime_resources.release()
         if first_error is not None:
             raise first_error
 
@@ -1423,7 +1444,13 @@ def restack_timepoints(
         t_unit=t_unit,
     )
     data = _stack_arrays([timepoint.lazy_data for timepoint in timepoints], axis=0)
-    return PanSegImage(data, new_props)
+    restacked = PanSegImage(data, new_props)
+    for timepoint in timepoints:
+        restacked._runtime_resources.extend(timepoint._runtime_resources)
+        restacked._storage_decode_bytes = max(
+            restacked._storage_decode_bytes, timepoint._storage_decode_bytes
+        )
+    return restacked
 
 
 def _layout_tokens(stack_layout: str) -> list[tuple[str, bool]]:
@@ -1983,6 +2010,14 @@ def _import_array_to_images(
             f"Data to import has shape {data.shape}, incompatible with chosen layout {stack_layout}"
         )
 
+    attached_resources = collect_attached_runtime_resources((data,))
+
+    def make_image(image_data: ArrayLike, properties: ImageProperties) -> PanSegImage:
+        image = PanSegImage(image_data, properties)
+        for resource in attached_resources:
+            image._runtime_resources.attach(resource)
+        return image
+
     original_data_shape = data.shape
     # The slicing follows the user-supplied layout order, so it happens before
     # stack_sort reorders (and inverts) the axes to the canonical T-C-Z-Y-X.
@@ -2012,7 +2047,7 @@ def _import_array_to_images(
         if image_properties.image_type == ImageType.IMAGE:
             data = dp.normalize_01(data)
 
-        return PanSegImage(data=data, properties=image_properties)
+        return make_image(data, image_properties)
 
     elif image_layout is ImageLayout.CYX:
         if (data.shape[0] > min(data.shape) or data.shape[0] > 9) and (
@@ -2032,9 +2067,7 @@ def _import_array_to_images(
                 original_voxel_size=voxel_size,
                 source_file_name=source_file_name,
             )
-            images.append(
-                PanSegImage(data=_take_axis(data, ch, 0), properties=image_properties)
-            )
+            images.append(make_image(_take_axis(data, ch, 0), image_properties))
 
     elif image_layout is ImageLayout.CZYX:
         if (data.shape[0] > min(data.shape) or data.shape[0] > 9) and (
@@ -2054,9 +2087,7 @@ def _import_array_to_images(
                 original_voxel_size=voxel_size,
                 source_file_name=source_file_name,
             )
-            images.append(
-                PanSegImage(data=_take_axis(data, ch, 0), properties=image_properties)
-            )
+            images.append(make_image(_take_axis(data, ch, 0), image_properties))
 
     elif image_layout is ImageLayout.TCYX:
         if (data.shape[1] > min(data.shape[2:]) or data.shape[1] > 9) and (
@@ -2078,9 +2109,7 @@ def _import_array_to_images(
                 t_spacing=t_spacing,
                 t_unit=t_unit,
             )
-            images.append(
-                PanSegImage(data=_take_axis(data, ch, 1), properties=image_properties)
-            )
+            images.append(make_image(_take_axis(data, ch, 1), image_properties))
 
     elif image_layout is ImageLayout.TCZYX:
         if (data.shape[1] > min(data.shape[2:]) or data.shape[1] > 9) and (
@@ -2102,9 +2131,7 @@ def _import_array_to_images(
                 t_spacing=t_spacing,
                 t_unit=t_unit,
             )
-            images.append(
-                PanSegImage(data=_take_axis(data, ch, 1), properties=image_properties)
-            )
+            images.append(make_image(_take_axis(data, ch, 1), image_properties))
 
     elif image_layout is ImageLayout.ZCYX:
         logger.warning("##### WARNING: Depricated image layout ZCYX used #####")
@@ -2125,9 +2152,7 @@ def _import_array_to_images(
                 original_voxel_size=voxel_size,
                 source_file_name=source_file_name,
             )
-            images.append(
-                PanSegImage(data=_take_axis(data, ch, 1), properties=image_properties)
-            )
+            images.append(make_image(_take_axis(data, ch, 1), image_properties))
 
     return images
 
@@ -2486,10 +2511,11 @@ def _import_streaming_single(
         path, key, stack_layout, task_name=task_name
     )
     try:
-        check_working_set(task_name, reader.working_set())
+        working_sets = _working_set_list(reader.working_set())
+        check_working_set(task_name, working_sets)
         metadata = reader.metadata
         data = reader.lazy_array()
-        return _import_array_to_images(
+        result = _import_array_to_images(
             data,
             voxel_size=metadata.voxel_size,
             t_spacing=metadata.t_spacing,
@@ -2500,6 +2526,11 @@ def _import_streaming_single(
             semantic_type=semantic_type,
             source_file_name=Path(path).stem,
         )
+        decode_bytes = max((unit.total_bytes for unit in working_sets), default=0)
+        results = result if isinstance(result, list) else [result]
+        for image in results:
+            image._storage_decode_bytes = max(image._storage_decode_bytes, decode_bytes)
+        return result
     finally:
         reader.close()
 

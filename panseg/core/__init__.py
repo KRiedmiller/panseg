@@ -1,5 +1,6 @@
 from panseg.core.image import ImageProperties, PanSegImage
 from panseg.core.lifetime import ResourceLease, ResourceOwner
+from panseg.core.runtime_resources import RuntimeResources, runtime_resources_for
 from panseg.core.streaming import (
     BUDGET_ENV_VAR,
     DEFAULT_DEVICE_AVAILABLE_MEMORY_FRACTION,
@@ -41,6 +42,8 @@ __all__ = [
     "PanSegImage",
     "ResourceLease",
     "ResourceOwner",
+    "RuntimeResources",
+    "runtime_resources_for",
     "StreamingCapability",
     "StreamingUnsupportedError",
     "TimepointExecutionResult",

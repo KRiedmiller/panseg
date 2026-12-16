@@ -1030,6 +1030,35 @@ def test_streaming_stacked_watershed_runtime_resources_refuse_pickle_and_deepcop
         shallow.release_runtime_resources()
 
 
+def test_streaming_stacked_watershed_state_shares_releaseable_runtime_adapter(
+    monkeypatch,
+):
+    rng = np.random.default_rng(29)
+    data = (rng.random((3, 12, 14)) * 0.8 + 0.1).astype("float32")
+    lazy, _source = _make_lazy_image(data, "ZYX", chunks=(1, 6, 7))
+    created_dirs = _record_temp_dirs(monkeypatch)
+    with streaming_mode(True):
+        result = dt_watershed_task(
+            image=lazy,
+            stacked=True,
+            min_size=3,
+            pixel_pitch=(1.0, 2.0, 3.0),
+        )
+        result.lazy_data[0].compute(scheduler="single-threaded")
+        assert len(created_dirs) == 1 and created_dirs[0].exists()
+        # A second image constructed from the same lazy array attaches the
+        # release()-able staged state through the shared RuntimeResources
+        # adapter. Releasing one consumer must not close the staged store
+        # while the other still holds its lease.
+        second = PanSegImage(result.lazy_data, result.properties)
+        assert second.runtime_resources == result.runtime_resources
+        result.release_runtime_resources()
+        assert created_dirs[0].exists()
+        second.lazy_data[0].compute(scheduler="single-threaded")
+        second.release_runtime_resources()
+        assert not created_dirs[0].exists()
+
+
 def test_headless_streaming_dt_watershed_task_success():
     rng = np.random.default_rng(22)
     data = (rng.random((3, 12, 14)) * 0.8 + 0.1).astype("float32")

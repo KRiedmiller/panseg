@@ -809,6 +809,12 @@ class _StreamingTimepointOutputAccumulator:
         self._templates: list[_OutputSlotTemplate] | None = None
         self._pieces: list[list[Any]] = []
         self._saw_none = False
+        from panseg.core.runtime_resources import RuntimeResources
+
+        self._runtime_resources = RuntimeResources()
+        for input_image in timeseries_inputs.values():
+            self._runtime_resources.extend(input_image.runtime_resources)
+        self._storage_decode_bytes = 0
 
     def _normalize_outputs(self, result: Any) -> list[PanSegImage] | None:
         if isinstance(result, PanSegImage):
@@ -848,6 +854,11 @@ class _StreamingTimepointOutputAccumulator:
                     f"Image {output.name} to restack is not a single timepoint "
                     f"(layout {output.image_layout})"
                 )
+        for output in outputs:
+            self._runtime_resources.extend(output.runtime_resources)
+            self._storage_decode_bytes = max(
+                self._storage_decode_bytes, output.storage_decode_bytes
+            )
         if self._templates is None:
             self._templates = [
                 _OutputSlotTemplate(
@@ -912,7 +923,10 @@ class _StreamingTimepointOutputAccumulator:
                 t_unit=template.t_unit,
             )
             data = _stack_arrays(pieces, axis=0)
-            restacked.append(PanSegImage(data, properties))
+            restacked_image = PanSegImage(data, properties)
+            restacked_image._runtime_resources.extend(self._runtime_resources)
+            restacked_image._storage_decode_bytes = self._storage_decode_bytes
+            restacked.append(restacked_image)
         if len(restacked) == 1:
             return restacked[0]
         return restacked

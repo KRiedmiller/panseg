@@ -450,13 +450,17 @@ class _LazyArrayVolume:
         return ("panseg-numpy-array-volume", id(self.array))
 
 
-def _array_chunk_boundaries(array) -> tuple[tuple[int, ...], ...]:
+def _array_chunk_boundaries(
+    array, *, drop_axis: int | None = None
+) -> tuple[tuple[int, ...], ...]:
     if isinstance(array, da.Array):
         chunks_per_axis = array.chunks
     else:
         chunks_per_axis = tuple((int(extent),) for extent in array.shape)
     boundaries = []
-    for axis_chunks in chunks_per_axis:
+    for axis_index, axis_chunks in enumerate(chunks_per_axis):
+        if drop_axis is not None and axis_index == drop_axis:
+            continue
         axis_boundaries = [0]
         for size in axis_chunks:
             axis_boundaries.append(axis_boundaries[-1] + int(size))
@@ -464,16 +468,22 @@ def _array_chunk_boundaries(array) -> tuple[tuple[int, ...], ...]:
     return tuple(boundaries)
 
 
-def _union_chunk_boundaries(
-    arrays: Sequence,
+def _union_boundaries(
+    boundary_sets: Sequence[tuple[tuple[int, ...], ...]],
 ) -> tuple[tuple[int, ...], ...]:
-    per_axis = zip(*(_array_chunk_boundaries(array) for array in arrays))
+    per_axis = zip(*boundary_sets)
     return tuple(
         tuple(
             sorted(set().union(*(axis_boundaries for axis_boundaries in axis_bounds)))
         )
         for axis_bounds in per_axis
     )
+
+
+def _union_chunk_boundaries(
+    arrays: Sequence,
+) -> tuple[tuple[int, ...], ...]:
+    return _union_boundaries([_array_chunk_boundaries(array) for array in arrays])
 
 
 def _iter_boundary_selections(
@@ -708,14 +718,28 @@ def _normalized_block_dtype(dtype: np.dtype) -> np.dtype:
     return np.dtype(normalized.dtype)
 
 
-def _pair_aligned_block_voxels(array1, array2) -> int:
-    """Largest output block voxel count after aligning both chunk grids.
+def _pair_aligned_block_voxels(
+    array1,
+    array2,
+    *,
+    time_axis1: int | None = None,
+    time_axis2: int | None = None,
+) -> int:
+    """Largest output frame block voxel count after aligning both chunk grids.
 
-    The lazy pair operation rechunks both inputs to the union of their chunk
-    boundaries, so an output block is a product of one union chunk length per
-    axis. Only chunk/shape metadata is inspected; no pixels are read.
+    The lazy pair operation rechunks both paired frame inputs to the union of
+    their chunk boundaries, so an output block is a product of one union chunk
+    length per paired frame axis. Time axes are dropped from timeseries chunk
+    metadata to match frame-mapped execution, where each input is a
+    single-timepoint view with the T axis removed. Only chunk/shape metadata is
+    inspected; no pixels are read.
     """
-    boundaries = _union_chunk_boundaries([array1, array2])
+    boundaries = _union_boundaries(
+        (
+            _array_chunk_boundaries(array1, drop_axis=time_axis1),
+            _array_chunk_boundaries(array2, drop_axis=time_axis2),
+        )
+    )
     chunks = _chunks_from_boundaries(boundaries)
     return math.prod(max(axis_chunks) for axis_chunks in chunks if len(axis_chunks) > 0)
 

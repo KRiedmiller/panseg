@@ -886,6 +886,117 @@ def test_streaming_pair_working_set_sizes_normalized_uint16_intermediates(
     assert source1.request_count == source2.request_count == 0
 
 
+def test_streaming_pair_working_set_uses_paired_frame_layout_for_timeseries_broadcast(
+    low_budget,
+):
+    timeseries_data = np.arange(4 * 4 * 6, dtype=np.float32).reshape(4, 4, 6)
+    still_data = np.zeros((4, 6), dtype=np.float32)
+    timeseries, ts_source = make_lazy_image(
+        timeseries_data, "TYX", chunks=(1, 2, 3), name="series", t_spacing=2.0
+    )
+    still, still_source = make_lazy_image(
+        still_data, "YX", chunks=(2, 2), name="static"
+    )
+    # Paired frames are YX: TS spatial chunks (2, 3) and still chunks (2, 2)
+    # align to a (2, 2) = 4-voxel union block. decoded_input=24+16=40,
+    # output_buffers=4*4=16; total=56.
+    low_budget(55)
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            image_pair_operation_task(
+                image1=timeseries,
+                image2=still,
+                operation="add",
+                normalize_output=False,
+            )
+        assert exc_info.value.task_name == "image_pair_operation_task"
+        assert "output_buffers=16" in exc_info.value.reason
+    assert ts_source.request_count == still_source.request_count == 0
+
+    low_budget(56)
+    with streaming_mode(True):
+        result = image_pair_operation_task(
+            image1=timeseries,
+            image2=still,
+            operation="add",
+            normalize_output=False,
+        )
+    assert result.is_lazy and result.is_timeseries
+    assert ts_source.request_count == still_source.request_count == 0
+
+
+def test_streaming_pair_working_set_drops_time_chunk_factor_for_timeseries_pair(
+    low_budget,
+):
+    data1 = np.arange(4 * 4 * 6, dtype=np.float32).reshape(4, 4, 6)
+    data2 = data1 + 1.0
+    image1, source1 = make_lazy_image(
+        data1, "TYX", chunks=(2, 4, 3), name="one", t_spacing=2.0
+    )
+    image2, source2 = make_lazy_image(
+        data2, "TYX", chunks=(2, 4, 3), name="two", t_spacing=2.0
+    )
+    # Paired frames are YX with chunks (4, 3) = 12 voxels; T chunk size 2 is
+    # not part of a frame block. decoded_input=2*(12*4)=96,
+    # output_buffers=12*4=48; total=144.
+    low_budget(143)
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            image_pair_operation_task(
+                image1=image1,
+                image2=image2,
+                operation="add",
+                normalize_output=False,
+            )
+        assert exc_info.value.task_name == "image_pair_operation_task"
+        assert "output_buffers=48" in exc_info.value.reason
+    assert source1.request_count == source2.request_count == 0
+
+    low_budget(144)
+    with streaming_mode(True):
+        result = image_pair_operation_task(
+            image1=image1,
+            image2=image2,
+            operation="add",
+            normalize_output=False,
+        )
+    assert result.is_lazy and result.is_timeseries
+    assert source1.request_count == source2.request_count == 0
+
+
+def test_streaming_pair_working_set_accounts_for_clip_intermediate(low_budget):
+    data = np.arange(4 * 6, dtype=np.uint16).reshape(4, 6)
+    image1, source1 = make_lazy_image(data, "YX", chunks=(2, 3), name="one")
+    image2, source2 = make_lazy_image(data + 1, "YX", chunks=(2, 3), name="two")
+    # 6-voxel blocks: decoded_input=12+12=24, pre-clip scratch=6*2=12,
+    # clipped uint16 output_buffers=6*2=12; total=48.
+    low_budget(47)
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            image_pair_operation_task(
+                image1=image1,
+                image2=image2,
+                operation="add",
+                clip_output=True,
+                normalize_output=False,
+            )
+        assert exc_info.value.task_name == "image_pair_operation_task"
+        assert "task_scratch=12" in exc_info.value.reason
+    assert source1.request_count == source2.request_count == 0
+
+    low_budget(48)
+    with streaming_mode(True):
+        result = image_pair_operation_task(
+            image1=image1,
+            image2=image2,
+            operation="add",
+            clip_output=True,
+            normalize_output=False,
+        )
+    assert result.lazy_data.dtype == np.dtype(np.uint16)
+    assert source1.request_count == source2.request_count == 0
+
+
 def test_streaming_whole_image_contract_rejects_unsupported_results(monkeypatch):
     data = np.arange(3 * 4 * 6, dtype=np.float32).reshape(3, 4, 6)
     image, source = make_lazy_image(
@@ -908,6 +1019,10 @@ def test_streaming_whole_image_contract_rejects_unsupported_results(monkeypatch)
             return image.derive_new(
                 image.lazy_data[:2], name="short_series", image_layout=ImageLayout.TYX
             )
+        if mode == "none":
+            return None
+        if mode == "non_image":
+            return 42
         if mode == "task_message":
             try:
                 raise ValueError("failed")
@@ -927,6 +1042,7 @@ def test_streaming_whole_image_contract_rejects_unsupported_results(monkeypatch)
                 ("list", "single image output"),
                 ("still", "must preserve the timeseries"),
                 ("wrong_length", "must preserve the timeseries length 3"),  # got 2
+                ("non_image", "must return a single PanSegImage"),
             ]:
                 # Headless path raises the contract validation error.
                 with pytest.raises(ValueError, match=message):
@@ -936,8 +1052,12 @@ def test_streaming_whole_image_contract_rejects_unsupported_results(monkeypatch)
                 assert isinstance(gui_bad, Task_message)
                 assert message in gui_bad.message
             message = registered(image=image, mode="task_message")
+            none_headless = registered(image=image, mode="none")
+            none_gui = whole_contract_probe_task(image=image, mode="none")
             ok = registered(image=image, mode="ok")
 
+    assert none_headless is None
+    assert none_gui is None
     assert isinstance(message, Task_message)
     assert message.message == "failed"
     assert ok.is_lazy and ok.is_timeseries

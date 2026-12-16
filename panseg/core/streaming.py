@@ -251,12 +251,13 @@ def _known_nonnegative_int(
     return parsed
 
 
-def max_chunk_bytes(data: Any) -> int:
+def max_chunk_bytes(data: Any, *, drop_axes: tuple[int, ...] = ()) -> int:
     """Metadata-only byte size of the largest decoded block of an array.
 
     Dask arrays report the largest chunk footprint from their chunk metadata;
     NumPy-backed arrays report their full size because their data is already
-    resident. No pixel data is read.
+    resident. ``drop_axes`` excludes axes (for example a timeseries T axis
+    handled frame-by-frame) from the block estimate. No pixel data is read.
 
     Chunk sizes must be finite non-negative integers. If an array's chunk
     metadata contains unknown or non-integer sizes (for example boolean-indexed
@@ -266,13 +267,16 @@ def max_chunk_bytes(data: Any) -> int:
     :class:`StreamingUnsupportedError`.
     """
     itemsize = int(getattr(data.dtype, "itemsize", 0))
+    dropped_axes = frozenset(int(axis) for axis in drop_axes)
     chunks = getattr(data, "chunks", None)
     chunk_metadata_unknown = False
     if isinstance(chunks, tuple) and all(isinstance(axis, tuple) for axis in chunks):
         if getattr(data, "ndim", 0) == 0:
             return itemsize
         axis_chunks: list[list[int]] = []
-        for axis in chunks:
+        for axis_index, axis in enumerate(chunks):
+            if axis_index in dropped_axes:
+                continue
             if len(axis) == 0:
                 continue
             parsed_axis = [_known_nonnegative_int(size) for size in axis]
@@ -287,13 +291,17 @@ def max_chunk_bytes(data: Any) -> int:
             return max_voxels * itemsize
 
     nbytes = _known_nonnegative_int(getattr(data, "nbytes", None))
-    if nbytes is not None:
+    if not dropped_axes and nbytes is not None:
         return nbytes
     shape = getattr(data, "shape", None)
     if isinstance(shape, tuple):
         parsed_shape = [_known_nonnegative_int(extent) for extent in shape]
         if all(extent is not None for extent in parsed_shape):
-            voxels = math.prod(extent for extent in parsed_shape if extent is not None)
+            voxels = math.prod(
+                extent
+                for axis_index, extent in enumerate(parsed_shape)
+                if extent is not None and axis_index not in dropped_axes
+            )
             return voxels * itemsize
     reason = (
         "chunk metadata contains unknown or non-integer chunk sizes"

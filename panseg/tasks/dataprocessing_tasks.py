@@ -157,9 +157,13 @@ def _check_image_pair_operation_streaming(kwargs: Mapping[str, Any]):
     normalize_input = bool(kwargs.get("normalize_input"))
     clip_output = bool(kwargs.get("clip_output"))
     normalize_output = bool(kwargs.get("normalize_output"))
+    time_axis1 = image1.time_axis
+    time_axis2 = image2.time_axis
+    drop_axes1 = () if time_axis1 is None else (time_axis1,)
+    drop_axes2 = () if time_axis2 is None else (time_axis2,)
     try:
-        bytes1 = max_chunk_bytes(image1.lazy_data)
-        bytes2 = max_chunk_bytes(image2.lazy_data)
+        bytes1 = max_chunk_bytes(image1.lazy_data, drop_axes=drop_axes1)
+        bytes2 = max_chunk_bytes(image2.lazy_data, drop_axes=drop_axes2)
     except (TypeError, ValueError) as error:
         raise StreamingUnsupportedError(
             "image_pair_operation_task",
@@ -174,7 +178,12 @@ def _check_image_pair_operation_streaming(kwargs: Mapping[str, Any]):
             f"got {shape1} and {shape2}",
         )
     try:
-        aligned_voxels = _pair_aligned_block_voxels(image1.lazy_data, image2.lazy_data)
+        aligned_voxels = _pair_aligned_block_voxels(
+            image1.lazy_data,
+            image2.lazy_data,
+            time_axis1=time_axis1,
+            time_axis2=time_axis2,
+        )
         dtype1 = np.dtype(image1.lazy_data.dtype)
         dtype2 = np.dtype(image2.lazy_data.dtype)
         output_dtype = _pair_output_dtype(
@@ -193,6 +202,16 @@ def _check_image_pair_operation_streaming(kwargs: Mapping[str, Any]):
             task_scratch += aligned_voxels * (
                 normalized_itemsize1 + normalized_itemsize2
             )
+        if clip_output:
+            pre_clip_dtype = _pair_output_dtype(
+                dtype1,
+                dtype2,
+                operation,
+                normalize_input,
+                False,
+                False,
+            )
+            task_scratch += aligned_voxels * pre_clip_dtype.itemsize
         if normalize_output:
             pre_normalize_dtype = _pair_output_dtype(
                 dtype1,

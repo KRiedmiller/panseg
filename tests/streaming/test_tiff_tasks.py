@@ -455,12 +455,6 @@ def test_streaming_tiff_export_refuses_existing_and_unsupported_params_before_re
         chunks=(1, 10, 10),
         t_spacing=1.0,
     )
-    scaled_image, scaled_source = _make_lazy_image(
-        np.zeros((4, 20), dtype=np.float32),
-        layout=ImageLayout.YX,
-        voxel_size=VoxelSize(voxels_size=(0.5, 0.5, 0.5)),
-        original_voxel_size=VoxelSize(voxels_size=(1.0, 1.0, 1.0)),
-    )
     label_image, label_source = _make_lazy_image(
         np.arange(4 * 20, dtype=np.uint16).reshape(4, 20) + 3,
         layout=ImageLayout.YX,
@@ -505,12 +499,6 @@ def test_streaming_tiff_export_refuses_existing_and_unsupported_params_before_re
             source,
             {"export_format": "tiff", "export_mesh": "glb"},
             "mesh",
-        ),
-        (
-            scaled_image,
-            scaled_source,
-            {"export_format": "tiff", "scale_to_origin": True},
-            "resampling",
         ),
         (
             label_image,

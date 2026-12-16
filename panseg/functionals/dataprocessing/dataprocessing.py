@@ -3,6 +3,7 @@ from collections.abc import Iterator, Sequence
 from itertools import product
 from typing import Any, Literal
 
+import dask
 import dask.array as da
 import numpy as np
 from scipy.ndimage import zoom
@@ -311,6 +312,57 @@ def fix_layout(
         raise ValueError(f"Unsupported output layout {output_layout}")
 
 
+def normalization_bounds(
+    data: np.ndarray | da.Array,
+) -> tuple[np.generic | da.Array, np.generic | da.Array]:
+    """Return the global min/max normalization operands of ``data``.
+
+    NumPy inputs return scalar min/max values; Dask inputs return lazy scalar
+    reductions so callers can compose normalization without reading pixels.
+    This is the shared metadata/bounds seam used by ``normalize_01`` and
+    streaming algorithms that cache bounds once for a multi-pass reduction.
+    """
+    if isinstance(data, da.Array):
+        return da.min(data), da.max(data)
+    return np.min(data), np.max(data)
+
+
+def normalization_denominator(minimum, maximum, eps=1e-12) -> np.generic | da.Array:
+    """Return the float32 denominator matching ``normalize_01`` arithmetic."""
+    if isinstance(minimum, da.Array) or isinstance(maximum, da.Array):
+        return (maximum - minimum + eps).astype("float32")
+    return np.asarray(maximum - minimum + eps, dtype=np.float32)
+
+
+def normalize_01_with_bounds(
+    data: np.ndarray | da.Array, minimum, maximum, eps=1e-12
+) -> np.ndarray | da.Array:
+    """Normalize ``data`` with precomputed bounds and the shared arithmetic.
+
+    This matches ``normalize_01(data, eps)`` for every dtype without rescanning
+    the data for min/max; streaming callers compute the bounds once in a
+    bounded first pass and reuse them per plane.
+    """
+    return (data - minimum) / normalization_denominator(minimum, maximum, eps)
+
+
+def compute_normalization_bounds(
+    data: np.ndarray | da.Array,
+    *,
+    scheduler: str | None = None,
+) -> tuple[object, object]:
+    """Compute global min/max once for a concrete or lazy array.
+
+    For Dask input both reductions are computed together with the requested
+    scheduler so shared source chunks are read once for the bounds pass.
+    """
+    minimum, maximum = normalization_bounds(data)
+    if isinstance(data, da.Array):
+        kwargs = {} if scheduler is None else {"scheduler": scheduler}
+        minimum, maximum = dask.compute(minimum, maximum, **kwargs)
+    return minimum, maximum
+
+
 def normalize_01(data: np.ndarray | da.Array, eps=1e-12) -> np.ndarray | da.Array:
     """
     Normalize an array between 0 and 1 and converts it to float32.
@@ -326,11 +378,8 @@ def normalize_01(data: np.ndarray | da.Array, eps=1e-12) -> np.ndarray | da.Arra
     Returns:
         normalized_data (np.ndarray | da.Array): Normalized array
     """
-    if isinstance(data, da.Array):
-        return (data - da.min(data)) / (da.max(data) - da.min(data) + eps).astype(
-            "float32"
-        )
-    return (data - np.min(data)) / (np.max(data) - np.min(data) + eps).astype("float32")
+    minimum, maximum = normalization_bounds(data)
+    return normalize_01_with_bounds(data, minimum, maximum, eps=eps)
 
 
 def select_channel(data: np.ndarray, channel: int, channel_axis: int = 0) -> np.ndarray:

@@ -3,6 +3,25 @@ from elf.segmentation import compute_boundary_mean_and_length
 from elf.segmentation.multicut import transform_probabilities_to_costs
 
 
+def planar_pixel_pitch(pixel_pitch: tuple[int, ...] | None) -> tuple[int, ...] | None:
+    """Return the 2D ``(Y, X)`` pixel pitch from a 2- or 3-component pitch.
+
+    The 2D distance-transform watershed kernel only accepts a 2D sampling
+    vector. For a 3D volume's voxel size (or plain 3-tuple), the ``Z`` component
+    is dropped; a 2-tuple is returned unchanged so stacked and 2D paths accept
+    both representations.
+    """
+    if pixel_pitch is None:
+        return None
+    values = tuple(pixel_pitch)
+    if len(values) not in (2, 3):
+        raise ValueError(
+            "pixel_pitch must have 2 or 3 components (Y, X or Z, Y, X), "
+            f"got {len(values)}"
+        )
+    return values[-2:]
+
+
 def shift_affinities(affinities, offsets):
     rolled_affs = []
     for i, _ in enumerate(offsets):

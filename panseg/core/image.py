@@ -4,7 +4,7 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Literal, Optional, Sequence, TypeGuard
+from typing import Any, Literal, Optional, Self, Sequence, TypeGuard
 from uuid import UUID, uuid4
 
 import dask
@@ -69,12 +69,33 @@ def _moveaxis(data: ArrayLike, source: int, destination: int) -> ArrayLike:
     return np.moveaxis(data, source, destination)
 
 
+# Runtime-only metadata on a lazy view recording the maximal chunk spans of
+# axes removed by integer indexing (``_take_axis``). Dask still materializes
+# those chunks whole, so lazy admission metadata multiplies them back in.
+_SOURCE_DROPPED_CHUNK_SPANS_ATTR = "_panseg_source_dropped_chunk_spans"
+
+
+def _source_dropped_chunk_spans(data: ArrayLike) -> tuple[int, ...]:
+    """Maximal chunk spans of axes dropped from a lazy source view."""
+    if not _is_lazy_array(data):
+        return ()
+    spans = getattr(data, _SOURCE_DROPPED_CHUNK_SPANS_ATTR, ())
+    return tuple(int(span) for span in spans)
+
+
 def _take_axis(data: ArrayLike, index: int, axis: int) -> ArrayLike:
     """Select one index along an axis without computing lazy arrays."""
     if _is_lazy_array(data):
         key: list[slice | int] = [slice(None)] * data.ndim
         key[axis] = index
-        return data[tuple(key)]
+        sliced = data[tuple(key)]
+        dropped_spans = list(_source_dropped_chunk_spans(data))
+        axis_chunks = data.chunks[axis]
+        if axis_chunks:
+            dropped_spans.append(int(max(axis_chunks)))
+        if dropped_spans:
+            setattr(sliced, _SOURCE_DROPPED_CHUNK_SPANS_ATTR, tuple(dropped_spans))
+        return sliced
     return np.take(data, index, axis=axis)
 
 
@@ -82,7 +103,15 @@ def _stack_arrays(arrays: Sequence[ArrayLike], axis: int) -> ArrayLike:
     """Stack arrays, keeping Dask-backed data lazy."""
     arrays = list(arrays)
     if any(_is_lazy_array(array) for array in arrays):
-        return da.stack(arrays, axis=axis)
+        stacked = da.stack(arrays, axis=axis)
+        resources = []
+        for array in arrays:
+            for resource in getattr(array, "_panseg_runtime_resources", ()):
+                if not any(resource is seen for seen in resources):
+                    resources.append(resource)
+        if resources:
+            stacked._panseg_runtime_resources = resources
+        return stacked
     return np.stack(arrays, axis=axis)
 
 
@@ -377,6 +406,12 @@ class PanSegImage:
 
         self._data = data
         self._properties = properties
+        # Runtime-only dependent resources (for example a lazy staged
+        # intermediate lease carried by the Dask graph). Never serialized into
+        # image properties, napari metadata or workflow YAML.
+        self._runtime_resources: list[Any] = list(
+            getattr(self._data, "_panseg_runtime_resources", ())
+        )
 
         self._check_labels_have_no_channels()
         self._id = uuid4()
@@ -971,6 +1006,44 @@ class PanSegImage:
     def is_lazy(self) -> bool:
         """Returns True if the image is backed by lazy Dask data."""
         return _is_lazy_array(self._data)
+
+    @property
+    def runtime_resources(self) -> tuple[Any, ...]:
+        """Runtime-only dependent resources attached to this image.
+
+        These are non-serialized resources such as staging leases that must
+        stay alive while the lazy result may still be read. They never enter
+        properties or exported metadata.
+        """
+        return tuple(self._runtime_resources)
+
+    def release_runtime_resources(self) -> None:
+        """Explicitly release runtime resources owned by this lazy result.
+
+        Idempotent. After release, lazy tasks that require a released staged
+        resource refuse further work; callers use this via the context manager
+        ``with result:`` when they are done reading a temporary lazy output.
+        """
+        resources = self._runtime_resources
+        self._runtime_resources = []
+        first_error: BaseException | None = None
+        for resource in resources:
+            release = getattr(resource, "release", None)
+            if not callable(release):
+                continue
+            try:
+                release()
+            except BaseException as error:  # noqa: BLE001 - release remaining
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.release_runtime_resources()
 
     @property
     def properties(self) -> ImageProperties:

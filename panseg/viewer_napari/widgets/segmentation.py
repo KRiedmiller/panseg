@@ -6,6 +6,7 @@ from napari.layers import Image, Labels, Layer
 
 from panseg import logger
 from panseg.core.image import ImageDimensionality, PanSegImage, SemanticType
+from panseg.core.streaming import is_streaming
 from panseg.tasks.segmentation_tasks import (
     aio_watershed_task,
     clustering_segmentation_task,
@@ -104,6 +105,10 @@ class Segmentation_Tab:
         self.widget_aio_ws.stacked.reset_choices()
         self.widget_aio_ws.stacked.value = False
         self.widget_aio_ws._unify_label_widths()
+        # Preserve the eager/default selection while streaming 3D forces the
+        # controls to slice-by-slice, so toggling streaming off restores the
+        # user-visible state instead of leaving a forced value behind.
+        self._streaming_forced_stacked: dict[str, bool] = {}
 
         self.widget_show_prediction_aio = self.factory_show_button()
         self.widget_show_prediction_aio.name += "_prediction_aio"
@@ -366,6 +371,11 @@ class Segmentation_Tab:
         ps_image = PanSegImage.from_napari_layer(
             self.widget_layer_select.prediction.value
         )
+        streaming_stacked = (
+            is_streaming() and ps_image.dimensionality == ImageDimensionality.THREE
+        )
+        effective_stacked = True if streaming_stacked else stacked
+        effective_blockwise = False if streaming_stacked else not stacked
 
         return schedule_task(
             dt_watershed_task,
@@ -373,8 +383,8 @@ class Segmentation_Tab:
                 "image": ps_image,
                 "threshold": threshold,
                 "sigma_seeds": sigma_seeds,
-                "stacked": stacked,
-                "blockwise": not stacked,
+                "stacked": effective_stacked,
+                "blockwise": effective_blockwise,
                 "sigma_weights": sigma_weights,
                 "min_size": min_size,
                 "alpha": alpha,
@@ -485,16 +495,68 @@ class Segmentation_Tab:
             for widget in self.advanced_dt_ws:
                 widget.hide()
 
+    def _apply_stacked_controls(self, is_3d: bool):
+        """Sync 3D stacked controls with streaming mode without losing state.
+
+        Streaming 3D watershed only supports slice-by-slice plane mode, so the
+        controls are forced to ``True`` and disabled; the eager/default value
+        is remembered and restored when streaming is turned off or the
+        selected image becomes 2D. Submit-time forcing in the task factories
+        remains independent of the widget state.
+        """
+        widgets = (
+            ("dt_ws", self.widget_dt_ws.stacked),
+            ("aio_ws", self.widget_aio_ws.stacked),
+        )
+        if not is_3d:
+            for key, widget in widgets:
+                original = self._streaming_forced_stacked.pop(key, None)
+                if original is not None:
+                    widget.value = original
+                widget.enabled = True
+            self.widget_dt_ws.stacked.hide()
+            self.widget_dt_ws.stacked.value = False
+            return
+
+        self.widget_dt_ws.stacked.show()
+        streaming = is_streaming()
+        for key, widget in widgets:
+            if streaming:
+                if key not in self._streaming_forced_stacked:
+                    self._streaming_forced_stacked[key] = bool(widget.value)
+                widget.value = True
+                widget.enabled = False
+            else:
+                original = self._streaming_forced_stacked.pop(key, None)
+                if original is not None:
+                    widget.value = original
+                widget.enabled = True
+
+    def sync_streaming_mode(self) -> None:
+        """Refresh forced 3D stacked controls when streaming mode toggles."""
+        image = self.widget_layer_select.prediction.value
+        if image is None:
+            for key, widget in (
+                ("dt_ws", self.widget_dt_ws.stacked),
+                ("aio_ws", self.widget_aio_ws.stacked),
+            ):
+                original = self._streaming_forced_stacked.pop(key, None)
+                if original is not None:
+                    widget.value = original
+                widget.enabled = True
+            return
+        ps_image = PanSegImage.from_napari_layer(image)
+        self._apply_stacked_controls(
+            ps_image.dimensionality == ImageDimensionality.THREE
+        )
+
     def _on_prediction_change(self, image: Optional[Image]):
         if image is None:
             return
         ps_image = PanSegImage.from_napari_layer(image)
-
-        if ps_image.dimensionality == ImageDimensionality.THREE:
-            self.widget_dt_ws.stacked.show()
-        else:
-            self.widget_dt_ws.stacked.hide()
-            self.widget_dt_ws.stacked.value = False
+        self._apply_stacked_controls(
+            ps_image.dimensionality == ImageDimensionality.THREE
+        )
         if ps_image.is_multichannel:
             log(
                 f"Unsupported image layout: {ps_image.image_layout}",
@@ -668,6 +730,11 @@ class Segmentation_Tab:
             nuclei = PanSegImage.from_napari_layer(
                 self.widget_layer_select.nuclei.value
             )
+        streaming_stacked = (
+            is_streaming() and ps_image.dimensionality == ImageDimensionality.THREE
+        )
+        effective_stacked = True if streaming_stacked else stacked
+        effective_blockwise = False if streaming_stacked else not stacked
 
         return schedule_task(
             aio_watershed_task,
@@ -676,8 +743,8 @@ class Segmentation_Tab:
                 "nuclei": nuclei,
                 "threshold": threshold,
                 "sigma_seeds": sigma_seeds,
-                "stacked": stacked,
-                "blockwise": not stacked,
+                "stacked": effective_stacked,
+                "blockwise": effective_blockwise,
                 "sigma_weights": sigma_weights,
                 "min_size": min_size,
                 "alpha": alpha,

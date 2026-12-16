@@ -54,6 +54,12 @@ class Panseg_viewer:
         self.postprocessing_tab = Postprocessing_Tab()
         self.training_tab = Training_Tab(self.segmentation_tab.prediction_widgets)
         self.proofreading_tab = Proofreading_Tab()
+        # Input_Tab's own handler updates streaming mode first; refresh the
+        # segmentation controls so a forced streaming 3D selection is restored
+        # when streaming is switched off and refreshed when it is switched on.
+        self.input_tab.widget_streaming.changed.connect(
+            lambda *_: self.segmentation_tab.sync_streaming_mode()
+        )
 
         self._tabs = [
             self.input_tab,

@@ -7,6 +7,7 @@ from panseg.core.image import (
     ImageProperties,
     PanSegImage,
     SemanticType,
+    _source_dropped_chunk_spans,
 )
 from panseg.functionals.dataprocessing.dataprocessing import (
     normalize_01,
@@ -384,3 +385,24 @@ def test_lazy_split_timepoints_restack_and_channel_merge_are_lazy():
     assert all(channel.is_lazy for channel in channels)
     np.testing.assert_array_equal(channels[0].materialize_data(), left_data)
     np.testing.assert_array_equal(channels[1].materialize_data(), right_data)
+
+
+def test_lazy_timepoint_view_preserves_dropped_source_chunk_spans():
+    data = np.arange(4 * 2 * 3 * 4, dtype=np.float32).reshape(4, 2, 3, 4)
+    timeseries, source, _ = make_lazy_image(
+        data,
+        ImageLayout.TZYX,
+        chunks=(2, 1, 2, 2),
+        t_spacing=2.5,
+    )
+    assert _source_dropped_chunk_spans(timeseries.lazy_data) == ()
+    assert source.request_count == 0
+
+    timepoint = timeseries.timepoint_view(1)
+
+    assert _source_dropped_chunk_spans(timepoint.lazy_data) == (2,)
+    assert source.request_count == 0
+    metadata = timepoint.properties.model_dump_json()
+    assert "dropped_chunk" not in metadata
+    assert "chunk_span" not in metadata
+    np.testing.assert_array_equal(timepoint.materialize_data(), data[1])

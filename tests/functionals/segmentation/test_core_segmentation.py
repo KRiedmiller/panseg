@@ -34,6 +34,39 @@ def test_dt_watershed(shape, stacked):
         assert result.max() > result.min() >= 0
 
 
+def test_dt_watershed_stacked_accepts_3tuple_pixel_pitch():
+    rng = np.random.default_rng(0)
+    mock_data = (rng.random((3, 16, 20)) * 0.8 + 0.1).astype("float32")
+
+    result_3d_pitch = dt_watershed(
+        mock_data, stacked=True, min_size=3, pixel_pitch=(1.0, 2.0, 3.0)
+    )
+    result_2d_pitch = dt_watershed(
+        mock_data, stacked=True, min_size=3, pixel_pitch=(2.0, 3.0)
+    )
+
+    assert result_3d_pitch.dtype == np.uint64
+    np.testing.assert_array_equal(result_3d_pitch, result_2d_pitch)
+
+
+def test_dt_watershed_2d_accepts_3tuple_pixel_pitch():
+    rng = np.random.default_rng(1)
+    mock_data = (rng.random((16, 20)) * 0.8 + 0.1).astype("float32")
+
+    result_3d_pitch = dt_watershed(mock_data, min_size=3, pixel_pitch=(1.0, 2.0, 3.0))
+    result_2d_pitch = dt_watershed(mock_data, min_size=3, pixel_pitch=(2.0, 3.0))
+
+    np.testing.assert_array_equal(result_3d_pitch, result_2d_pitch)
+
+
+@pytest.mark.parametrize("pixel_pitch", [(1.0,), (1.0, 2.0, 3.0, 4.0)])
+def test_dt_watershed_rejects_invalid_pixel_pitch(pixel_pitch):
+    mock_data = np.zeros((3, 16, 20), dtype="float32") + 0.2
+
+    with pytest.raises(ValueError, match="pixel_pitch"):
+        dt_watershed(mock_data, stacked=True, pixel_pitch=pixel_pitch)
+
+
 def test_dt_watershed_blockwise_3d():
     mock_data = np.random.rand(32, 64, 64).astype("float32")
 

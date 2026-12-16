@@ -29,12 +29,26 @@ from panseg.functionals.dataprocessing import (
     remove_false_positives_by_foreground_probability,
     set_biggest_instance_to_zero,
 )
+from panseg.functionals.dataprocessing.dataprocessing import (
+    _normalized_block_dtype,
+    _pair_aligned_block_voxels,
+    _pair_output_dtype,
+)
 from panseg.io.voxelsize import VoxelSize
 from panseg.tasks import task_tracker, timepoint_map
 
 logger = logging.getLogger(__name__)
 
 _IMAGE_PAIR_OPERATIONS = frozenset({"add", "multiply", "subtract", "divide", "max"})
+
+
+def _chunk_bytes_or_refuse(task_name: str, data: Any) -> int:
+    try:
+        return max_chunk_bytes(data)
+    except (TypeError, ValueError) as error:
+        raise StreamingUnsupportedError(
+            task_name, f"cannot estimate lazy chunk working set: {error}"
+        ) from error
 
 
 def _crop_slices_for_image(image: PanSegImage, rectangle, crop_z):
@@ -84,7 +98,7 @@ def _check_crop_streaming(kwargs: Mapping[str, Any]):
         raise StreamingUnsupportedError(
             "image_cropping_task", f"Invalid crop parameters: {error}"
         ) from error
-    chunk_bytes = max_chunk_bytes(image.lazy_data)
+    chunk_bytes = _chunk_bytes_or_refuse("image_cropping_task", image.lazy_data)
     return WorkingSet(
         unit_name="one cropped image chunk",
         decoded_input=chunk_bytes,
@@ -140,6 +154,17 @@ def _check_image_pair_operation_streaming(kwargs: Mapping[str, Any]):
             "image_pair_operation_task",
             "image1 and image2 must both be PanSegImage inputs",
         )
+    normalize_input = bool(kwargs.get("normalize_input"))
+    clip_output = bool(kwargs.get("clip_output"))
+    normalize_output = bool(kwargs.get("normalize_output"))
+    try:
+        bytes1 = max_chunk_bytes(image1.lazy_data)
+        bytes2 = max_chunk_bytes(image2.lazy_data)
+    except (TypeError, ValueError) as error:
+        raise StreamingUnsupportedError(
+            "image_pair_operation_task",
+            f"cannot estimate lazy chunk working set: {error}",
+        ) from error
     shape1 = _paired_frame_shape(image1)
     shape2 = _paired_frame_shape(image2)
     if shape1 != shape2:
@@ -148,16 +173,46 @@ def _check_image_pair_operation_streaming(kwargs: Mapping[str, Any]):
             "Streaming image-pair operations require matching input shapes, "
             f"got {shape1} and {shape2}",
         )
-    bytes1 = max_chunk_bytes(image1.lazy_data)
-    bytes2 = max_chunk_bytes(image2.lazy_data)
-    normalize = bool(kwargs.get("normalize_input")) or bool(
-        kwargs.get("normalize_output")
-    )
+    try:
+        aligned_voxels = _pair_aligned_block_voxels(image1.lazy_data, image2.lazy_data)
+        dtype1 = np.dtype(image1.lazy_data.dtype)
+        dtype2 = np.dtype(image2.lazy_data.dtype)
+        output_dtype = _pair_output_dtype(
+            dtype1,
+            dtype2,
+            operation,
+            normalize_input,
+            clip_output,
+            normalize_output,
+        )
+        output_bytes = aligned_voxels * output_dtype.itemsize
+        task_scratch = 0
+        if normalize_input:
+            normalized_itemsize1 = _normalized_block_dtype(dtype1).itemsize
+            normalized_itemsize2 = _normalized_block_dtype(dtype2).itemsize
+            task_scratch += aligned_voxels * (
+                normalized_itemsize1 + normalized_itemsize2
+            )
+        if normalize_output:
+            pre_normalize_dtype = _pair_output_dtype(
+                dtype1,
+                dtype2,
+                operation,
+                normalize_input,
+                clip_output,
+                False,
+            )
+            task_scratch += aligned_voxels * pre_normalize_dtype.itemsize
+    except (TypeError, ValueError) as error:
+        raise StreamingUnsupportedError(
+            "image_pair_operation_task",
+            f"cannot estimate pointwise working set metadata-only: {error}",
+        ) from error
     return WorkingSet(
         unit_name="one pointwise image block",
         decoded_input=bytes1 + bytes2,
-        task_scratch=(bytes1 + bytes2) if normalize else 0,
-        output_buffers=max(bytes1, bytes2),
+        task_scratch=task_scratch,
+        output_buffers=output_bytes,
     )
 
 

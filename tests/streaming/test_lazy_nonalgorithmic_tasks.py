@@ -19,11 +19,14 @@ from panseg.core.image import (
     SemanticType,
 )
 from panseg.core.streaming import (
+    StreamingCapability,
     StreamingUnsupportedError,
+    WorkingSet,
     streaming_mode,
 )
 from panseg.functionals.dataprocessing import process_images
 from panseg.io.voxelsize import VoxelSize
+from panseg.tasks import task_tracker, timepoint_map
 from panseg.tasks.dataprocessing_tasks import (
     image_cropping_task,
     image_pair_operation_task,
@@ -31,7 +34,7 @@ from panseg.tasks.dataprocessing_tasks import (
     set_voxel_size_task,
 )
 from panseg.tasks.io_tasks import merge_channels_task
-from panseg.tasks.workflow_handler import workflow_handler
+from panseg.tasks.workflow_handler import Task_message, workflow_handler
 from tests.streaming.lazy_source import SliceLoggedSource
 
 
@@ -229,6 +232,73 @@ def test_streaming_one_z_crop_timeseries_squeezes_z_not_t():
     np.testing.assert_array_equal(computed, data[:, 1])
 
 
+def test_streaming_yx_crop_happy_path_reads_only_intersecting_chunks():
+    data = np.arange(8 * 10, dtype=np.float32).reshape(8, 10)
+    image, source = make_lazy_image(data, "YX", chunks=(4, 5), name="plane")
+    eager = make_eager_image(data, "YX", name="plane")
+    rectangle = np.array([[1, 1], [1, 5], [5, 5], [5, 1]])
+
+    with streaming_mode(True):
+        cropped = image_cropping_task(image=image, rectangle=rectangle)
+    with streaming_mode(False):
+        expected = image_cropping_task(image=eager, rectangle=rectangle)
+
+    assert source.request_count == 0
+    assert cropped.is_lazy
+    assert cropped.image_layout == expected.image_layout == ImageLayout.YX
+    assert cropped.shape == expected.shape == (4, 4)
+    assert cropped.name == expected.name == "plane_cropped"
+    np.testing.assert_array_equal(
+        cropped.lazy_data.compute(scheduler="single-threaded"),
+        expected.get_data(),
+    )
+    assert source.request_count > 0
+    for region in source.requests:
+        assert not _is_full_region(region, data.shape)
+        # The X crop [1, 5) never touches the [5, 10) source chunk.
+        assert region[1].start == 0 and region[1].stop == 5
+
+
+def test_streaming_tyx_crop_happy_path_preserves_t_without_split_timepoints(
+    monkeypatch,
+):
+    data = np.arange(3 * 8 * 10, dtype=np.float32).reshape(3, 8, 10)
+    image, source = make_lazy_image(
+        data,
+        "TYX",
+        chunks=(1, 4, 5),
+        name="series",
+        t_spacing=2.5,
+    )
+    eager = make_eager_image(data, "TYX", name="series", t_spacing=2.5)
+    rectangle = np.array([[1, 1], [1, 5], [5, 5], [5, 1]])
+
+    def fail_split(*args, **kwargs):
+        raise AssertionError("streaming whole-image crop must not split timepoints")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(PanSegImage, "split_timepoints", fail_split)
+        with streaming_mode(True):
+            cropped = image_cropping_task(image=image, rectangle=rectangle)
+    with streaming_mode(False):
+        expected = image_cropping_task(image=eager, rectangle=rectangle)
+
+    assert source.request_count == 0
+    assert cropped.is_lazy
+    assert cropped.image_layout == expected.image_layout == ImageLayout.TYX
+    assert cropped.shape == expected.shape == (3, 4, 4)
+    assert cropped.name == expected.name == "series_cropped"
+    assert cropped.properties.t_spacing == expected.properties.t_spacing == 2.5
+    np.testing.assert_array_equal(
+        cropped.lazy_data.compute(scheduler="single-threaded"),
+        expected.get_data(),
+    )
+    for region in source.requests:
+        assert not _is_full_region(region, data.shape)
+        # The X crop [1, 5) never touches the [5, 10) source chunk.
+        assert region[2].start == 0 and region[2].stop == 5
+
+
 # --- Metadata-only edits ---
 
 
@@ -393,6 +463,44 @@ def test_streaming_merge_preserves_timeaxis_and_channelaxis_positions():
     np.testing.assert_array_equal(
         merged.lazy_data.compute(scheduler="single-threaded"), expected
     )
+
+
+def test_streaming_single_input_merge_is_metadata_only_zero_working_set(low_budget):
+    data = np.arange(4 * 6, dtype=np.uint16).reshape(4, 6)
+    image, source = make_lazy_image(data, "YX", chunks=(2, 3), name="only")
+    low_budget(0)
+
+    with streaming_mode(True):
+        merged = merge_channels_task(image_0=image)
+
+    assert merged.is_lazy
+    assert merged.lazy_data is image.lazy_data
+    assert merged.name == "only_merged"
+    assert source.request_count == 0
+
+
+def test_streaming_merge_working_set_accounts_for_promoted_output_dtype(low_budget):
+    base = np.arange(4 * 6)
+    left_data = (base % 5).astype(np.uint8).reshape(4, 6)
+    right_data = ((base + 1) % 4).astype(np.int8).reshape(4, 6)
+    left, left_source = make_lazy_image(left_data, "YX", chunks=(2, 3), name="left")
+    right, right_source = make_lazy_image(right_data, "YX", chunks=(2, 3), name="right")
+    # One 2x3 chunk is 6 voxels: decoded inputs are 6 bytes each while the
+    # mixed uint8/int8 stack promotes to int16 (12 output bytes per block).
+    low_budget(17)
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            merge_channels_task(image_0=left, image_1=right)
+        assert exc_info.value.task_name == "merge_channels_task"
+        assert "output_buffers=12" in exc_info.value.reason
+
+    assert left_source.request_count == right_source.request_count == 0
+    low_budget(18)
+    with streaming_mode(True):
+        merged = merge_channels_task(image_0=left, image_1=right)
+    assert merged.is_lazy
+    assert merged.lazy_data.dtype == np.dtype(np.int16)
+    assert left_source.request_count == right_source.request_count == 0
 
 
 def test_streaming_merge_compatibility_refusals_before_reads():
@@ -709,6 +817,155 @@ def test_streaming_dispatch_refusals_before_reads():
         == volume_source.request_count
         == 0
     )
+
+
+def test_streaming_pair_working_set_sizes_widened_divide_output_dtype(low_budget):
+    data = np.arange(4 * 6, dtype=np.uint16).reshape(4, 6)
+    image1, source1 = make_lazy_image(data, "YX", chunks=(2, 3), name="one")
+    image2, source2 = make_lazy_image(data + 1, "YX", chunks=(2, 3), name="two")
+    # 6-voxel blocks: decoded_input=12+12, output_buffers=6*8(float64)=48.
+    low_budget(71)
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            image_pair_operation_task(
+                image1=image1,
+                image2=image2,
+                operation="divide",
+                normalize_output=False,
+            )
+        assert exc_info.value.task_name == "image_pair_operation_task"
+        assert "output_buffers=48" in exc_info.value.reason
+    assert source1.request_count == source2.request_count == 0
+
+    low_budget(72)
+    with streaming_mode(True):
+        result = image_pair_operation_task(
+            image1=image1,
+            image2=image2,
+            operation="divide",
+            normalize_output=False,
+        )
+    assert result.lazy_data.dtype == np.dtype(np.float64)
+    assert source1.request_count == source2.request_count == 0
+
+
+@pytest.mark.parametrize(
+    "normalize_output,expected_total",
+    [(False, 96), (True, 120)],
+)
+def test_streaming_pair_working_set_sizes_normalized_uint16_intermediates(
+    low_budget, normalize_output, expected_total
+):
+    data = np.arange(4 * 6, dtype=np.uint16).reshape(4, 6)
+    image1, source1 = make_lazy_image(data, "YX", chunks=(2, 3), name="one")
+    image2, source2 = make_lazy_image(data + 1, "YX", chunks=(2, 3), name="two")
+    low_budget(expected_total - 1)
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            image_pair_operation_task(
+                image1=image1,
+                image2=image2,
+                operation="add",
+                normalize_input=True,
+                normalize_output=normalize_output,
+            )
+        assert exc_info.value.task_name == "image_pair_operation_task"
+        assert "task_scratch" in exc_info.value.reason
+    assert source1.request_count == source2.request_count == 0
+
+    low_budget(expected_total)
+    with streaming_mode(True):
+        result = image_pair_operation_task(
+            image1=image1,
+            image2=image2,
+            operation="add",
+            normalize_input=True,
+            normalize_output=normalize_output,
+        )
+    assert result.lazy_data.dtype == np.dtype(np.float32)
+    assert source1.request_count == source2.request_count == 0
+
+
+def test_streaming_whole_image_contract_rejects_unsupported_results(monkeypatch):
+    data = np.arange(3 * 4 * 6, dtype=np.float32).reshape(3, 4, 6)
+    image, source = make_lazy_image(
+        data, "TYX", chunks=(1, 2, 3), name="series", t_spacing=2.0
+    )
+
+    @task_tracker(streaming=StreamingCapability(check=lambda kwargs: WorkingSet()))
+    @timepoint_map(streaming_whole_image=True)
+    def whole_contract_probe_task(image: PanSegImage, mode: str) -> object:
+        if mode == "tuple":
+            return (
+                image.derive_new(image.lazy_data, name="out_a"),
+                image.derive_new(image.lazy_data, name="out_b"),
+            )
+        if mode == "list":
+            return [image.derive_new(image.lazy_data, name="out_a")]
+        if mode == "still":
+            return image.timepoint_view(0)
+        if mode == "wrong_length":
+            return image.derive_new(
+                image.lazy_data[:2], name="short_series", image_layout=ImageLayout.TYX
+            )
+        if mode == "task_message":
+            try:
+                raise ValueError("failed")
+            except ValueError:
+                return Task_message("failed", name="whole_contract_probe_task")
+        return image.derive_new(image.lazy_data, name="series_ok")
+
+    def fail_split(*args, **kwargs):
+        raise AssertionError("streaming whole-image path must not split timepoints")
+
+    registered = workflow_handler.func_registry.get_func("whole_contract_probe_task")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(PanSegImage, "split_timepoints", fail_split)
+        with streaming_mode(True):
+            for mode, message in [
+                ("tuple", "single image output"),
+                ("list", "single image output"),
+                ("still", "must preserve the timeseries"),
+                ("wrong_length", "must preserve the timeseries length 3"),  # got 2
+            ]:
+                # Headless path raises the contract validation error.
+                with pytest.raises(ValueError, match=message):
+                    registered(image=image, mode=mode)
+                # GUI path translates generic validation errors to Task_message.
+                gui_bad = whole_contract_probe_task(image=image, mode=mode)
+                assert isinstance(gui_bad, Task_message)
+                assert message in gui_bad.message
+            message = registered(image=image, mode="task_message")
+            ok = registered(image=image, mode="ok")
+
+    assert isinstance(message, Task_message)
+    assert message.message == "failed"
+    assert ok.is_lazy and ok.is_timeseries
+    assert ok.shape == data.shape
+    assert ok.image_layout == ImageLayout.TYX
+    assert source.request_count == 0
+
+
+def test_streaming_capability_wraps_unknown_chunk_metadata_into_refusal():
+    data = np.arange(3 * 6, dtype=np.uint16).reshape(3, 6)
+    image, source = make_lazy_image(data, "YX", chunks=(2, 3), name="image")
+    unknown_array = image.lazy_data[image.lazy_data[:, 0] > 1]
+    unknown = image.derive_new(unknown_array, name="unknown")
+
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as crop_exc:
+            image_cropping_task(image=unknown)
+        assert crop_exc.value.task_name == "image_cropping_task"
+        assert "cannot estimate" in crop_exc.value.reason
+        with pytest.raises(StreamingUnsupportedError) as pair_exc:
+            image_pair_operation_task(image1=unknown, image2=image, operation="add")
+        assert pair_exc.value.task_name == "image_pair_operation_task"
+        assert "cannot estimate" in pair_exc.value.reason
+        with pytest.raises(StreamingUnsupportedError) as merge_exc:
+            merge_channels_task(image_0=unknown, image_1=unknown)
+        assert merge_exc.value.task_name == "merge_channels_task"
+        assert "cannot estimate" in merge_exc.value.reason
+    assert source.request_count == 0
 
 
 def test_streaming_low_budget_admits_metadata_and_refuses_pixel_units(

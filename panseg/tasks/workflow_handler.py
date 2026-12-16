@@ -950,6 +950,47 @@ def _timepoint_map_streaming(
     return accumulator.finish()
 
 
+def _validate_streaming_whole_result(
+    task_name: str, result: Any, *, n_timepoints: int
+) -> Any:
+    """Enforce the single-output, timeseries-preserving whole-image contract.
+
+    The whole-timeseries streaming path runs the body once on the full lazy
+    input and skips per-frame restacking, so it cannot silently accept results
+    that the frame-mapped path would restack or reject. ``None`` and
+    ``Task_message`` (propagated failure) pass through; otherwise the result
+    must be one PanSegImage that is still a timeseries with the same number of
+    timepoints as the admitted input plan.
+    """
+    if result is None or isinstance(result, Task_message):
+        return result
+    if isinstance(result, (list, tuple)):
+        raise ValueError(
+            f"Streaming whole-image task {task_name} supports a single image "
+            f"output only, got {len(result)} outputs; use the frame-mapped "
+            "@timepoint_map path for multi-output tasks."
+        )
+    if not isinstance(result, PanSegImage):
+        raise ValueError(
+            f"Streaming whole-image task {task_name} must return a single "
+            f"PanSegImage, None, or Task_message, got {type(result)}"
+        )
+    if not result.is_timeseries:
+        raise ValueError(
+            f"Streaming whole-image task {task_name} must preserve the "
+            "timeseries input, got a still image with layout "
+            f"{result.image_layout.value!r}"
+        )
+    time_axis = result.time_axis
+    result_n_timepoints = result.shape[time_axis] if time_axis is not None else None
+    if result_n_timepoints != n_timepoints:
+        raise ValueError(
+            f"Streaming whole-image task {task_name} must preserve the "
+            f"timeseries length {n_timepoints}, got {result_n_timepoints}"
+        )
+    return result
+
+
 def _timepoint_map_streaming_whole(
     func: Callable,
     kwargs: dict,
@@ -963,7 +1004,9 @@ def _timepoint_map_streaming_whole(
     bodies or restacking: the pairing plan is validated metadata-only (no
     timepoint views or pixel reads), the tracker total is set without
     reporting progress for graph construction, and the task body runs once
-    with the full image(s).
+    with the full image(s). The result is validated against the
+    single-output, timeseries-preserving contract in
+    :func:`_validate_streaming_whole_result`.
     """
     plan = BoundedTimepointExecutor(task_name).plan(kwargs, broadcast=broadcast)
     tracker = kwargs.get("_tracker")
@@ -972,7 +1015,10 @@ def _timepoint_map_streaming_whole(
     call_kwargs = dict(kwargs)
     if "_tracker" in call_kwargs:
         call_kwargs["_tracker"] = None
-    return func(**call_kwargs)
+    result = func(**call_kwargs)
+    return _validate_streaming_whole_result(
+        task_name, result, n_timepoints=plan.n_timepoints
+    )
 
 
 def timepoint_map(
@@ -1025,8 +1071,13 @@ def timepoint_map(
       working-set rechecks stay active inside frame bodies.
     - With ``streaming_whole_image=True`` the streaming path skips the
       per-frame bodies and restacking entirely: the body receives the whole
-      lazy timeseries once after metadata-only pairing validation. Eager mode
-      is unchanged and still runs the frame-by-frame loop.
+      lazy timeseries once after metadata-only pairing validation. It enforces
+      a single-output, timeseries-preserving contract: the result must be one
+      PanSegImage that remains a timeseries with the same number of
+      timepoints (or None/Task_message for no output/failure); tuple/list
+      multi-output results, still-image results, and non-image results raise
+      ValueError instead of silently bypassing restacking. Eager mode is
+      unchanged and still runs the frame-by-frame loop.
 
     Args:
         func (Callable): The task function wrapped by this decorator.
@@ -1035,7 +1086,8 @@ def timepoint_map(
         streaming_whole_image (bool): In streaming mode call the task body
             once on the whole lazy timeseries instead of splitting frames.
             Intended for metadata-only edits and whole-array lazy slicing;
-            the body must preserve the timeseries layout and spacing itself.
+            the body must return a single timeseries output preserving the
+            timepoint count, layout and spacing as appropriate for the task.
     """
 
     def _inner_decorator(func):

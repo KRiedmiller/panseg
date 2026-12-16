@@ -1,3 +1,4 @@
+import math
 from collections.abc import Iterator, Sequence
 from itertools import product
 from typing import Any, Literal
@@ -697,6 +698,26 @@ def _pair_output_dtype(
         if normalize_output:
             result = normalize_01(result)
         return np.dtype(result.dtype)
+
+
+def _normalized_block_dtype(dtype: np.dtype) -> np.dtype:
+    """Metadata-only dtype of a block normalized by ``_normalize_block_with_bounds``."""
+    probe = np.ones(2, dtype=dtype)
+    with np.errstate(all="ignore"):
+        normalized = _normalize_block_with_bounds(probe, (probe.min(), probe.max()))
+    return np.dtype(normalized.dtype)
+
+
+def _pair_aligned_block_voxels(array1, array2) -> int:
+    """Largest output block voxel count after aligning both chunk grids.
+
+    The lazy pair operation rechunks both inputs to the union of their chunk
+    boundaries, so an output block is a product of one union chunk length per
+    axis. Only chunk/shape metadata is inspected; no pixels are read.
+    """
+    boundaries = _union_chunk_boundaries([array1, array2])
+    chunks = _chunks_from_boundaries(boundaries)
+    return math.prod(max(axis_chunks) for axis_chunks in chunks if len(axis_chunks) > 0)
 
 
 def _aligned_lazy_array(array, chunks: tuple[tuple[int, ...], ...]) -> da.Array:

@@ -44,6 +44,7 @@ Extension seams for later streaming tickets
 from __future__ import annotations
 
 import math
+import numbers
 import os
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
@@ -227,27 +228,82 @@ class DeviceWorkingSet:
             raise ValueError("DeviceWorkingSet.bytes must be non-negative")
 
 
+def _known_nonnegative_int(
+    value: Any, *, allow_integral_float: bool = True
+) -> int | None:
+    """Parse a non-negative finite integer extent, or return None if unknown."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, numbers.Integral):
+        parsed = int(value)
+    elif allow_integral_float and isinstance(value, numbers.Real):
+        try:
+            as_float = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(as_float) or not as_float.is_integer():
+            return None
+        parsed = int(as_float)
+    else:
+        return None
+    if parsed < 0:
+        return None
+    return parsed
+
+
 def max_chunk_bytes(data: Any) -> int:
     """Metadata-only byte size of the largest decoded block of an array.
 
     Dask arrays report the largest chunk footprint from their chunk metadata;
     NumPy-backed arrays report their full size because their data is already
     resident. No pixel data is read.
+
+    Chunk sizes must be finite non-negative integers. If an array's chunk
+    metadata contains unknown or non-integer sizes (for example boolean-indexed
+    Dask arrays, whose chunks contain ``nan``), a conservative known estimate
+    is returned when the full array shape/nbytes is known. Otherwise a
+    ``ValueError`` is raised; task capability checks wrap it into a structured
+    :class:`StreamingUnsupportedError`.
     """
     itemsize = int(getattr(data.dtype, "itemsize", 0))
     chunks = getattr(data, "chunks", None)
+    chunk_metadata_unknown = False
     if isinstance(chunks, tuple) and all(isinstance(axis, tuple) for axis in chunks):
         if getattr(data, "ndim", 0) == 0:
             return itemsize
-        axis_chunks = tuple(axis for axis in chunks if len(axis))
-        if not axis_chunks:
-            return 0
-        max_voxels = math.prod(max(int(size) for size in axis) for axis in axis_chunks)
-        return max_voxels * itemsize
-    nbytes = getattr(data, "nbytes", None)
+        axis_chunks: list[list[int]] = []
+        for axis in chunks:
+            if len(axis) == 0:
+                continue
+            parsed_axis = [_known_nonnegative_int(size) for size in axis]
+            if any(size is None for size in parsed_axis):
+                chunk_metadata_unknown = True
+                break
+            axis_chunks.append([size for size in parsed_axis if size is not None])
+        if not chunk_metadata_unknown:
+            if not axis_chunks:
+                return 0
+            max_voxels = math.prod(max(axis) for axis in axis_chunks)
+            return max_voxels * itemsize
+
+    nbytes = _known_nonnegative_int(getattr(data, "nbytes", None))
     if nbytes is not None:
-        return int(nbytes)
-    return math.prod(int(size) for size in data.shape) * itemsize
+        return nbytes
+    shape = getattr(data, "shape", None)
+    if isinstance(shape, tuple):
+        parsed_shape = [_known_nonnegative_int(extent) for extent in shape]
+        if all(extent is not None for extent in parsed_shape):
+            voxels = math.prod(extent for extent in parsed_shape if extent is not None)
+            return voxels * itemsize
+    reason = (
+        "chunk metadata contains unknown or non-integer chunk sizes"
+        if chunks is not None
+        else "array has no usable chunk, nbytes, or shape metadata"
+    )
+    raise ValueError(
+        "Cannot estimate the largest decoded chunk: "
+        f"{reason} (chunks={chunks!r}, shape={shape!r})."
+    )
 
 
 StreamingCapabilityCheck = Callable[

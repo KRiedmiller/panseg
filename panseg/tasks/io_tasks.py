@@ -2,6 +2,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Optional
 
+import numpy as np
+
 from panseg.core.image import (
     _DEFAULT_IMAGE_NAME,
     PanSegImage,
@@ -200,31 +202,50 @@ def _check_merge_streaming(kwargs: Mapping[str, Any]):
                 "merge_channels_task",
                 f"input {key!r} is not a PanSegImage",
             )
-    if len(images) > 1:
-        first = images[0]
-        first_shape = _merge_channel_free_shape(first)
-        for image in images[1:]:
-            compatibility_error = merge_compatibility_error(first, image)
-            if compatibility_error is not None:
-                raise StreamingUnsupportedError(
-                    "merge_channels_task", compatibility_error
-                )
-            if _merge_channel_free_shape(image) != first_shape:
-                raise StreamingUnsupportedError(
-                    "merge_channels_task",
-                    "Images can't be merged, input shapes differ outside the "
-                    f"channel axis: {first_shape} and {_merge_channel_free_shape(image)}",
-                )
-        if first.semantic_type == SemanticType.SEGMENTATION:
+    if len(images) == 1:
+        # A one-input merge is just a metadata-only derive_new of the same
+        # lazy data: no pixels are decoded or copied.
+        return WorkingSet(unit_name="metadata-only single-image merge")
+    first = images[0]
+    first_shape = _merge_channel_free_shape(first)
+    for image in images[1:]:
+        compatibility_error = merge_compatibility_error(first, image)
+        if compatibility_error is not None:
+            raise StreamingUnsupportedError("merge_channels_task", compatibility_error)
+        if _merge_channel_free_shape(image) != first_shape:
             raise StreamingUnsupportedError(
                 "merge_channels_task",
-                "Label images should not have channel axis",
+                "Images can't be merged, input shapes differ outside the "
+                f"channel axis: {first_shape} and {_merge_channel_free_shape(image)}",
             )
-    max_bytes = max(max_chunk_bytes(image.lazy_data) for image in images)
+    if first.semantic_type == SemanticType.SEGMENTATION:
+        raise StreamingUnsupportedError(
+            "merge_channels_task",
+            "Label images should not have channel axis",
+        )
+    decoded_input = 0
+    max_voxels = 0
+    input_dtypes = []
+    for image in images:
+        data = image.lazy_data
+        try:
+            chunk_bytes = max_chunk_bytes(data)
+        except (TypeError, ValueError) as error:
+            raise StreamingUnsupportedError(
+                "merge_channels_task",
+                f"cannot estimate lazy chunk working set: {error}",
+            ) from error
+        dtype = np.dtype(data.dtype)
+        input_dtypes.append(dtype)
+        decoded_input = max(decoded_input, chunk_bytes)
+        if dtype.itemsize > 0:
+            max_voxels = max(max_voxels, chunk_bytes // dtype.itemsize)
+    output_dtype = np.result_type(*input_dtypes)
+    output_bytes = max(decoded_input, max_voxels * output_dtype.itemsize)
     return WorkingSet(
         unit_name="one merged channel chunk",
-        decoded_input=max_bytes,
-        output_buffers=max_bytes,
+        decoded_input=decoded_input,
+        output_buffers=output_bytes,
     )
 
 

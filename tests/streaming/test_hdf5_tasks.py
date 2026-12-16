@@ -1025,7 +1025,7 @@ def test_streaming_export_unsupported_formats_and_params_refused_before_reads(
     )
     cases = [
         (image, source, {"export_format": "tiff"}, "format"),
-        (image, source, {"export_format": "ome.zarr"}, "format"),
+        (image, source, {"export_format": "png"}, "format"),
         (image, source, {"export_format": "h5", "key": None}, "Key"),
         (
             label_image,

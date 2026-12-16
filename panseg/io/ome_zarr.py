@@ -24,9 +24,17 @@ from typing import Any
 
 import numpy as np
 import zarr
-from clearscale import ChildRef, GroupKind, Multiscale, OmeZarrGroup, Scale
-from clearscale.ome_zarr import ImageLabel, MultiscaleProperties
+from clearscale import OmeZarrGroup
 
+from panseg.io.ome_zarr_metadata import (
+    OME_ZARR_DEFAULT_VERSION,
+    build_ome_zarr_image_metadata,
+    build_ome_zarr_labels_metadata,
+    normalize_ome_zarr_axis_order,
+    ome_zarr_dimension_names,
+    validate_ome_zarr_export_key,
+    validate_ome_zarr_label_dtype,
+)
 from panseg.io.voxelsize import VoxelSize
 
 logger = logging.getLogger(__name__)
@@ -88,29 +96,6 @@ _TIME_UNITS_TO_SECONDS = {
     "d": 86400.0,
     "day": 86400.0,
     "days": 86400.0,
-}
-
-# PanSeg time units (see panseg.core.image TIME_UNIT_CHOICES) to NGFF axis
-# unit names, used on export.
-_PANSEG_TIME_UNITS_TO_NGFF = {
-    "us": "microsecond",
-    "\u00b5s": "microsecond",
-    "\u03bcs": "microsecond",
-    "ms": "millisecond",
-    "s": "second",
-    "sec": "second",
-    "second": "second",
-    "seconds": "second",
-    "min": "minute",
-    "minute": "minute",
-    "minutes": "minute",
-    "h": "hour",
-    "hr": "hour",
-    "hour": "hour",
-    "hours": "hour",
-    "d": "day",
-    "day": "day",
-    "days": "day",
 }
 
 
@@ -471,7 +456,7 @@ def create_ome_zarr(
     axis_order: str | None = None,
     t_spacing: float | None = None,
     t_spacing_unit: str = "s",
-    version: str = "0.5",
+    version: str = OME_ZARR_DEFAULT_VERSION,
     label_name: str | None = None,
     overwrite: bool = False,
 ) -> None:
@@ -508,34 +493,16 @@ def create_ome_zarr(
             target slot. Without it, writing into an occupied slot is a
             ValueError.
     """
-    if not key or not str(key).strip("/"):
-        raise ValueError("Key is required for zarr format")
-    if label_name is not None and not np.issubdtype(stack.dtype, np.integer):
-        raise ValueError(
-            f"Label image '{label_name}' must have an integer dtype, got {stack.dtype}."
-        )
-
-    if axis_order is None:
-        raise ValueError("Axis order is required to write OME-Zarr metadata.")
-    axes = axis_order.lower()
-    if (
-        len(axes) != len(stack.shape)
-        or not set(axes) <= _NGFF_AXES
-        or len(set(axes)) != len(axes)
-        or axes != "".join(axis for axis in _NGFF_AXIS_ORDER if axis in set(axes))
-    ):
-        raise ValueError(
-            f"Axis order '{axis_order}' with {len(stack.shape)} axes is not a "
-            f"valid OME-Zarr layout (a subset of tczyx in canonical order, "
-            f"without repeats)."
-        )
+    key = validate_ome_zarr_export_key(key)
+    validate_ome_zarr_label_dtype(stack.dtype, label_name)
+    axes = normalize_ome_zarr_axis_order(axis_order, stack.shape)
 
     root = zarr.open_group(
         store=str(path), mode=mode, zarr_format=2 if version == "0.4" else 3
     )
 
     image_group = root
-    for part in str(key).strip("/").split("/"):
+    for part in key.split("/"):
         image_group = image_group.require_group(part)
 
     group = image_group
@@ -563,43 +530,15 @@ def create_ome_zarr(
                 f"the {what} of '{key}' has {shape}, the written data has {stack.shape}."
             )
 
-    group.create_array(name="s0", data=stack)
-
-    pixel_size = []
-    units = []
-    for axis in axes:
-        if axis == "t":
-            # An unknown spacing is written as a unitless scale of 1, which
-            # reads back as (None, "s").
-            known = t_spacing is not None
-            pixel_size.append(float(t_spacing) if known else 1.0)
-            units.append(
-                _PANSEG_TIME_UNITS_TO_NGFF.get(t_spacing_unit.lower(), t_spacing_unit)
-                if known
-                else ""
-            )
-        elif axis == "c":
-            pixel_size.append(1.0)
-            units.append("")
-        elif voxel_size.voxels_size is not None:
-            pixel_size.append(
-                {"z": voxel_size.z, "y": voxel_size.y, "x": voxel_size.x}[axis]
-            )
-            units.append("micrometer")
-        else:
-            pixel_size.append(1.0)
-            units.append("")
-
-    scale = Scale.from_lists(
-        keys=axes, shape=stack.shape, pixel_size=pixel_size, unit=units
+    group.create_array(
+        name="s0",
+        data=stack,
+        dimension_names=ome_zarr_dimension_names(axes, version=version),
     )
+
     if label_name is not None:
         # A label image: NGFF multiscales plus the image-label link to its
         # source image (the parent image group, two levels up).
-        multiscale = Multiscale(
-            {"s0": scale},
-            ome=MultiscaleProperties(image_label=ImageLabel(source="../..")),
-        )
         labels_container = image_group.require_group("labels")
         names = _registered_label_names(labels_container)
         if label_name not in names:
@@ -607,11 +546,24 @@ def create_ome_zarr(
         labels_container.attrs.pop("labels", None)
         labels_container.attrs.pop("ome", None)
         labels_container.attrs.update(
-            OmeZarrGroup(
-                kind=GroupKind.LABELS,
-                children=tuple(ChildRef("label_multiscale", name) for name in names),
-            ).to_attrs(version=version)
+            build_ome_zarr_labels_metadata(names, version=version)
         )
-    else:
-        multiscale = Multiscale.from_single(scale, scale_key="s0")
-    group.attrs.update(OmeZarrGroup.from_single(multiscale).to_attrs(version=version))
+
+    group.attrs.update(
+        build_ome_zarr_image_metadata(
+            axes,
+            stack.shape,
+            voxel_size,
+            t_spacing,
+            t_spacing_unit,
+            label_name=label_name,
+            version=version,
+        )
+    )
+
+
+# Intuitive access to the streaming writer through the OME-Zarr module.
+from panseg.io.ome_zarr_writer import (  # noqa: E402
+    OmeZarrStreamingWriter,
+    OmeZarrWriter,
+)

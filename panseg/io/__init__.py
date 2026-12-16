@@ -24,6 +24,10 @@ from panseg.io.io import (
     smart_load,
     smart_load_with_vs,
 )
+from panseg.io.ome_zarr_writer import (
+    OmeZarrStreamingWriter,
+    OmeZarrWriter,
+)
 from panseg.io.pil import PIL_EXTENSIONS, load_pil
 from panseg.io.tiff import (
     TIFF_EXTENSIONS,
@@ -56,6 +60,8 @@ __all__ = [
     "H5StreamingReader",
     "H5StreamingWriter",
     "H5Writer",
+    "OmeZarrStreamingWriter",
+    "OmeZarrWriter",
     "DatasetMetadata",
     "DestinationMetadata",
     "FormatReader",

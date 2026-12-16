@@ -6,6 +6,7 @@ from panseg.core.streaming import StreamingCapability, is_streaming
 from panseg.functionals.dataprocessing import fix_layout
 from panseg.functionals.prediction import biio_prediction, unet_prediction
 from panseg.functionals.prediction.streaming import (
+    STREAMING_UNET_OUTPUT_MARKER,
     check_unet_prediction_streaming,
     unet_prediction_streaming,
     unet_prediction_streaming_timeseries,
@@ -116,6 +117,8 @@ def unet_prediction_task(
         pmap = fix_layout(
             pmap, input_layout=ImageLayout.ZYX.value, output_layout=input_layout.value
         )
+        if is_streaming() and hasattr(pmaps, STREAMING_UNET_OUTPUT_MARKER):
+            setattr(pmap, STREAMING_UNET_OUTPUT_MARKER, True)
         new_images.append(
             image.derive_new(
                 pmap,

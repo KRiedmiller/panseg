@@ -105,6 +105,11 @@ from panseg.io.voxelsize import VoxelSize
 logger = logging.getLogger(__name__)
 
 TASK_NAME = "unet_prediction_task"
+# Runtime-only provenance marker for lazy streaming U-Net outputs.  Streaming
+# GASP uses it to stage the bounded recomputable prediction into a private
+# seekable boundary source once during solve instead of rejecting the
+# reference workflow or recomputing upstream work for every plane read.
+STREAMING_UNET_OUTPUT_MARKER = "_panseg_streaming_unet_output"
 SUPPORTED_LAYOUTS = frozenset(
     {"YX", "ZYX", "CYX", "CZYX", "TYX", "TZYX", "TCYX", "TCZYX"}
 )
@@ -1843,7 +1848,9 @@ def unet_prediction_streaming(
         device_budget_bytes=device_budget_bytes,
     )
     if not is_series:
-        return _build_frame_graph(run, raw)
+        output = _build_frame_graph(run, raw)
+        setattr(output, STREAMING_UNET_OUTPUT_MARKER, True)
+        return output
 
     raw_lazy = raw
     if not isinstance(raw_lazy, da.Array):
@@ -1912,7 +1919,9 @@ def unet_prediction_streaming(
         raise RuntimeError("streaming U-Net direct execution returned a failure result")
     if len(frame_graphs) != frame_count:
         raise RuntimeError("streaming U-Net direct execution did not build all frames")
-    return da.stack(frame_graphs, axis=0)
+    output = da.stack(frame_graphs, axis=0)
+    setattr(output, STREAMING_UNET_OUTPUT_MARKER, True)
+    return output
 
 
 def unet_prediction_streaming_timeseries(
@@ -2053,6 +2062,9 @@ def unet_prediction_streaming_timeseries(
     result = accumulator.finish()
     if result is None:
         raise RuntimeError("streaming U-Net time series produced no output")
+    outputs = result if isinstance(result, (list, tuple)) else [result]
+    for output_image in outputs:
+        setattr(output_image.lazy_data, STREAMING_UNET_OUTPUT_MARKER, True)
     return result
 
 

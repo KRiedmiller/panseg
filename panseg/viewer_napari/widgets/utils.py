@@ -157,6 +157,18 @@ def present_streaming_refusal(error: StreamingUnsupportedError) -> None:
     )
 
 
+@dataclass(frozen=True)
+class _ScheduledStreamingRefusal:
+    """Outcome of a scheduled task refused before or during execution.
+
+    Streaming refusals travel through the worker's normal return path instead
+    of ``errored`` so napari's worker error relay does not present a second,
+    generic notification with a traceback next to the structured refusal.
+    """
+
+    error: StreamingUnsupportedError
+
+
 def schedule_task(
     task: Callable,
     task_kwargs: dict,
@@ -176,7 +188,19 @@ def schedule_task(
 
     timer_start = timeit.default_timer()
 
-    def on_done(task_result: PanSegImage | list[PanSegImage] | Task_message | None):
+    def on_done(
+        task_result: (
+            PanSegImage
+            | list[PanSegImage]
+            | Task_message
+            | _ScheduledStreamingRefusal
+            | None
+        ),
+    ):
+        if isinstance(task_result, _ScheduledStreamingRefusal):
+            present_streaming_refusal(task_result.error)
+            return None
+
         timer = timeit.default_timer() - timer_start
         log(f"{task_name} complete in {timer:.2f}s", thread="Task")
 
@@ -227,13 +251,10 @@ def schedule_task(
 
     def run_task(**kwargs):
         with execution_mode(active_mode):
-            return task(**kwargs)
-
-    def on_error(error):
-        if isinstance(error, StreamingUnsupportedError):
-            present_streaming_refusal(error)
-            return
-        raise error
+            try:
+                return task(**kwargs)
+            except StreamingUnsupportedError as error:
+                return _ScheduledStreamingRefusal(error)
 
     # _progress displays spinner for all tasks, not necessary for magicgui progress bar.
     worker = create_worker(
@@ -241,7 +262,6 @@ def schedule_task(
         **task_kwargs,
         _progress=True,
         _start_thread=False,
-        _connect={"errored": on_error},
     )
     worker.returned.connect(on_done)
 

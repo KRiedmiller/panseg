@@ -10,6 +10,7 @@ from panseg.core.image import (
 )
 from panseg.core.streaming import (
     BUDGET_ENV_VAR,
+    DEFAULT_FALLBACK_BUDGET_BYTES,
     DeviceWorkingSet,
     StreamingCapability,
     StreamingUnsupportedError,
@@ -92,6 +93,46 @@ def test_host_budget_env_override_is_read_per_call(monkeypatch, low_budget):
     monkeypatch.delenv(BUDGET_ENV_VAR)
     monkeypatch.setattr(streaming_module, "available_memory_bytes", lambda: 4000)
     assert host_memory_budget() == 2000
+
+
+def test_available_memory_uses_currently_available_pages(monkeypatch):
+    def fake_sysconf(name):
+        if name == "SC_AVPHYS_PAGES":
+            return 100
+        if name in ("SC_PAGE_SIZE", "SC_PAGESIZE"):
+            return 4096
+        if name == "SC_PHYS_PAGES":
+            return 10**9
+        raise ValueError(name)
+
+    monkeypatch.setattr(streaming_module.os, "sysconf", fake_sysconf)
+    monkeypatch.setattr(streaming_module, "_available_memory_windows", lambda: None)
+
+    assert streaming_module.available_memory_bytes() == 100 * 4096
+
+
+def test_available_memory_does_not_fall_back_to_total_ram(monkeypatch):
+    def fake_sysconf(name):
+        if name in ("SC_PAGE_SIZE", "SC_PAGESIZE"):
+            return 4096
+        if name == "SC_PHYS_PAGES":
+            return 10**9
+        raise ValueError(name)
+
+    monkeypatch.delenv(BUDGET_ENV_VAR, raising=False)
+    monkeypatch.setattr(streaming_module.os, "sysconf", fake_sysconf)
+    monkeypatch.setattr(streaming_module, "_available_memory_windows", lambda: None)
+
+    assert streaming_module.available_memory_bytes() is None
+    assert host_memory_budget() == DEFAULT_FALLBACK_BUDGET_BYTES
+
+
+def test_streaming_capability_rejects_bare_string_axes():
+    with pytest.raises(TypeError, match="axes"):
+        StreamingCapability(axes="YX")
+
+    capability = StreamingCapability(axes={"yx", "Zyx"})
+    assert capability.axes == frozenset({"YX", "ZYX"})
 
 
 def test_host_budget_zero_override_rejects_any_positive_unit(low_budget):
@@ -262,10 +303,16 @@ def test_capability_inspects_axes_parameters_and_declared_working_unit(
     )
 
     low_budget(declared.total_bytes - 1)
-    with streaming_mode(True), pytest.raises(StreamingUnsupportedError) as over_exc:
-        probe_declared_task(image=yx_image)
-    assert over_exc.value.task_name == "probe_declared_task"
-    assert "host memory budget" in over_exc.value.reason
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as over_exc:
+            probe_declared_task(image=yx_image)
+        assert over_exc.value.task_name == "probe_declared_task"
+        assert "host memory budget" in over_exc.value.reason
+        registered = workflow_handler.func_registry.get_func("probe_declared_task")
+        with pytest.raises(StreamingUnsupportedError) as headless_exc:
+            registered(image=yx_image)
+        assert headless_exc.value.task_name == "probe_declared_task"
+        assert "host memory budget" in headless_exc.value.reason
     assert body_calls == []
     assert yx_source.request_count == 0
     # Omitted default parameters are visible to the capability check.
@@ -307,10 +354,32 @@ def test_any_over_budget_working_unit_rejects(low_budget):
 
     image, source = make_lazy_image(np.zeros((4, 4), dtype=np.float32))
     low_budget(50)
-    with streaming_mode(True), pytest.raises(StreamingUnsupportedError) as exc_info:
-        probe_multi_unit_task(image=image)
-    assert exc_info.value.task_name == "probe_multi_unit_task"
+    with streaming_mode(True):
+        with pytest.raises(StreamingUnsupportedError) as exc_info:
+            probe_multi_unit_task(image=image)
+        assert exc_info.value.task_name == "probe_multi_unit_task"
+        registered = workflow_handler.func_registry.get_func("probe_multi_unit_task")
+        with pytest.raises(StreamingUnsupportedError) as headless_exc:
+            registered(image=image)
+        assert headless_exc.value.task_name == "probe_multi_unit_task"
     assert source.request_count == 0
+
+
+def test_re_registering_task_without_capability_clears_stale_capability():
+    @task_tracker(streaming=StreamingCapability(check=lambda kwargs: WorkingSet()))
+    def probe_reregistered_task() -> None:
+        pass
+
+    registry = workflow_handler.func_registry
+    assert registry.get_streaming_capability("probe_reregistered_task") is not None
+
+    @task_tracker
+    def probe_reregistered_task() -> None:
+        pass
+
+    assert registry.get_streaming_capability("probe_reregistered_task") is None
+    with streaming_mode(True), pytest.raises(StreamingUnsupportedError):
+        probe_reregistered_task()
 
 
 def test_data_dependent_recheck_refuses_before_allocation_or_read(low_budget):

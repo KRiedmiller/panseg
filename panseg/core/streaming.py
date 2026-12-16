@@ -247,9 +247,15 @@ class StreamingCapability:
     check: StreamingCapabilityCheck | None = None
 
     def __post_init__(self) -> None:
-        if self.axes is not None:
-            normalized = frozenset(str(axis).strip().upper() for axis in self.axes)
-            object.__setattr__(self, "axes", normalized)
+        if self.axes is None:
+            return
+        if isinstance(self.axes, str):
+            raise TypeError(
+                "StreamingCapability.axes must be a collection of axis layouts "
+                "such as {'YX', 'ZYX'}, not a bare string"
+            )
+        normalized = frozenset(str(axis).strip().upper() for axis in self.axes)
+        object.__setattr__(self, "axes", normalized)
 
 
 def _sysconf_first(*names: str) -> int | None:
@@ -296,7 +302,7 @@ def available_memory_bytes() -> int | None:
     This is queried fresh on each budget calculation; tests may monkeypatch
     this function to make budget derivation deterministic.
     """
-    pages = _sysconf_first("SC_AVPHYS_PAGES", "SC_PHYS_PAGES")
+    pages = _sysconf_first("SC_AVPHYS_PAGES")
     page_size = _sysconf_first("SC_PAGE_SIZE", "SC_PAGESIZE")
     if pages is not None and page_size is not None:
         return pages * page_size

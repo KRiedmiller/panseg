@@ -218,6 +218,8 @@ class FuncsHandler(metaclass=SingletonMeta):
         self._funcs[name] = func
         if streaming is not None:
             self._streaming_capabilities[name] = streaming
+        else:
+            self._streaming_capabilities.pop(name, None)
 
     def register_streaming_capability(
         self, func_or_name: str | Callable, capability: StreamingCapability

@@ -1,5 +1,10 @@
 import numpy as np
 import pytest
+from napari.utils.notifications import (
+    ErrorNotification,
+    NotificationSeverity,
+    notification_manager,
+)
 
 from panseg.core.streaming import (
     ExecutionMode,
@@ -140,25 +145,43 @@ def test_output_merge_streaming_refusal_is_presented(
     assert error.task_name == "merge_channels_task"
 
 
-def test_scheduled_task_streaming_refusal_is_presented(qtbot, mocker):
+def test_scheduled_task_streaming_refusal_is_presented(qtbot):
     body_calls = []
 
     @task_tracker
     def probe_scheduled_task(value: int) -> None:
         body_calls.append(value)
 
-    presenter = mocker.patch(
-        "panseg.viewer_napari.widgets.utils.present_streaming_refusal"
-    )
+    before = len(notification_manager.records)
+
+    def refusal_notifications():
+        return [
+            notification
+            for notification in notification_manager.records[before:]
+            if notification.severity == NotificationSeverity.ERROR
+            and "probe_scheduled_task" in notification.message
+        ]
 
     with qtbot.captureExceptions() as exceptions:
         with streaming_mode(True):
             utils.schedule_task(probe_scheduled_task, {"value": 1})
-        qtbot.waitUntil(lambda: presenter.called, timeout=3000)
+        qtbot.waitUntil(lambda: bool(refusal_notifications()), timeout=3000)
+        # Let a duplicate generic relay notification from the worker's
+        # errored signal arrive before asserting the notification surface.
+        qtbot.wait(50)
 
-    presenter.assert_called_once()
-    error = presenter.call_args.args[0]
-    assert isinstance(error, StreamingUnsupportedError)
-    assert error.task_name == "probe_scheduled_task"
+    notifications = refusal_notifications()
+    assert len(notifications) == 1
+    notification = notifications[0]
+    expected = utils.format_streaming_refusal(
+        StreamingUnsupportedError(
+            "probe_scheduled_task",
+            "streaming mode is not supported for this task yet (no bounded "
+            "streaming implementation is declared)",
+        )
+    )
+    assert notification.message == expected
+    assert not isinstance(notification, ErrorNotification)
+    assert not hasattr(notification, "exception")
     assert body_calls == []
     assert exceptions == []
